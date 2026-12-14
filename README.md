@@ -1,18 +1,80 @@
 <div align="center">
 
-  <img src="https://raw.githubusercontent.com/hlepnik/obhodfot/main/app_icon.png" alt="obhodfot logo" width="88" height="88" />
+  <img src="https://raw.githubusercontent.com/hlepnik/obhodfot/main/app_icon.png" width="88" height="88" alt="obhodfot logo">
 
   # obhodfot
 
-  **Локальная обработка сетевого трафика. Без VPN и сторонних серверов.**
-
-  ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-161616?style=flat-square)
-  ![Stack](https://img.shields.io/badge/Stack-Flutter%20%2B%20Go-161616?style=flat-square)
-  ![Architecture](https://img.shields.io/badge/Architecture-Local%20DPI-161616?style=flat-square)
-  ![License](https://img.shields.io/badge/License-MIT-161616?style=flat-square)
+  **Локальный DPI-движок для Windows. Без VPN и удалённых серверов.**
 
   <br>
 
-  [Скачать](https://github.com/hlepnik/obhodfot/releases) · [Возможности](#возможности) · [Архитектура](#архитектура) · [Сборка](#сборка)
+  ![Windows](https://img.shields.io/badge/PLATFORM-WINDOWS%2010%2F11-161616?style=flat-square)
+  ![Flutter](https://img.shields.io/badge/INTERFACE-FLUTTER-161616?style=flat-square)
+  ![Go](https://img.shields.io/badge/CORE-GO-161616?style=flat-square)
+  ![License](https://img.shields.io/badge/LICENSE-MIT-161616?style=flat-square)
+
+  <br>
+
+  [Загрузить](https://github.com/hlepnik/obhodfot/releases) · [Возможности](#возможности) · [Архитектура](#архитектура) · [Установка](#установка) · [Сборка](#сборка)
 
 </div>
+
+---
+
+## О проекте
+
+**obhodfot** — самостоятельное программное обеспечение для Windows с собственным сетевым движком, предназначенное для локальной обработки трафика и работы с ограничениями DPI (Deep Packet Inspection).
+
+В основе проекта лежит собственное ядро на Go, которое взаимодействует с сетевой инфраструктурой Windows. Пользователь управляет его работой через минималистичный интерфейс на Flutter.
+
+В отличие от традиционных VPN, obhodfot не перенаправляет соединение через удалённые серверы. Обработка выполняется непосредственно на устройстве пользователя.
+
+**Основная концепция — локальная обработка вместо изменения маршрута интернет-соединения.**
+
+## Как это работает
+
+Работа движка состоит из трёх основных этапов.
+
+**01. Перехват**
+
+Сетевой движок получает доступ к выбранным TCP- и UDP-пакетам на низком уровне через системный механизм обработки сетевого трафика Windows.
+
+**02. Обработка**
+
+К выбранным соединениям применяются алгоритмы модификации и фрагментации пакетов. Это позволяет изменять представление трафика для систем DPI-фильтрации.
+
+**03. Передача**
+
+Обработанные пакеты продолжают движение по исходному сетевому маршруту. Соединения, которым не требуется специальная обработка, проходят напрямую.
+
+### Схема маршрутизации
+
+```text
+                       YOUR PC
+                          |
+                          v
+                 +------------------+
+                 |                  |
+                 |     obhodfot     |
+                 |                  |
+                 |   Flutter + Go   |
+                 |   LOCAL ENGINE   |
+                 |                  |
+                 +------------------+
+                          |
+                +---------+---------+
+                |                   |
+                v                   v
+         +-------------+     +-------------+
+         |    GAMES    |     |  RESOURCES  |
+         |             |     |             |
+         +-------------+     +-------------+
+                |                   |
+                v                   v
+          DIRECT ROUTE       LOCAL PACKET
+                             PROCESSING
+                |                   |
+                +---------+---------+
+                          |
+                          v
+                       INTERNET
