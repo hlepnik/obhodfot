@@ -1,28 +1,36 @@
 <div align="center">
 
-  <img src="https://raw.githubusercontent.com/hlepnik/obhodfot/main/app_icon.png" width="92" height="92" alt="obhodfot logo">
+  <img src="https://raw.githubusercontent.com/hlepnik/obhodfot/main/app_icon.png" width="100" height="100" alt="obhodfot">
 
   <h1>obhodfot</h1>
 
-  **Локальная обработка сетевого трафика. Без VPN и удалённых серверов.**
+  <p><strong>Локальная обработка сетевого трафика. Без VPN и удалённых серверов.</strong></p>
 
   <br>
 
-  <img src="https://img.shields.io/badge/PLATFORM-Windows%2010%20%2F%2011-2563EB?style=flat-square&logo=windows&logoColor=white" alt="Windows">
-  <img src="https://img.shields.io/badge/INTERFACE-Flutter-087EA4?style=flat-square&logo=flutter&logoColor=white" alt="Flutter">
-  <img src="https://img.shields.io/badge/CORE-Go-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go">
-  <img src="https://img.shields.io/badge/ENGINE-Local%20DPI-7952B3?style=flat-square&logo=cloudflare&logoColor=white" alt="DPI">
-  <img src="https://img.shields.io/badge/LICENSE-MIT-16A36A?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT">
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-2563EB?style=flat-square&logo=windows&logoColor=white" alt="Windows">
+  <img src="https://img.shields.io/badge/Flutter-Interface-087EA4?style=flat-square&logo=flutter&logoColor=white" alt="Flutter">
+  <img src="https://img.shields.io/badge/Go-Core-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/DPI-Local%20Engine-7952B3?style=flat-square&logo=cloudflare&logoColor=white" alt="DPI">
+  <img src="https://img.shields.io/badge/License-MIT-16865A?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT">
 
   <br><br>
 
-  [Скачать](https://github.com/hlepnik/obhodfot/releases)
+  <a href="https://github.com/hlepnik/obhodfot/releases">
+    <img src="https://img.shields.io/badge/DOWNLOAD-RELEASES-242424?style=for-the-badge&logo=github&logoColor=white" alt="Releases">
+  </a>
+
+  <br><br>
+
+  <a href="#features">Возможности</a>
   &nbsp;·&nbsp;
-  [Возможности](#features)
+  <a href="#how-it-works">Принцип работы</a>
   &nbsp;·&nbsp;
-  [Архитектура](#architecture)
+  <a href="#architecture">Архитектура</a>
   &nbsp;·&nbsp;
-  [Сборка](#build)
+  <a href="#installation">Установка</a>
+  &nbsp;·&nbsp;
+  <a href="#license">Лицензия</a>
 
 </div>
 
@@ -30,19 +38,19 @@
 
 <div align="center">
 
-  <img src="https://img.shields.io/badge/⚠-EARLY%20DEVELOPMENT-D92D20?style=flat-square" alt="Early Development">
+  <img src="https://img.shields.io/badge/⚠-ACTIVE%20DEVELOPMENT-D92D20?style=flat-square" alt="Active Development">
 
 </div>
 
 > **ВНИМАНИЕ: ПРОЕКТ НАХОДИТСЯ В АКТИВНОЙ РАЗРАБОТКЕ.**
 >
-> obhodfot пока не является стабильным релизом. Возможны ошибки, нестабильная работа, несовместимость с отдельными конфигурациями Windows и сетевым оборудованием.
+> Приложение пока не является стабильным релизом. Возможны ошибки, нестабильная работа, неполная реализация функций и несовместимость с отдельными конфигурациями Windows и сетевого оборудования.
 >
-> Работа отдельных функций и стратегий не гарантируется. Возможны временные перебои с сетевым подключением.
+> Работа отдельных стратегий и функций не гарантируется. В некоторых случаях возможны временные перебои с сетевым подключением.
 >
-> Используйте приложение на свой страх и риск. Перед тестированием рекомендуется сохранить важные данные и предусмотреть возможность восстановления обычных сетевых настроек.
+> Используйте тестовые версии на собственный риск. Перед использованием рекомендуется предусмотреть возможность восстановления стандартных сетевых настроек.
 >
-> **Проект развивается. Функциональность и интерфейс могут изменяться без предварительного уведомления.**
+> Интерфейс, функциональность и архитектура проекта могут изменяться без предварительного уведомления.
 
 ---
 
@@ -52,31 +60,35 @@
 
 **obhodfot** — самостоятельное десктоп-приложение для Windows с собственным локальным сетевым движком, предназначенное для обработки трафика и работы с ограничениями DPI (Deep Packet Inspection).
 
-Проект объединяет минималистичный интерфейс на Flutter и собственное сетевое ядро на Go.
+Проект объединяет минималистичный интерфейс на **Flutter** и собственное сетевое ядро на **Go**.
 
 В отличие от традиционных VPN, obhodfot не требует перенаправления интернет-соединения через удалённые серверы. Обработка выполняется непосредственно на компьютере пользователя.
 
-**Основная концепция — локальная обработка сетевого трафика без изменения исходного маршрута соединения.**
+### Основная идея
+
+Локальная обработка сетевых пакетов без необходимости менять исходный маршрут интернет-соединения.
+
+---
 
 <a id="how-it-works"></a>
 
 ## Как это работает
 
-Работа приложения условно разделена на три этапа.
+Работа приложения основана на трёх основных этапах.
 
-**01. Перехват**
+**01 — Перехват**
 
 Сетевое ядро получает доступ к выбранным TCP- и UDP-пакетам через низкоуровневый механизм обработки сетевого трафика Windows.
 
-**02. Локальная обработка**
+**02 — Обработка**
 
 К выбранным соединениям применяются алгоритмы модификации и фрагментации пакетов. Это позволяет изменять представление трафика для систем DPI-фильтрации.
 
-**03. Передача**
+**03 — Передача**
 
 Обработанные пакеты продолжают движение по исходному сетевому маршруту. Соединения, которым не требуется специальная обработка, проходят напрямую.
 
-### Схема маршрутизации
+### Маршрутизация трафика
 
 ```text
                        YOUR PC
@@ -86,7 +98,7 @@
                  |                  |
                  |     obhodfot     |
                  |                  |
-                 |   Flutter + Go   |
+                 |   FLUTTER + GO   |
                  |   LOCAL ENGINE   |
                  |                  |
                  +------------------+
@@ -110,7 +122,9 @@
 
 Отсутствие промежуточного VPN-сервера позволяет избежать задержек, связанных с дополнительной маршрутизацией через него.
 
-Фактические показатели пинга и скорости зависят от провайдера, состояния сети, сервера назначения и конфигурации приложения.
+Фактические показатели скорости и задержки зависят от провайдера, состояния сети, сервера назначения и конфигурации приложения.
+
+---
 
 <a id="comparison"></a>
 
@@ -122,7 +136,9 @@
 | Дополнительный маршрут | Нет | Обычно есть |
 | Зависимость от нагрузки сервера | Нет | Да |
 | Настройка отдельных приложений | Профили и правила | Зависит от клиента |
-| Локальная обработка трафика | Да | Обычно нет |
+| Локальная обработка | Да | Обычно нет |
+
+---
 
 <a id="features"></a>
 
@@ -132,14 +148,16 @@
 
 - **One-click запуск** — управление сетевым движком одним нажатием.
 - **Auto Strategy** — автоматический подбор подходящих параметров обработки.
-- **System Tray** — управление приложением из системного трея.
+- **System Tray** — управление приложением непосредственно из системного трея.
 
-### Настройка
+### Персонализация
 
-- **Game Profiles** — отдельные профили для приложений `.exe` и сетевых портов.
+- **Game Profiles** — индивидуальные профили для приложений `.exe` и сетевых портов.
 - **Custom Scripts** — поддержка пользовательских `.bat`-файлов и конфигураций.
-- **Rules Editor** — встроенный редактор правил обработки.
+- **Rules Editor** — встроенный редактор правил и параметров обработки.
 - **DNS over HTTPS** — поддержка защищённых DNS-запросов.
+
+---
 
 <a id="interface"></a>
 
@@ -147,33 +165,37 @@
 
 <div align="center">
 
-  <img src="assets/preview.png" width="760" alt="obhodfot interface preview">
-
-  <br>
-
-  <sub>Главное окно obhodfot</sub>
+  <sub>Скриншот главного окна будет добавлен после публикации соответствующего изображения.</sub>
 
 </div>
+
+---
 
 <a id="architecture"></a>
 
 ## Архитектура
 
-Проект построен на разделении пользовательского интерфейса и системной логики.
+Проект использует разделение пользовательского интерфейса и системной логики.
 
 | Компонент | Технология | Назначение |
 |:---|:---|:---|
 | Frontend | Flutter / Dart | Пользовательский интерфейс |
 | Core | Go | Собственный сетевой движок |
 | Orchestrator | Go | Управление процессами и конфигурациями |
-| Platform | Windows API | Взаимодействие с операционной системой |
+| Platform | Windows API | Взаимодействие с Windows |
 
-### Основные технологии
+### Технологический стек
 
-- **Flutter** — визуальная часть приложения.
-- **Dart** — логика интерфейса.
-- **Go** — сетевое ядро и фоновая логика.
-- **Windows API** — взаимодействие с системными компонентами.
+<div align="center">
+
+  <img src="https://img.shields.io/badge/Flutter-087EA4?style=flat-square&logo=flutter&logoColor=white" alt="Flutter">
+  <img src="https://img.shields.io/badge/Dart-0175C2?style=flat-square&logo=dart&logoColor=white" alt="Dart">
+  <img src="https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/Windows-2563EB?style=flat-square&logo=windows&logoColor=white" alt="Windows">
+
+</div>
+
+---
 
 <a id="installation"></a>
 
@@ -181,21 +203,39 @@
 
 Готовые сборки будут публиковаться в официальном разделе Releases.
 
-1. Перейдите на [страницу релизов](https://github.com/hlepnik/obhodfot/releases).
+<div align="center">
+
+  <a href="https://github.com/hlepnik/obhodfot/releases">
+    <img src="https://img.shields.io/badge/OPEN-RELEASES-242424?style=for-the-badge&logo=github&logoColor=white" alt="Open Releases">
+  </a>
+
+  <br><br>
+
+  <sub>Если опубликованных версий пока нет, следите за обновлениями проекта.</sub>
+
+</div>
+
+После публикации релиза:
+
+1. Откройте раздел Releases.
 2. Выберите последнюю доступную версию.
 3. Скачайте архив для Windows.
 4. Распакуйте файлы.
 5. Запустите `obhodfot.exe`.
 
-Для работы системных сетевых компонентов могут потребоваться права администратора.
+Для работы системных компонентов могут потребоваться права администратора.
 
-> Не используйте неизвестные конфигурации и сторонние исполняемые файлы.
+---
 
 <a id="build"></a>
 
 ## Сборка из исходников
 
-### Требования
+**Исходный код Frontend и Core пока не представлен в публичном составе репозитория.** Поэтому самостоятельная сборка текущей опубликованной версии пока недоступна.
+
+После публикации исходников здесь появятся инструкции по установке зависимостей, настройке окружения и сборке приложения.
+
+### Планируемое окружение
 
 - Windows 10 / 11 (64-bit).
 - Flutter SDK.
@@ -203,34 +243,7 @@
 - Git.
 - Visual Studio с компонентом Desktop development with C++.
 
-### Клонирование репозитория
-
-```bash
-git clone https://github.com/hlepnik/obhodfot.git
-cd obhodfot
-```
-
-### Установка зависимостей Flutter
-
-В каталоге Flutter-проекта:
-
-```bash
-flutter pub get
-```
-
-### Запуск
-
-```bash
-flutter run -d windows
-```
-
-### Release-сборка
-
-```bash
-flutter build windows --release
-```
-
-Для полноценной работы приложения необходимо также собрать Go-компоненты и подготовить системные ресурсы в соответствии с конфигурацией проекта.
+---
 
 <a id="license"></a>
 
@@ -243,6 +256,8 @@ obhodfot распространяется на условиях лицензии
 Разрешается использовать, копировать, изменять и распространять программное обеспечение при соблюдении условий лицензии.
 
 Полный текст доступен в файле [LICENSE](LICENSE).
+
+---
 
 <a id="disclaimer"></a>
 
@@ -264,15 +279,15 @@ obhodfot распространяется на условиях лицензии
 
   <br><br>
 
-  **obhodfot**
+  <h2>obhodfot</h2>
 
-  *Local processing. Direct connection.*
+  **Local processing. Direct connection.**
 
   <br>
 
-  [GitHub](https://github.com/hlepnik/obhodfot)
+  <a href="https://github.com/hlepnik/obhodfot">GitHub Repository</a>
   &nbsp;·&nbsp;
-  [Releases](https://github.com/hlepnik/obhodfot/releases)
+  <a href="https://github.com/hlepnik/obhodfot/releases">Releases</a>
 
   <br><br>
 
