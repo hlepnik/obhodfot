@@ -8,10 +8,13 @@
 
   <br>
 
-  <img src="https://img.shields.io/badge/PLATFORM-WINDOWS%2010%2F11-161616?style=flat-square" alt="Windows">
-  <img src="https://img.shields.io/badge/STACK-FLUTTER%20%2B%20GO-161616?style=flat-square" alt="Flutter and Go">
-  <img src="https://img.shields.io/badge/ENGINE-LOCAL%20DPI-161616?style=flat-square" alt="Local DPI">
-  <img src="https://img.shields.io/badge/LICENSE-MIT-161616?style=flat-square" alt="MIT">
+<p align="center">
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-161616?style=flat-square&logo=windows&logoColor=white" alt="Windows">
+  <img src="https://img.shields.io/badge/Flutter-Frontend-161616?style=flat-square&logo=flutter&logoColor=white" alt="Flutter">
+  <img src="https://img.shields.io/badge/Go-Core-161616?style=flat-square&logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/DPI-Local%20Engine-161616?style=flat-square&logo=cloudflare&logoColor=white" alt="DPI">
+  <img src="https://img.shields.io/badge/License-MIT-161616?style=flat-square&logo=opensourceinitiative&logoColor=white" alt="MIT">
+</p>
 
 </div>
 
