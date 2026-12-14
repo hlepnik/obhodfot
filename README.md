@@ -1,5 +1,11 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/hlepnik/obhodfot/main/obhodfot_cover.png" alt="obhodfot — обложка проекта" width="100%">
+
+<br>
+
+<img src="https://raw.githubusercontent.com/hlepnik/obhodfot/main/app_icon.png" alt="Иконка приложения obhodfot" width="88">
+
 # obhodfot
 
 **Локальный сетевой клиент для Windows**
@@ -182,3 +188,4 @@ obhodfot/
 <sub>Designed for Windows · Built with Flutter and Go</sub>
 
 </div>
+obhodfot.md…]()
