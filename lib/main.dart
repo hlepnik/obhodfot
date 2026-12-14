@@ -1,0 +1,6331 @@
+// ignore_for_file: deprecated_member_use
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:tray_manager/legacy.dart' as tray;
+import 'package:window_manager/window_manager.dart';
+
+// ---------------------------------------------------------------------------
+// Палитра
+// ---------------------------------------------------------------------------
+const Color _bg = Color(0xFF0D0D0D);
+const Color _card = Color(0xFF161616);
+const Color _line = Color(0xFF262626);
+const Color _lineHover = Color(0xFF3D3D3D);
+const Color _white = Color(0xFFFFFFFF);
+const Color _muted = Color(0xFF888888);
+const Color _mutedDim = Color(0xFF5C5C5C);
+const Color _statusGrey = Color(0xFF777777);
+const Color _track = Color(0xFF1E1E1E);
+const Color _ghost = Color(0xFF666666);
+
+const String _githubMark =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+    '<path fill="#FFFFFF" fill-rule="evenodd" clip-rule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>'
+    '</svg>';
+
+const String _fontFamily = 'Segoe UI';
+const String _monoFamily = 'Consolas';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await windowManager.ensureInitialized();
+
+  const windowOptions = WindowOptions(
+    size: Size(760, 490),
+    minimumSize: Size(760, 490),
+    maximumSize: Size(760, 490),
+    center: true,
+    title: 'obhodfot',
+    titleBarStyle: TitleBarStyle.hidden,
+    backgroundColor: Colors.transparent,
+  );
+
+  await windowManager.waitUntilReadyToShow(windowOptions, () async {
+    await windowManager.setAsFrameless();
+    await windowManager.setResizable(false);
+    await windowManager.center();
+    await windowManager.show();
+    await windowManager.focus();
+    // Закрытие перехватываем, чтобы успеть погасить winws2.exe.
+    await windowManager.setPreventClose(true);
+  });
+
+  runApp(const ObhodApp());
+}
+
+// ---------------------------------------------------------------------------
+// Приложение
+// ---------------------------------------------------------------------------
+class ObhodApp extends StatelessWidget {
+  const ObhodApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'obhodfot',
+      debugShowCheckedModeBanner: false,
+      themeMode: ThemeMode.dark,
+      theme: _buildTheme(),
+      scrollBehavior: const SpringScrollBehavior(),
+      builder: (context, child) => MediaQuery.withClampedTextScaling(
+        minScaleFactor: 1,
+        maxScaleFactor: 1,
+        child: _WindowFrame(child: child ?? const SizedBox.shrink()),
+      ),
+      home: const _HomeScreen(),
+    );
+  }
+}
+
+ThemeData _buildTheme() {
+  const scheme = ColorScheme.dark(
+    primary: _white,
+    onPrimary: Colors.black,
+    secondary: _white,
+    onSecondary: Colors.black,
+    surface: _bg,
+    onSurface: _white,
+    error: _white,
+    onError: Colors.black,
+  );
+
+  return ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.dark,
+    colorScheme: scheme,
+    fontFamily: _fontFamily,
+    scaffoldBackgroundColor: _bg,
+    canvasColor: _bg,
+    splashFactory: NoSplash.splashFactory,
+    splashColor: Colors.transparent,
+    highlightColor: Colors.transparent,
+    hoverColor: Colors.transparent,
+    focusColor: Colors.transparent,
+    dividerColor: _line,
+    disabledColor: _mutedDim,
+    pageTransitionsTheme: const PageTransitionsTheme(
+      builders: {
+        TargetPlatform.windows: _InstantPageTransitionsBuilder(),
+        TargetPlatform.linux: _InstantPageTransitionsBuilder(),
+        TargetPlatform.macOS: _InstantPageTransitionsBuilder(),
+      },
+    ),
+    textSelectionTheme: const TextSelectionThemeData(
+      cursorColor: _white,
+      selectionColor: Color(0x33FFFFFF),
+      selectionHandleColor: _white,
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: _bg,
+      hintStyle: const TextStyle(color: _muted, fontSize: 12.5),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      border: _outline(_line),
+      enabledBorder: _outline(_line),
+      focusedBorder: _outline(_white),
+      disabledBorder: _outline(_line),
+    ),
+    dialogTheme: const DialogThemeData(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+    ),
+    tooltipTheme: TooltipThemeData(
+      decoration: BoxDecoration(
+        color: const Color(0xFF1E1E1E),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      margin: const EdgeInsets.only(top: 12),
+      textStyle: const TextStyle(
+        color: _white,
+        fontSize: 12,
+        fontFamily: _fontFamily,
+        fontWeight: FontWeight.w500,
+      ),
+    ),
+    textTheme: const TextTheme(
+      bodyMedium: TextStyle(color: Color(0xFFEDEDED), fontSize: 13.5),
+    ),
+  );
+}
+
+OutlineInputBorder _outline(Color color, [double width = 1]) {
+  return OutlineInputBorder(
+    borderRadius: BorderRadius.circular(12),
+    borderSide: BorderSide(color: color, width: width),
+  );
+}
+
+class _InstantPageTransitionsBuilder extends PageTransitionsBuilder {
+  const _InstantPageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    return child;
+  }
+}
+
+/// iOS-подобное поведение прокрутки для всего приложения.
+///
+/// * [BouncingScrollPhysics] — резиновый overscroll и пружинная инерция.
+/// * [RawScrollbar] — тонкий полупрозрачный скроллбар у каждой области.
+/// * Мышиное колесо обрабатывается [SpringScrollController]: вместо
+///   мгновенного прыжка прокрутка плавно «доезжает» с мягким замедлением.
+class SpringScrollBehavior extends MaterialScrollBehavior {
+  const SpringScrollBehavior();
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) {
+    return const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+  }
+
+  @override
+  Widget buildScrollbar(
+    BuildContext context,
+    Widget child,
+    ScrollableDetails details,
+  ) {
+    final controller = details.controller;
+    if (controller == null) {
+      return child;
+    }
+    return RawScrollbar(
+      controller: controller,
+      thickness: 3,
+      radius: const Radius.circular(3),
+      thumbColor: Colors.white24,
+      crossAxisMargin: 2,
+      mainAxisMargin: 4,
+      timeToFade: const Duration(milliseconds: 650),
+      child: child,
+    );
+  }
+
+  @override
+  Widget buildOverscrollIndicator(
+    BuildContext context,
+    Widget child,
+    ScrollableDetails details,
+  ) {
+    return child;
+  }
+}
+
+/// Контроллер прокрутки с плавной пружинной реакцией на колесо мыши
+/// и тачпад. Обычная прокрутка в Flutter «телепортирует» контент на дельту
+/// колеса; здесь вместо этого запускается короткая анимация с доводчиком,
+/// поэтому колесо прокручивает контент мягко и с замедлением.
+class SpringScrollController extends ScrollController {
+  SpringScrollController({
+    super.initialScrollOffset,
+    super.keepScrollOffset,
+    super.debugLabel,
+    super.onAttach,
+    super.onDetach,
+  });
+
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) {
+    return _SpringScrollPosition(
+      physics: physics,
+      context: context,
+      initialPixels: initialScrollOffset,
+      keepScrollOffset: keepScrollOffset,
+      oldPosition: oldPosition,
+      debugLabel: debugLabel,
+    );
+  }
+}
+
+class _SpringScrollPosition extends ScrollPositionWithSingleContext {
+  _SpringScrollPosition({
+    required super.physics,
+    required super.context,
+    super.initialPixels,
+    super.keepScrollOffset,
+    super.oldPosition,
+    super.debugLabel,
+  });
+
+  /// Минимальная и максимальная длительность доводчика колеса мыши.
+  static const int _minWheelDurationMs = 90;
+  static const int _maxWheelDurationMs = 320;
+
+  /// Кривая доводчика: быстрый старт и мягкое затухание, как у пружины.
+  static const Curve _wheelCurve = Curves.easeOutCubic;
+
+  /// Накопленная цель прокрутки колесом. Позволяет нескольким тикам подряд
+  /// складываться в одну плавную траекторию, а не дёргаться на каждый тик.
+  double? _wheelTarget;
+
+  @override
+  void beginActivity(ScrollActivity? newActivity) {
+    // Любая активность, кроме нашей анимации колеса, отменяет накопленную цель.
+    if (newActivity is! DrivenScrollActivity) {
+      _wheelTarget = null;
+    }
+    super.beginActivity(newActivity);
+  }
+
+  @override
+  void pointerScroll(double delta) {
+    // Нулевая дельта — это сигнал отмены инерции (например, тачпад).
+    if (delta == 0) {
+      _wheelTarget = null;
+      goBallistic(0);
+      return;
+    }
+    if (!hasContentDimensions || !hasPixels || !hasViewportDimension) {
+      super.pointerScroll(delta);
+      return;
+    }
+
+    final double min = minScrollExtent;
+    final double max = maxScrollExtent;
+    if (min.isNaN || max.isNaN || min.isInfinite || max.isInfinite) {
+      super.pointerScroll(delta);
+      return;
+    }
+    // Контент целиком помещается в область — прокручивать нечего.
+    if (max - min < 0.5) {
+      return;
+    }
+    // Если в этот момент пружина возвращает контент из-за края, сначала
+    // аккуратно ставим его в границы: [DrivenScrollActivity] не умеет
+    // анимировать позицию за пределами списка.
+    if (pixels < min || pixels > max) {
+      jumpTo(pixels.clamp(min, max).toDouble());
+    }
+
+    final double base = (_wheelTarget ?? pixels).clamp(min, max);
+    final double target = (base + delta).clamp(min, max);
+    // Упёрлись в край в направлении прокрутки — плавно останавливаемся.
+    if ((target - base).abs() < 0.5) {
+      return;
+    }
+    _wheelTarget = target;
+
+    // Плавно доезжаем до накопленной цели. Повторные тики колеса
+    // продолжают анимацию с текущей позиции, поэтому быстрая прокрутка
+    // ощущается как один плавный «полёт» с инерцией.
+    final double distance = (target - pixels).abs();
+    final int millis = (_minWheelDurationMs + distance * 0.55).round().clamp(
+      _minWheelDurationMs,
+      _maxWheelDurationMs,
+    );
+    unawaited(
+      animateTo(
+        target,
+        duration: Duration(milliseconds: millis),
+        curve: _wheelCurve,
+      ).whenComplete(() {
+        // Если, пока анимация доезжала, колесо не накрутило новую цель —
+        // сбрасываем накопление, иначе следующие тики начнутся со старой.
+        if (_wheelTarget == target) {
+          _wheelTarget = null;
+        }
+      }),
+    );
+  }
+}
+
+/// Готовая обёртка над [SingleChildScrollView] с [SpringScrollController].
+/// Используется во всех прокручиваемых областях, чтобы колесо мыши везде
+/// работало с пружинным доводчиком.
+class SpringScrollView extends StatefulWidget {
+  const SpringScrollView({
+    super.key,
+    required this.child,
+    this.padding = EdgeInsets.zero,
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  State<SpringScrollView> createState() => _SpringScrollViewState();
+}
+
+class _SpringScrollViewState extends State<SpringScrollView> {
+  final SpringScrollController _controller = SpringScrollController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SingleChildScrollView(
+      controller: _controller,
+      padding: widget.padding,
+      child: widget.child,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Модель
+// ---------------------------------------------------------------------------
+class _Profile {
+  const _Profile({required this.file, this.content = '', this.pinned = false});
+
+  final String file;
+  final String content;
+  final bool pinned;
+}
+
+// ---------------------------------------------------------------------------
+// Клиент core.exe (только dart:io, таймаут 2 секунды)
+// ---------------------------------------------------------------------------
+class _CoreApi {
+  static const String _host = '127.0.0.1';
+  static const int _port = 17890;
+  static const Duration _timeout = Duration(seconds: 2);
+
+  final HttpClient _client = HttpClient()
+    ..connectionTimeout = _timeout
+    ..idleTimeout = const Duration(seconds: 2);
+
+  Future<Map<String, dynamic>?> _request(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    Duration timeout = _timeout,
+  }) async {
+    try {
+      final request = await _client
+          .openUrl(method, Uri.parse('http://$_host:$_port$path'))
+          .timeout(timeout);
+      if (body != null) {
+        request.headers.contentType = ContentType.json;
+        request.write(jsonEncode(body));
+      }
+      final response = await request.close().timeout(timeout);
+      final text = await response
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .join()
+          .timeout(timeout);
+
+      Map<String, dynamic> data;
+      if (text.trim().isEmpty) {
+        data = <String, dynamic>{};
+      } else {
+        final decoded = jsonDecode(text);
+        data = decoded is Map<String, dynamic>
+            ? decoded
+            : <String, dynamic>{'data': decoded};
+      }
+      data['_status'] = response.statusCode;
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> status() => _request('GET', '/status');
+
+  Future<List<_Profile>?> profiles() async {
+    final response = await _request('GET', '/profiles');
+    if (response == null || response['_status'] != 200) {
+      return null;
+    }
+    final raw = response['profiles'];
+    if (raw is! List) {
+      return null;
+    }
+    final result = <_Profile>[];
+    for (final item in raw) {
+      if (item is! Map) {
+        continue;
+      }
+      final name = item['name'];
+      if (name is String && name.isNotEmpty) {
+        final content = item['content'];
+        result.add(
+          _Profile(
+            file: name,
+            content: content is String ? content : '',
+            pinned: item['pinned'] == true,
+          ),
+        );
+      }
+    }
+    return result;
+  }
+
+  Future<String?> start(String profile) async {
+    final response = await _request(
+      'POST',
+      '/start',
+      body: <String, dynamic>{'profile': profile},
+    );
+    return _errorOf(response, 'core.exe не отвечает');
+  }
+
+  Future<String?> stop({Duration timeout = _timeout}) async {
+    final response = await _request(
+      'POST',
+      '/stop',
+      body: const <String, dynamic>{},
+      timeout: timeout,
+    );
+    return _errorOf(response, 'core.exe не отвечает');
+  }
+
+  Future<void> shutdown() async {
+    try {
+      await _request(
+        'POST',
+        '/shutdown',
+        body: const <String, dynamic>{},
+        timeout: const Duration(seconds: 2),
+      );
+    } catch (_) {
+      // core.exe мог уже завершиться — это нормально.
+    }
+  }
+
+  Future<String?> saveProfile(String name, String content) async {
+    final response = await _request(
+      'POST',
+      '/profiles/save',
+      body: <String, dynamic>{'name': name, 'content': content},
+    );
+    return _errorOf(response, 'core.exe не отвечает');
+  }
+
+  Future<String?> deleteProfile(String name) async {
+    final response = await _request(
+      'POST',
+      '/profiles/delete',
+      body: <String, dynamic>{'name': name},
+    );
+    return _errorOf(response, 'core.exe не отвечает');
+  }
+
+  Future<Map<String, dynamic>?> createCustomProfile({
+    required String name,
+    required String exe,
+    required List<String> services,
+    required String customDomains,
+    required String customPorts,
+    required bool pin,
+    required bool startNow,
+  }) {
+    return _request(
+      'POST',
+      '/profiles/create-custom',
+      body: <String, dynamic>{
+        'name': name,
+        'exe': exe,
+        'services': services,
+        'custom_domains': customDomains,
+        'custom_ports': customPorts,
+        'pin': pin,
+        'start_now': startNow,
+      },
+      timeout: const Duration(seconds: 20),
+    );
+  }
+
+  Future<String?> togglePin(String name) async {
+    final response = await _request(
+      'POST',
+      '/profiles/toggle-pin',
+      body: <String, dynamic>{'name': name},
+    );
+    return _errorOf(response, 'core.exe не отвечает');
+  }
+
+  Future<Map<String, dynamic>?> checkServices(List<String> urls) {
+    return _request(
+      'POST',
+      '/check-services',
+      body: <String, dynamic>{'urls': urls},
+      timeout: const Duration(seconds: 30),
+    );
+  }
+
+  Future<Map<String, dynamic>?> settings() {
+    return _request('GET', '/settings', timeout: const Duration(seconds: 10));
+  }
+
+  Future<Map<String, dynamic>?> saveSettings(Map<String, dynamic> body) {
+    return _request(
+      'POST',
+      '/settings',
+      body: body,
+      timeout: const Duration(seconds: 25),
+    );
+  }
+
+  Future<Map<String, dynamic>?> updateLists() {
+    return _request(
+      'POST',
+      '/update-lists',
+      body: const <String, dynamic>{},
+      timeout: const Duration(seconds: 20),
+    );
+  }
+
+  Future<Map<String, dynamic>?> optimizePresets() {
+    return _request(
+      'POST',
+      '/optimize-presets',
+      body: const <String, dynamic>{},
+      timeout: const Duration(seconds: 25),
+    );
+  }
+
+  Future<Map<String, dynamic>?> autotestStart() {
+    return _request(
+      'POST',
+      '/autotest',
+      body: const <String, dynamic>{},
+      timeout: const Duration(seconds: 10),
+    );
+  }
+
+  Future<Map<String, dynamic>?> autotestStatus() {
+    return _request(
+      'GET',
+      '/autotest/status',
+      timeout: const Duration(seconds: 4),
+    );
+  }
+
+  Future<Map<String, dynamic>?> autotestCancel() {
+    return _request(
+      'POST',
+      '/autotest/cancel',
+      body: const <String, dynamic>{},
+      timeout: const Duration(seconds: 4),
+    );
+  }
+
+  String? errorOf(Map<String, dynamic>? response, String fallback) {
+    return _errorOf(response, fallback);
+  }
+
+  String? _errorOf(Map<String, dynamic>? response, String fallback) {
+    if (response == null) {
+      return fallback;
+    }
+    final status = response['_status'];
+    if (status == 200) {
+      return null;
+    }
+    final error = response['error'];
+    if (error is String && error.trim().isNotEmpty) {
+      return error;
+    }
+    return '$fallback (HTTP $status)';
+  }
+
+  void close() {
+    _client.close(force: true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Экран
+// ---------------------------------------------------------------------------
+class _HomeScreen extends StatefulWidget {
+  const _HomeScreen();
+
+  @override
+  State<_HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<_HomeScreen>
+    with WindowListener, tray.TrayListener {
+  static const String _systemProfile = 'maintroll.bat';
+
+  final _CoreApi _api = _CoreApi();
+  final List<_Profile> _profiles = [const _Profile(file: _systemProfile)];
+
+  bool _active = false;
+  int _selected = 0;
+
+  // Настройки (troll_obhodfot\settings.json).
+  bool _autoStart = false;
+  bool _runOnOpen = false;
+  bool _minimizeToTray = false;
+  bool _dnsProtection = false;
+  bool _settingsLoaded = false;
+  bool _autoBypassStarted = false;
+  String? _lastProfile;
+  String? _settingsNote;
+
+  // Защита от спама модальных окон и повторных запусков процессов.
+  bool _isDialogOpen = false;
+  bool _isEditorOpen = false;
+  bool _importing = false;
+  bool _settingsSaving = false;
+  StateSetter? _profilesDialogSetState;
+
+  // Автоподбор профилей.
+  bool _isAutoTesting = false;
+  bool _autoTestStarting = false;
+  String? _autoTestCurrent;
+  int _autoTestDone = 0;
+  int _autoTestTotal = 0;
+  Map<String, Map<String, dynamic>> _autoTestResults = {};
+  String? _autoTestBest;
+  int? _autoTestBestLatency;
+  bool _autoTestApplied = false;
+  String? _autoTestMessage;
+  String? _autoTestError;
+  Timer? _autoTestTimer;
+  int _autoTestMisses = 0;
+
+  // Трей.
+  bool _trayReady = false;
+  bool _exiting = false;
+
+  bool _diagVisible = true;
+  bool _booting = true;
+  bool _diagFailed = false;
+  double _progress = 0.08;
+  String _status = 'Проверка системы: Windows...';
+  int? _ping;
+  bool _networkOk = true;
+  bool _pingBusy = false;
+  String _osVersion = '';
+
+  // Состояние core.exe
+  String? _activeProfile;
+  String? _backendError;
+  String? _operationStatus;
+  bool _backendReady = false;
+  bool _isAdmin = false;
+  bool _busy = false;
+  bool _startingBackend = false;
+  bool _polling = false;
+  bool _shutdownStarted = false;
+  bool _apiClosed = false;
+  Timer? _statusTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _osVersion = Platform.operatingSystemVersion;
+    windowManager.addListener(this);
+    _runDiagnostics();
+    unawaited(_bootstrapBackend());
+    unawaited(_initTray());
+    _statusTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_pollStatus()),
+    );
+  }
+
+  @override
+  void dispose() {
+    _statusTimer?.cancel();
+    _autoTestTimer?.cancel();
+    windowManager.removeListener(this);
+    if (_trayReady) {
+      tray.trayManager.removeListener(this);
+      unawaited(tray.trayManager.destroy());
+    }
+    _closeApi();
+    super.dispose();
+  }
+
+  // -------------------------------------------------------------------------
+  // Связь с core.exe
+  // -------------------------------------------------------------------------
+
+  String get _selectedFile {
+    if (_profiles.isEmpty) {
+      return '';
+    }
+    if (_selected < 0 || _selected >= _profiles.length) {
+      return _profiles.first.file;
+    }
+    return _profiles[_selected].file;
+  }
+
+  String get _statusLine {
+    if (_isAutoTesting) {
+      if (_autoTestCurrent != null) {
+        return 'Тест: $_autoTestCurrent ($_autoTestDone/$_autoTestTotal)...';
+      }
+      return _autoTestMessage ?? 'Автоподбор профилей...';
+    }
+    if (_operationStatus != null) {
+      return _operationStatus!;
+    }
+    if (_busy) {
+      return 'Подключение к core.exe...';
+    }
+    if (_backendError != null) {
+      return _backendError!;
+    }
+    if (!_backendReady) {
+      return 'Запустите core.exe от имени администратора';
+    }
+    if (!_isAdmin) {
+      return 'Запустите core.exe от имени администратора';
+    }
+    return '${_active ? 'Включено' : 'Отключено'} • '
+        '${_active ? (_activeProfile ?? _selectedFile) : _selectedFile}';
+  }
+
+  String _friendlyError(String error) {
+    final lower = error.toLowerCase();
+    if (lower.contains('администратор') ||
+        lower.contains('access is denied') ||
+        lower.contains('отказано в доступе') ||
+        lower.contains('elevat')) {
+      return 'Запустите core.exe от имени администратора';
+    }
+    return error;
+  }
+
+  void _applyStatus(Map<String, dynamic> status) {
+    final running = status['running'] == true;
+    final admin = status['is_admin'] == true;
+    final engine = status['engine_found'] == true;
+    final rawProfile = status['active_profile'];
+    final active = rawProfile is String ? rawProfile.trim() : '';
+    final wasActive = _active;
+
+    _isAdmin = admin;
+    _active = running;
+
+    if (running && active.isNotEmpty) {
+      _activeProfile = active;
+      _lastProfile = active;
+      if (!_busy) {
+        final index = _profiles.indexWhere((profile) => profile.file == active);
+        if (index >= 0) {
+          _selected = index;
+        }
+      }
+    } else if (!running) {
+      _activeProfile = null;
+    }
+
+    if (!engine) {
+      _backendError = 'Движок troll_obhodfot не найден';
+    } else if (_backendError == 'Движок troll_obhodfot не найден') {
+      _backendError = null;
+    }
+
+    if (wasActive != _active) {
+      unawaited(_updateTrayMenu());
+    }
+  }
+
+  Future<void> _bootstrapBackend() async {
+    final ready = await _ensureBackend();
+    if (!ready || !mounted) {
+      return;
+    }
+    await _reloadProfiles();
+    await _refreshStatusQuiet();
+    await _loadSettings();
+  }
+
+  Future<bool> _ensureBackend({bool allowLaunch = true}) async {
+    // 1. Быстрый опрос уже запущенного сервиса.
+    final quick = await _api.status();
+    if (quick != null) {
+      if (mounted) {
+        setState(() {
+          _backendReady = true;
+          _backendError = null;
+          _applyStatus(quick);
+        });
+      }
+      return true;
+    }
+
+    if (!allowLaunch) {
+      return false;
+    }
+
+    // 2. Кто-то уже запускает core.exe — просто ждём.
+    if (_startingBackend) {
+      for (var i = 0; i < 30; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        final status = await _api.status();
+        if (status != null) {
+          if (mounted) {
+            setState(() {
+              _backendReady = true;
+              _backendError = null;
+              _applyStatus(status);
+            });
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // 3. Автоподъём core.exe с правами администратора.
+    _startingBackend = true;
+    if (!_busy && mounted) {
+      setState(() {
+        _backendError = null;
+        _operationStatus = 'Запуск core.exe...';
+      });
+    }
+
+    try {
+      final corePath = _findCoreExe();
+      if (corePath == null) {
+        if (mounted) {
+          setState(() {
+            _backendReady = false;
+            _backendError = 'core.exe не найден. Запустите core.exe от имени администратора';
+          });
+        }
+        return false;
+      }
+
+      final launched = await _launchCoreElevated(corePath);
+      if (!launched) {
+        if (mounted) {
+          setState(() {
+            _backendReady = false;
+            _backendError = 'Запустите core.exe от имени администратора';
+          });
+        }
+        return false;
+      }
+
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      for (var i = 0; i < 12; i++) {
+        final status = await _api.status();
+        if (status != null) {
+          if (mounted) {
+            setState(() {
+              _backendReady = true;
+              _backendError = null;
+              _applyStatus(status);
+            });
+          }
+          return true;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
+
+      if (mounted) {
+        setState(() {
+          _backendReady = false;
+          _backendError = 'Запустите core.exe от имени администратора';
+        });
+      }
+      return false;
+    } finally {
+      _startingBackend = false;
+      if (!_busy && mounted) {
+        setState(() => _operationStatus = null);
+      }
+    }
+  }
+
+  String? _findCoreExe() {
+    final candidates = <String>[];
+    final separator = Platform.pathSeparator;
+
+    try {
+      var directory = File(Platform.resolvedExecutable).parent;
+      for (var i = 0; i < 5; i++) {
+        candidates.add('${directory.path}${separator}core.exe');
+        final parent = directory.parent;
+        if (parent.path == directory.path) {
+          break;
+        }
+        directory = parent;
+      }
+    } catch (_) {
+      // ignore
+    }
+
+    candidates.add('${Directory.current.path}${separator}core.exe');
+    candidates.add(
+      '${Directory.current.path}${separator}backend_go${separator}core.exe',
+    );
+
+    for (final candidate in candidates) {
+      try {
+        if (File(candidate).existsSync()) {
+          return candidate;
+        }
+      } catch (_) {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  Future<bool> _launchCoreElevated(String path) async {
+    try {
+      final escaped = path.replaceAll("'", "''");
+      final result = await Process.run(
+        'powershell',
+        <String>[
+          '-NoProfile',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          "Start-Process -FilePath '$escaped' -Verb RunAs -WindowStyle Hidden",
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 20));
+      return result.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _reloadProfiles({String? preferFile}) async {
+    final loaded = await _api.profiles();
+    if (!mounted || loaded == null || loaded.isEmpty) {
+      return;
+    }
+    setState(() {
+      final keep = preferFile ?? _selectedFile;
+      _profiles
+        ..clear()
+        ..addAll(loaded);
+
+      var index = _profiles.indexWhere((profile) => profile.file == keep);
+      if (index < 0 && _activeProfile != null) {
+        index = _profiles.indexWhere(
+          (profile) => profile.file == _activeProfile,
+        );
+      }
+      if (index < 0) {
+        index = 0;
+      }
+      _selected = index;
+    });
+  }
+
+  Future<void> _pollStatus() async {
+    if (_polling || _busy || _startingBackend) {
+      return;
+    }
+    _polling = true;
+    try {
+      final status = await _api.status();
+      if (!mounted) {
+        return;
+      }
+      if (status == null) {
+        if (_backendReady) {
+          setState(() {
+            _backendReady = false;
+            _active = false;
+            _activeProfile = null;
+            _backendError = 'core.exe не отвечает. Запустите core.exe от имени администратора';
+          });
+        }
+        return;
+      }
+      setState(() {
+        _backendReady = true;
+        _applyStatus(status);
+        if (_backendError ==
+            'core.exe не отвечает. Запустите core.exe от имени администратора') {
+          _backendError = null;
+        }
+      });
+      if (!_settingsLoaded) {
+        unawaited(_loadSettings());
+      }
+    } finally {
+      _polling = false;
+    }
+  }
+
+  Future<void> _refreshStatusQuiet() async {
+    final status = await _api.status();
+    if (!mounted || status == null) {
+      return;
+    }
+    setState(() {
+      _backendReady = true;
+      _applyStatus(status);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Настройки
+  // -------------------------------------------------------------------------
+
+  void _applySettingsSnapshot(Map<dynamic, dynamic> raw) {
+    _autoStart = raw['autostart_windows'] == true;
+    _runOnOpen = raw['autostart_bypass'] == true;
+    _minimizeToTray = raw['minimize_to_tray'] == true;
+    _dnsProtection = raw['dns_protection'] == true;
+    final last = raw['last_profile'];
+    _lastProfile = last is String && last.trim().isNotEmpty
+        ? last.trim()
+        : _lastProfile;
+  }
+
+  Future<void> _loadSettings() async {
+    final response = await _api.settings();
+    if (!mounted || response == null || response['_status'] != 200) {
+      return;
+    }
+    final raw = response['settings'];
+    if (raw is! Map) {
+      return;
+    }
+    setState(() {
+      _settingsLoaded = true;
+      _applySettingsSnapshot(raw);
+    });
+    unawaited(_updateTrayMenu());
+    await _maybeAutoStartBypass();
+  }
+
+  Future<bool> _pushSettings({String? okNote}) async {
+    final response = await _api.saveSettings(<String, dynamic>{
+      'autostart_windows': _autoStart,
+      'autostart_bypass': _runOnOpen,
+      'minimize_to_tray': _minimizeToTray,
+      'dns_protection': _dnsProtection,
+      'last_profile': _lastProfile ?? '',
+      'app_path': Platform.resolvedExecutable,
+    });
+    if (!mounted) {
+      return false;
+    }
+    final error = _api.errorOf(response, 'core.exe не отвечает');
+    if (error != null) {
+      setState(() => _settingsNote = _friendlyError(error));
+      return false;
+    }
+
+    final raw = response?['settings'];
+    if (raw is Map) {
+      setState(() => _applySettingsSnapshot(raw));
+    }
+    final warnings = response?['warnings'];
+    final warningText = warnings is List
+        ? warnings
+              .whereType<String>()
+              .where((item) => item.trim().isNotEmpty)
+              .join(' • ')
+        : '';
+    setState(() {
+      _settingsNote = warningText.isNotEmpty
+          ? warningText
+          : (okNote ?? 'Настройки сохранены');
+    });
+    unawaited(_updateTrayMenu());
+    return true;
+  }
+
+  Future<void> _changeSetting(String key, bool value) async {
+    if (_settingsSaving) {
+      return;
+    }
+    _settingsSaving = true;
+    try {
+      final previous = <String, bool>{
+        'autostart': _autoStart,
+        'bypass': _runOnOpen,
+        'tray': _minimizeToTray,
+        'dns': _dnsProtection,
+      }[key];
+
+      setState(() => _setSettingValue(key, value));
+      _profilesDialogSetState?.call(() {});
+
+      void revert() {
+        if (!mounted || previous == null) {
+          return;
+        }
+        setState(() => _setSettingValue(key, previous));
+        _profilesDialogSetState?.call(() {});
+      }
+
+      final ready = await _ensureBackend();
+      if (!ready) {
+        revert();
+        if (mounted) {
+          setState(() {
+            _settingsNote = 'core.exe не отвечает — настройка не сохранена';
+          });
+        }
+        _profilesDialogSetState?.call(() {});
+        return;
+      }
+
+      final labels = <String, String>{
+        'autostart': 'Автозапуск с Windows',
+        'bypass': 'Запуск обхода при входе',
+        'tray': 'Сворачивание в трей',
+        'dns': 'Защита DNS (1.1.1.1 / DoH)',
+      };
+      final label = labels[key] ?? 'Настройка';
+      final ok = await _pushSettings(
+        okNote: '$label: ${value ? 'включено' : 'выключено'}',
+      );
+      if (!ok) {
+        revert();
+        await _loadSettings();
+        _profilesDialogSetState?.call(() {});
+      }
+    } finally {
+      _settingsSaving = false;
+    }
+  }
+
+  void _setSettingValue(String key, bool value) {
+    if (key == 'autostart') {
+      _autoStart = value;
+    } else if (key == 'bypass') {
+      _runOnOpen = value;
+    } else if (key == 'tray') {
+      _minimizeToTray = value;
+    } else if (key == 'dns') {
+      _dnsProtection = value;
+    }
+  }
+
+  Future<void> _maybeAutoStartBypass() async {
+    if (_autoBypassStarted || !_runOnOpen || _active || _busy) {
+      return;
+    }
+    // Список профилей мог ещё не загрузиться — подтягиваем его.
+    if (_profiles.length <= 1) {
+      await _reloadProfiles();
+      if (!mounted) {
+        return;
+      }
+    }
+    final preferred = _lastProfile;
+    String? profile;
+    if (preferred != null && _profiles.any((item) => item.file == preferred)) {
+      profile = preferred;
+    } else if (_profiles.isNotEmpty) {
+      profile = _profiles.first.file;
+    }
+    if (profile == null || profile.isEmpty) {
+      return;
+    }
+
+    _autoBypassStarted = true;
+    if (mounted) {
+      setState(() {
+        _busy = true;
+        _operationStatus = 'Автозапуск обхода...';
+      });
+    }
+    try {
+      await _startProfile(profile);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _operationStatus = null;
+        });
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Системный трей
+  // -------------------------------------------------------------------------
+
+  Future<void> _initTray() async {
+    try {
+      tray.trayManager.addListener(this);
+      await tray.trayManager.setIcon('assets/app_icon_32.png', iconSize: 18);
+      await tray.trayManager.setToolTip('obhodfot');
+      _trayReady = true;
+      await _updateTrayMenu();
+    } catch (_) {
+      _trayReady = false;
+    }
+  }
+
+  Future<void> _updateTrayMenu() async {
+    if (!_trayReady) {
+      return;
+    }
+    try {
+      await tray.trayManager.setContextMenu(
+        tray.Menu(
+          items: <tray.MenuItem>[
+            tray.MenuItem(
+              key: 'open',
+              label: 'Открыть obhodfot',
+              onClick: (_) => unawaited(_showFromTray()),
+            ),
+            tray.MenuItem.separator(),
+            tray.MenuItem(
+              key: 'toggle',
+              label: _active ? 'Выключить обход' : 'Включить обход',
+              onClick: (_) => unawaited(_toggleRunning()),
+            ),
+            tray.MenuItem.separator(),
+            tray.MenuItem(
+              key: 'exit',
+              label: 'Выход',
+              onClick: (_) => unawaited(_exitApp()),
+            ),
+          ],
+        ),
+      );
+    } catch (_) {
+      // Трей недоступен — приложение продолжает работать как обычно.
+    }
+  }
+
+  Future<void> _showFromTray() async {
+    try {
+      await windowManager.setSkipTaskbar(false);
+      await windowManager.show();
+      await windowManager.focus();
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  Future<void> _hideToTray() async {
+    try {
+      await windowManager.setSkipTaskbar(true);
+      await windowManager.hide();
+    } catch (_) {
+      // ignore
+    }
+  }
+
+  @override
+  void onTrayIconMouseDown() {
+    unawaited(_showFromTray());
+  }
+
+  @override
+  void onTrayIconRightMouseDown() {
+    unawaited(tray.trayManager.popUpContextMenu());
+  }
+
+  Future<void> _exitApp() async {
+    if (_exiting) {
+      return;
+    }
+    _exiting = true;
+    unawaited(_api.autotestCancel());
+    await _shutdownBackend();
+    try {
+      await tray.trayManager.destroy();
+    } catch (_) {
+      // ignore
+    }
+    _trayReady = false;
+    await windowManager.destroy();
+  }
+
+  Future<bool> _startProfile(String file) async {
+    if (file.isEmpty) {
+      if (mounted) {
+        setState(() => _backendError = 'Профиль не выбран');
+      }
+      return false;
+    }
+
+    final ready = await _ensureBackend();
+    if (!ready) {
+      if (mounted) {
+        setState(() {
+          _backendError ??= 'Запустите core.exe от имени администратора';
+        });
+      }
+      return false;
+    }
+
+    final error = await _api.start(file);
+    if (error != null) {
+      // core.exe мог не успеть ответить за 2 секунды, но фактически
+      // поднять фильтр. Проверяем реальное состояние ещё раз.
+      for (var attempt = 0; attempt < 4; attempt++) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        final status = await _api.status();
+        if (status != null &&
+            status['running'] == true &&
+            status['active_profile'] == file) {
+          if (mounted) {
+            setState(() {
+              _active = true;
+              _activeProfile = file;
+              _backendError = null;
+            });
+          }
+          await _reloadProfiles(preferFile: file);
+          return true;
+        }
+      }
+
+      if (mounted) {
+        setState(() => _backendError = _friendlyError(error));
+      }
+      await _refreshStatusQuiet();
+      return false;
+    }
+
+    if (mounted) {
+      setState(() {
+        _active = true;
+        _activeProfile = file;
+        _backendError = null;
+      });
+    }
+    await _reloadProfiles(preferFile: file);
+    return true;
+  }
+
+  Future<void> _stopProfile() async {
+    final error = await _api.stop();
+    if (error != null) {
+      if (mounted) {
+        setState(() => _backendError = _friendlyError(error));
+      }
+      await _refreshStatusQuiet();
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _active = false;
+        _activeProfile = null;
+        _backendError = null;
+      });
+    }
+  }
+
+  Future<void> _selectProfile(String file) async {
+    final index = _profiles.indexWhere((profile) => profile.file == file);
+    if (index < 0) {
+      return;
+    }
+
+    final previousActive = _activeProfile;
+    setState(() {
+      _selected = index;
+      _backendError = null;
+    });
+
+    if (!_active || previousActive == file) {
+      return;
+    }
+    if (_busy) {
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _operationStatus = 'Переключение профиля...';
+    });
+    try {
+      await _startProfile(file);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _operationStatus = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _refreshAfterProfilesChanged() async {
+    await _refreshStatusQuiet();
+  }
+
+  // -------------------------------------------------------------------------
+  // Автоподбор лучшего .bat
+  // -------------------------------------------------------------------------
+
+  Future<void> _startAutotest() async {
+    if (_isAutoTesting || _autoTestStarting) {
+      return;
+    }
+    _autoTestStarting = true;
+    try {
+      final ready = await _ensureBackend();
+      if (!ready) {
+        if (mounted) {
+          setState(() {
+            _backendError ??= 'Запустите core.exe от имени администратора';
+          });
+        }
+        return;
+      }
+
+      setState(() {
+        _isAutoTesting = true;
+        _autoTestCurrent = null;
+        _autoTestDone = 0;
+        _autoTestTotal = 0;
+        _autoTestResults = {};
+        _autoTestBest = null;
+        _autoTestBestLatency = null;
+        _autoTestApplied = false;
+        _autoTestMessage = 'Запуск автоподбора...';
+        _autoTestError = null;
+      });
+      _profilesDialogSetState?.call(() {});
+
+      final response = await _api.autotestStart();
+      final error = _api.errorOf(response, 'core.exe не отвечает');
+      if (error != null) {
+        if (!mounted) {
+          return;
+        }
+        setState(() {
+          _isAutoTesting = false;
+          _autoTestMessage = null;
+          _backendError = _friendlyError(error);
+        });
+        _profilesDialogSetState?.call(() {});
+        return;
+      }
+      _startAutotestPolling();
+    } finally {
+      _autoTestStarting = false;
+    }
+  }
+
+  void _startAutotestPolling() {
+    _autoTestTimer?.cancel();
+    _autoTestTimer = Timer.periodic(
+      const Duration(milliseconds: 700),
+      (_) => unawaited(_pollAutotest()),
+    );
+    unawaited(_pollAutotest());
+  }
+
+  Future<void> _pollAutotest() async {
+    final response = await _api.autotestStatus();
+    if (!mounted) {
+      return;
+    }
+    if (response == null) {
+      _autoTestMisses++;
+      if (_autoTestMisses >= 10 && _isAutoTesting) {
+        _autoTestTimer?.cancel();
+        _autoTestTimer = null;
+        setState(() {
+          _isAutoTesting = false;
+          _autoTestError = 'core.exe не отвечает';
+          _autoTestMessage = null;
+        });
+        _profilesDialogSetState?.call(() {});
+      }
+      return;
+    }
+    _autoTestMisses = 0;
+    final running = response['running'] == true;
+    final resultsRaw = response['results'];
+    final results = <String, Map<String, dynamic>>{};
+    if (resultsRaw is List) {
+      for (final item in resultsRaw) {
+        if (item is Map) {
+          final name = item['profile'];
+          if (name is String && name.isNotEmpty) {
+            results[name] = Map<String, dynamic>.from(item);
+          }
+        }
+      }
+    }
+    final current = response['current'];
+    final best = response['best'];
+    final message = response['message'];
+    final error = response['error'];
+
+    setState(() {
+      _autoTestResults = results;
+      _autoTestDone = results.length;
+      _autoTestTotal =
+          (response['total_profiles'] as num?)?.toInt() ?? _autoTestTotal;
+      _autoTestCurrent = current is String && current.isNotEmpty
+          ? current
+          : null;
+      _autoTestBest = best is String && best.isNotEmpty ? best : null;
+      _autoTestBestLatency = (response['best_latency'] as num?)?.toInt();
+      _autoTestApplied = response['applied'] == true;
+      _autoTestMessage = message is String && message.isNotEmpty
+          ? message
+          : _autoTestMessage;
+      _autoTestError = error is String && error.isNotEmpty ? error : null;
+      if (running) {
+        _isAutoTesting = true;
+      }
+    });
+    _profilesDialogSetState?.call(() {});
+
+    if (!running && _isAutoTesting) {
+      _autoTestTimer?.cancel();
+      _autoTestTimer = null;
+      await _finishAutotest();
+    }
+  }
+
+  Future<void> _finishAutotest() async {
+    if (mounted) {
+      setState(() => _isAutoTesting = false);
+    }
+    if (_autoTestError != null && mounted) {
+      setState(() => _backendError = _friendlyError(_autoTestError!));
+    }
+    await _refreshStatusQuiet();
+    await _reloadProfiles(preferFile: _autoTestBest);
+    if (!mounted) {
+      return;
+    }
+    if (_autoTestBest != null) {
+      final index = _profiles.indexWhere((item) => item.file == _autoTestBest);
+      if (index >= 0) {
+        setState(() => _selected = index);
+      }
+    }
+    final note =
+        _autoTestMessage ??
+        (_autoTestBest != null
+            ? 'Лучший: $_autoTestBest'
+                  '${_autoTestBestLatency != null ? ' ($_autoTestBestLatency мс)' : ''}'
+            : 'Автоподбор завершён');
+    final appliedNote = _autoTestApplied ? 'Автоприменён • $note' : note;
+    setState(() => _operationStatus = appliedNote);
+    _profilesDialogSetState?.call(() {});
+    unawaited(
+      Future<void>.delayed(const Duration(seconds: 4), () {
+        if (mounted && _operationStatus == appliedNote) {
+          setState(() => _operationStatus = null);
+        }
+      }),
+    );
+  }
+
+  Future<void> _cancelAutotest() async {
+    if (!_isAutoTesting) {
+      return;
+    }
+    setState(() => _autoTestMessage = 'Остановка автоподбора...');
+    _profilesDialogSetState?.call(() {});
+    await _api.autotestCancel();
+  }
+
+  // -------------------------------------------------------------------------
+  // Обновление баз и пресеты
+  // -------------------------------------------------------------------------
+
+  Future<String> _updateLists() async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      return 'core.exe не отвечает';
+    }
+    final response = await _api.updateLists();
+    final error = _api.errorOf(response, 'core.exe не отвечает');
+    if (error != null) {
+      final text = 'Ошибка: ${_friendlyError(error)}';
+      if (mounted) {
+        setState(() => _settingsNote = text);
+      }
+      return text;
+    }
+    final checked = (response?['checked'] as num?)?.toInt() ?? 0;
+    final added = (response?['added'] as num?)?.toInt() ?? 0;
+    final total = (response?['total'] as num?)?.toInt() ?? 0;
+    final excluded = (response?['excluded_added'] as num?)?.toInt() ?? 0;
+    final text =
+        'Проверено $checked • добавлено $added • всего $total • исключений +$excluded';
+    if (mounted) {
+      setState(() => _settingsNote = text);
+    }
+    return text;
+  }
+
+  Future<String> _optimizePresets() async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      return 'core.exe не отвечает';
+    }
+    final response = await _api.optimizePresets();
+    final error = _api.errorOf(response, 'core.exe не отвечает');
+    if (error != null) {
+      final text = 'Ошибка: ${_friendlyError(error)}';
+      if (mounted) {
+        setState(() => _settingsNote = text);
+      }
+      return text;
+    }
+    final profiles = (response?['profiles'] as num?)?.toInt() ?? 0;
+    final patchedRaw = response?['patched_profiles'];
+    final patched = patchedRaw is List ? patchedRaw.length : 0;
+    final added = (response?['general_added'] as num?)?.toInt() ?? 0;
+    final text =
+        'Пресеты: ИИ-домены +$added • проверено $profiles .bat • исправлено $patched';
+    if (mounted) {
+      setState(() => _settingsNote = text);
+    }
+    await _reloadProfiles();
+    _profilesDialogSetState?.call(() {});
+    return text;
+  }
+
+  Future<bool> _openCodeEditor(
+    _Profile profile, {
+    bool fromProfiles = false,
+  }) async {
+    if (_isEditorOpen) {
+      return false;
+    }
+    if (_isDialogOpen && !fromProfiles) {
+      return false;
+    }
+    _isEditorOpen = true;
+    final wasDialogOpen = _isDialogOpen;
+    _isDialogOpen = true;
+
+    final saved =
+        await _showSpringDialog<bool>(
+          (dialogContext) => _CodeDialog(
+            fileName: profile.file,
+            initialContent: profile.content,
+            onSave: (content) => _api.saveProfile(profile.file, content),
+          ),
+        ).whenComplete(() {
+          _isDialogOpen = wasDialogOpen;
+          _isEditorOpen = false;
+        });
+
+    if (saved != true) {
+      return false;
+    }
+    await _reloadProfiles(preferFile: profile.file);
+    return true;
+  }
+
+  String _uniqueFileName(String source) {
+    var base = source
+        .trim()
+        .replaceAll(RegExp(r'[\\/:*?"<>|]+'), '')
+        .replaceAll(RegExp(r'\s+'), '_');
+    if (base.isEmpty) {
+      base = 'imported_profile';
+    }
+    if (!base.toLowerCase().endsWith('.bat')) {
+      base = '$base.bat';
+    }
+
+    var file = base;
+    var counter = 2;
+    while (_profiles.any(
+      (profile) => profile.file.toLowerCase() == file.toLowerCase(),
+    )) {
+      final dot = base.lastIndexOf('.');
+      final stem = dot > 0 ? base.substring(0, dot) : base;
+      final extension = dot > 0 ? base.substring(dot) : '';
+      file = '${stem}_$counter$extension';
+      counter++;
+    }
+    return file;
+  }
+
+  Future<void> _importProfile() async {
+    if (_importing) {
+      return;
+    }
+    _importing = true;
+    try {
+      final ready = await _ensureBackend();
+      if (!ready) {
+        return;
+      }
+
+      final path = await _pickBatFile();
+      if (path == null) {
+        return;
+      }
+
+      String content;
+      try {
+        final bytes = await File(path).readAsBytes();
+        content = utf8.decode(bytes, allowMalformed: true);
+      } catch (_) {
+        if (mounted) {
+          setState(() => _backendError = 'Не удалось прочитать выбранный .bat');
+        }
+        return;
+      }
+
+      final sourceName = path.split(RegExp(r'[\\/]')).last;
+      final name = _uniqueFileName(sourceName);
+      final error = await _api.saveProfile(name, content);
+      if (error != null) {
+        if (mounted) {
+          setState(() => _backendError = _friendlyError(error));
+        }
+        return;
+      }
+
+      await _reloadProfiles(preferFile: name);
+      await _selectProfile(name);
+    } finally {
+      _importing = false;
+    }
+  }
+
+  Future<String?> _pickBatFile() async {
+    const script = r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Filter = 'Batch files (*.bat)|*.bat|All files (*.*)|*.*'
+$dialog.Multiselect = $false
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write($dialog.FileName)
+}
+''';
+    try {
+      final result = await Process.run(
+        'powershell',
+        <String>[
+          '-NoProfile',
+          '-STA',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          script,
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 60));
+      final output = result.stdout.toString().trim();
+      return output.isEmpty ? null : output;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _shutdownBackend() async {
+    if (_shutdownStarted) {
+      return;
+    }
+    _shutdownStarted = true;
+    // Полное завершение: core.exe сам гасит winws2.exe и выходит.
+    await _api.shutdown();
+    _closeApi();
+  }
+
+  void _closeApi() {
+    if (_apiClosed) {
+      return;
+    }
+    _apiClosed = true;
+    _api.close();
+  }
+
+  Future<void> _handleCloseButton() async {
+    if (_minimizeToTray && _trayReady) {
+      await _hideToTray();
+      return;
+    }
+    await _exitApp();
+  }
+
+  @override
+  void onWindowClose() async {
+    if (_minimizeToTray && _trayReady && !_exiting) {
+      await _hideToTray();
+      return;
+    }
+    await _exitApp();
+  }
+
+  String get _osLabel {
+    if (Platform.isWindows) return 'Windows';
+    if (Platform.isMacOS) return 'macOS';
+    if (Platform.isLinux) return 'Linux';
+    return Platform.operatingSystem;
+  }
+
+  /// Настоящий замер сети: TCP-коннект до DNS 1.1.1.1:53.
+  Future<int?> _probeSocket() async {
+    final stopwatch = Stopwatch()..start();
+    try {
+      final socket = await Socket.connect(
+        '1.1.1.1',
+        53,
+        timeout: const Duration(seconds: 2),
+      );
+      stopwatch.stop();
+      socket.destroy();
+      return stopwatch.elapsedMilliseconds;
+    } catch (_) {
+      stopwatch.stop();
+      return null;
+    }
+  }
+
+  Future<void> _runDiagnostics() async {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _diagVisible = true;
+      _booting = true;
+      _diagFailed = false;
+      _progress = 0.08;
+      _status = 'Проверка системы: $_osLabel...';
+    });
+
+    // Шаг 1 — совместимость ОС.
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    if (!mounted) {
+      return;
+    }
+
+    // Шаг 2 — реальный тест сети и замер пинга.
+    setState(() {
+      _progress = 0.45;
+      _status = 'Проверка сети...';
+    });
+    final ping = await _probeSocket();
+    if (!mounted) {
+      return;
+    }
+
+    if (ping != null) {
+      setState(() {
+        _ping = ping;
+        _networkOk = true;
+        _progress = 1;
+        _status = 'Сеть доступна • Пинг: $ping мс';
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      if (!mounted) {
+        return;
+      }
+      setState(() => _booting = false);
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (!mounted) {
+        return;
+      }
+      setState(() => _diagVisible = false);
+    } else {
+      setState(() {
+        _networkOk = false;
+        _progress = 0.7;
+        _diagFailed = true;
+        _status = 'Нет подключения к сети';
+      });
+    }
+  }
+
+  Future<void> _enterOffline() async {
+    setState(() => _booting = false);
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    if (!mounted) {
+      return;
+    }
+    setState(() => _diagVisible = false);
+  }
+
+  Future<void> _refreshPing() async {
+    if (_pingBusy) {
+      return;
+    }
+    setState(() => _pingBusy = true);
+    final ping = await _probeSocket();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _pingBusy = false;
+      _ping = ping;
+      _networkOk = ping != null;
+    });
+  }
+
+  Future<void> _openGithub() async {
+    try {
+      await Process.run('cmd', [
+        '/c',
+        'start',
+        'https://github.com/hlepnik/obhodfot',
+      ]);
+    } catch (_) {
+      // Ссылка не открылась — молча игнорируем.
+    }
+  }
+
+  Future<void> _toggleRunning() async {
+    if (_busy || _isAutoTesting) {
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _backendError = null;
+      _operationStatus = _active ? 'Остановка обхода...' : 'Запуск обхода...';
+    });
+
+    try {
+      if (_active) {
+        await _stopProfile();
+      } else {
+        await _startProfile(_selectedFile);
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _operationStatus = null;
+        });
+      }
+    }
+  }
+
+  Future<T?> _showSpringDialog<T>(WidgetBuilder builder) {
+    return _showSpringDialogOn<T>(context, builder);
+  }
+
+  Future<void> _openInfoDialog() async {
+    if (_isDialogOpen) {
+      return;
+    }
+    _isDialogOpen = true;
+    try {
+      await _showSpringDialog<void>(
+        (dialogContext) => _InfoDialog(onCheck: _checkServices),
+      );
+    } finally {
+      _isDialogOpen = false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> _checkServices(List<String> urls) async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      return null;
+    }
+    return _api.checkServices(urls);
+  }
+
+  Future<void> _openProfilesModal() async {
+    if (_isDialogOpen || _busy) {
+      return;
+    }
+    _isDialogOpen = true;
+    var dialogShown = false;
+    try {
+      final ready = await _ensureBackend();
+      if (!ready) {
+        if (mounted) {
+          setState(() {
+            _backendError ??= 'Запустите core.exe от имени администратора';
+          });
+        }
+        return;
+      }
+
+      await _reloadProfiles();
+      if (!mounted) {
+        return;
+      }
+
+      dialogShown = true;
+      await _showSpringDialog<void>((dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            _profilesDialogSetState = setDialogState;
+            return _ProfilesDialog(
+              profiles: List<_Profile>.unmodifiable(_profiles),
+              selectedFile: _selectedFile,
+              activeFile: _activeProfile,
+              autoTesting: _isAutoTesting,
+              autoCurrent: _autoTestCurrent,
+              autoDone: _autoTestDone,
+              autoTotal: _autoTestTotal,
+              autoResults: _autoTestResults,
+              autoBest: _autoTestBest,
+              autoBestLatency: _autoTestBestLatency,
+              autoMessage: _autoTestMessage,
+              autoError: _autoTestError,
+              onAutotest: _isAutoTesting
+                  ? null
+                  : () => unawaited(_startAutotest()),
+              onCancelAutotest: _isAutoTesting
+                  ? () => unawaited(_cancelAutotest())
+                  : null,
+              onSelect: (file) {
+                Navigator.of(dialogContext).pop();
+                unawaited(_selectProfile(file));
+              },
+              onEdit: (profile) async {
+                final saved = await _openCodeEditor(
+                  profile,
+                  fromProfiles: true,
+                );
+                if (saved && mounted && dialogContext.mounted) {
+                  setDialogState(() {});
+                }
+              },
+              onUpload: () async {
+                await _importProfile();
+                if (mounted && dialogContext.mounted) {
+                  setDialogState(() {});
+                }
+              },
+              onDelete: (profile) async {
+                if (profile.file.toLowerCase() == _systemProfile) {
+                  return;
+                }
+                final error = await _api.deleteProfile(profile.file);
+                if (error != null) {
+                  if (mounted) {
+                    setState(() => _backendError = _friendlyError(error));
+                  }
+                } else {
+                  await _reloadProfiles(
+                    preferFile: profile.file == _selectedFile
+                        ? null
+                        : _selectedFile,
+                  );
+                  await _refreshAfterProfilesChanged();
+                }
+                if (mounted && dialogContext.mounted) {
+                  setDialogState(() {});
+                }
+              },
+              onTogglePin: (profile) async {
+                final error = await _api.togglePin(profile.file);
+                if (error != null) {
+                  if (mounted) {
+                    setState(() => _backendError = _friendlyError(error));
+                  }
+                } else {
+                  await _reloadProfiles(preferFile: _selectedFile);
+                }
+                if (mounted && dialogContext.mounted) {
+                  setDialogState(() {});
+                }
+              },
+            );
+          },
+        );
+      }).whenComplete(() {
+        _isDialogOpen = false;
+        _profilesDialogSetState = null;
+      });
+    } finally {
+      if (!dialogShown) {
+        _isDialogOpen = false;
+        _profilesDialogSetState = null;
+      }
+    }
+  }
+
+  Future<void> _openCreateModal() async {
+    if (_isDialogOpen || _busy) {
+      return;
+    }
+    _isDialogOpen = true;
+    var dialogShown = false;
+    try {
+      final ready = await _ensureBackend();
+      if (!ready) {
+        if (mounted) {
+          setState(() {
+            _backendError ??= 'Запустите core.exe от имени администратора';
+          });
+        }
+        return;
+      }
+      dialogShown = true;
+      await _showSpringDialog<void>(
+        (dialogContext) => _CreateDialog(onCreate: _createCustomProfile),
+      ).whenComplete(() => _isDialogOpen = false);
+    } finally {
+      if (!dialogShown) {
+        _isDialogOpen = false;
+      }
+    }
+  }
+
+  Future<void> _openSettingsModal() async {
+    if (_isDialogOpen) {
+      return;
+    }
+    _isDialogOpen = true;
+    var dialogShown = false;
+    try {
+      dialogShown = true;
+      await _showSpringDialog<void>((dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            void refresh() {
+              if (dialogContext.mounted) {
+                setDialogState(() {});
+              }
+            }
+
+            return _SettingsDialog(
+              autoStart: _autoStart,
+              runOnOpen: _runOnOpen,
+              minimizeToTray: _minimizeToTray,
+              dnsProtection: _dnsProtection,
+              note: _settingsNote,
+              onAutoStartChanged: (value) {
+                setDialogState(() {});
+                unawaited(
+                  _changeSetting('autostart', value).then((_) => refresh()),
+                );
+              },
+              onRunOnOpenChanged: (value) {
+                setDialogState(() {});
+                unawaited(
+                  _changeSetting('bypass', value).then((_) => refresh()),
+                );
+              },
+              onMinimizeToTrayChanged: (value) {
+                setDialogState(() {});
+                unawaited(_changeSetting('tray', value).then((_) => refresh()));
+              },
+              onDnsProtectionChanged: (value) {
+                setDialogState(() {});
+                unawaited(_changeSetting('dns', value).then((_) => refresh()));
+              },
+              onUpdateLists: _updateLists,
+              onOptimize: _optimizePresets,
+            );
+          },
+        );
+      }).whenComplete(() => _isDialogOpen = false);
+    } finally {
+      if (!dialogShown) {
+        _isDialogOpen = false;
+      }
+    }
+  }
+
+  Future<String?> _createCustomProfile(_CreateRequest request) async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      return 'core.exe не отвечает';
+    }
+
+    final response = await _api.createCustomProfile(
+      name: request.name,
+      exe: request.exe,
+      services: request.services,
+      customDomains: request.customDomains,
+      customPorts: request.customPorts,
+      pin: request.pin,
+      startNow: request.startNow,
+    );
+    final error = _api.errorOf(response, 'core.exe не отвечает');
+    if (error != null) {
+      final text = _friendlyError(error);
+      if (mounted) {
+        setState(() => _backendError = text);
+      }
+      return text;
+    }
+
+    final file = response?['profile'];
+    final started = response?['started'] == true;
+    final warning = response?['message'];
+    if (file is String && file.isNotEmpty) {
+      await _reloadProfiles(preferFile: file);
+      if (started) {
+        if (mounted) {
+          setState(() {
+            _active = true;
+            _activeProfile = file;
+            _backendError = null;
+          });
+        }
+      } else if (warning is String && warning.trim().isNotEmpty) {
+        if (mounted) {
+          setState(() => _backendError = warning.trim());
+        }
+      }
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Stack(
+        children: [
+          Column(
+            children: [
+              _TitleBar(
+                active: _active,
+                onSettings: _openSettingsModal,
+                onClose: _handleCloseButton,
+              ),
+              Expanded(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 680),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const IgnorePointer(child: _AppLogo(size: 46)),
+                        const SizedBox(height: 24),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            SpringButton(
+                              label: 'ПРОФИЛИ',
+                              iconBuilder: (color) =>
+                                  AppSvgIcon('folder', size: 19, color: color),
+                              iconGap: 9,
+                              width: 170,
+                              height: 56,
+                              radius: 20,
+                              hoverRadius: 24,
+                              onTap: _openProfilesModal,
+                              textStyle: const TextStyle(
+                                color: _white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.4,
+                              ),
+                            ),
+                            const SizedBox(width: 20),
+                            SpringButton(
+                              label: _active ? 'ОСТАНОВИТЬ' : 'ЗАПУСТИТЬ',
+                              iconBuilder: (color) => AppSvgIcon(
+                                _active ? 'stop' : 'play',
+                                size: 22,
+                                color: color,
+                              ),
+                              iconGap: 10,
+                              width: 240,
+                              height: 72,
+                              radius: 26,
+                              hoverRadius: 30,
+                              background: _active ? _bg : _white,
+                              hoverBackground: _active
+                                  ? const Color(0xFF1F1F1F)
+                                  : const Color(0xFFEDEDED),
+                              borderColor: _white,
+                              hoverBorderColor: _white,
+                              borderWidth: _active ? 2 : 1,
+                              decorationDuration: const Duration(
+                                milliseconds: 250,
+                              ),
+                              decorationCurve: Curves.easeOutCubic,
+                              onTap: _toggleRunning,
+                              textStyle: TextStyle(
+                                color: _active ? _white : _bg,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 2,
+                              ),
+                            ),
+                            const SizedBox(width: 20),
+                            SpringButton(
+                              label: 'СОЗДАТЬ',
+                              iconBuilder: (color) =>
+                                  AppSvgIcon('add', size: 19, color: color),
+                              iconGap: 9,
+                              width: 170,
+                              height: 56,
+                              radius: 20,
+                              hoverRadius: 24,
+                              onTap: _openCreateModal,
+                              textStyle: const TextStyle(
+                                color: _white,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.4,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: 380,
+                          child: Text(
+                            _statusLine,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: _backendError != null ? _mutedDim : _muted,
+                              fontSize: 13,
+                              letterSpacing: 0.3,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Positioned(
+            left: 24,
+            bottom: 20,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                _InfoButton(onTap: _openInfoDialog),
+                const SizedBox(width: 14),
+                _SystemBadge(label: _osLabel, version: _osVersion),
+              ],
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 20,
+            child: Center(
+              child: _PingIndicator(
+                ping: _ping,
+                busy: _pingBusy,
+                online: _networkOk,
+                onTap: _refreshPing,
+              ),
+            ),
+          ),
+          Positioned(
+            right: 24,
+            bottom: 20,
+            child: _GithubBadge(onTap: _openGithub),
+          ),
+          if (_diagVisible)
+            Positioned.fill(
+              child: AnimatedOpacity(
+                opacity: _booting ? 1 : 0,
+                duration: const Duration(milliseconds: 350),
+                curve: Curves.easeOutCubic,
+                child: _DiagnosticsScreen(
+                  progress: _progress,
+                  status: _status,
+                  failed: _diagFailed,
+                  onRetry: _runDiagnostics,
+                  onOffline: _enterOffline,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+Future<T?> _showSpringDialogOn<T>(
+  BuildContext context,
+  WidgetBuilder builder,
+) async {
+  FocusManager.instance.primaryFocus?.unfocus();
+  try {
+    return await showGeneralDialog<T>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Закрыть',
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 260),
+      pageBuilder: (dialogContext, animation, secondaryAnimation) {
+        return builder(dialogContext);
+      },
+      transitionBuilder: (dialogContext, animation, secondaryAnimation, child) {
+        final fade = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        );
+        final scale = Tween<double>(begin: 0.92, end: 1.0).animate(
+          CurvedAnimation(
+            parent: animation,
+            curve: Curves.easeOutBack,
+            reverseCurve: Curves.easeInCubic,
+          ),
+        );
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            FadeTransition(
+              opacity: fade,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  if (animation.status == AnimationStatus.completed) {
+                    Navigator.of(dialogContext).maybePop();
+                  }
+                },
+                child: const ColoredBox(color: Color(0xAA000000)),
+              ),
+            ),
+            FadeTransition(
+              opacity: fade,
+              child: ScaleTransition(scale: scale, child: child),
+            ),
+          ],
+        );
+      },
+    );
+  } finally {
+    FocusManager.instance.primaryFocus?.unfocus();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Окно профилей
+// ---------------------------------------------------------------------------
+class _ProfilesDialog extends StatefulWidget {
+  const _ProfilesDialog({
+    required this.profiles,
+    required this.selectedFile,
+    required this.onSelect,
+    required this.onEdit,
+    required this.onUpload,
+    required this.onDelete,
+    required this.onTogglePin,
+    this.activeFile,
+    this.autoTesting = false,
+    this.autoCurrent,
+    this.autoDone = 0,
+    this.autoTotal = 0,
+    this.autoResults = const {},
+    this.autoBest,
+    this.autoBestLatency,
+    this.autoMessage,
+    this.autoError,
+    this.onAutotest,
+    this.onCancelAutotest,
+  });
+
+  final List<_Profile> profiles;
+  final String selectedFile;
+  final String? activeFile;
+  final ValueChanged<String> onSelect;
+  final Future<void> Function(_Profile profile) onEdit;
+  final Future<void> Function() onUpload;
+  final Future<void> Function(_Profile profile) onDelete;
+  final Future<void> Function(_Profile profile) onTogglePin;
+
+  final bool autoTesting;
+  final String? autoCurrent;
+  final int autoDone;
+  final int autoTotal;
+  final Map<String, Map<String, dynamic>> autoResults;
+  final String? autoBest;
+  final int? autoBestLatency;
+  final String? autoMessage;
+  final String? autoError;
+  final VoidCallback? onAutotest;
+  final VoidCallback? onCancelAutotest;
+
+  @override
+  State<_ProfilesDialog> createState() => _ProfilesDialogState();
+}
+
+class _ProfilesDialogState extends State<_ProfilesDialog> {
+  final SpringScrollController _scrollController = SpringScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  String? _resultLine(String file) {
+    final result = widget.autoResults[file];
+    if (result == null) {
+      return null;
+    }
+    final passed = (result['passed'] as num?)?.toInt() ?? 0;
+    final total = (result['total'] as num?)?.toInt() ?? 0;
+    final latency = (result['latency_ms'] as num?)?.toInt() ?? 0;
+    final error = result['error'];
+    if (error is String && error.trim().isNotEmpty) {
+      return '✕ нет связи';
+    }
+    if (passed == 0) {
+      return '✕ 0/$total';
+    }
+    return '✓ $passed/$total • $latency мс';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final profiles = widget.profiles;
+    final showAutoBox =
+        widget.autoTesting ||
+        widget.autoResults.isNotEmpty ||
+        widget.autoError != null;
+
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(20),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400, maxHeight: 440),
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'ПРОФИЛИ',
+                      style: TextStyle(
+                        color: _muted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.6,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '${profiles.length}',
+                    style: const TextStyle(
+                      color: _mutedDim,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.4,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 210),
+                  child: profiles.isEmpty
+                      ? const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 24),
+                          child: Text(
+                            'Профили не найдены',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: _muted, fontSize: 12),
+                          ),
+                        )
+                      : ListView.separated(
+                          controller: _scrollController,
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.only(right: 6),
+                          itemCount: profiles.length,
+                          separatorBuilder: (_, _) => const SizedBox(height: 8),
+                          itemBuilder: (context, index) {
+                            final profile = profiles[index];
+                            final isSystem =
+                                profile.file.toLowerCase() == 'maintroll.bat';
+                            return _ProfileRow(
+                              file: profile.file,
+                              pinned: profile.pinned,
+                              selected: profile.file == widget.selectedFile,
+                              isActive: profile.file == widget.activeFile,
+                              isBest: profile.file == widget.autoBest,
+                              isTesting:
+                                  widget.autoTesting &&
+                                  profile.file == widget.autoCurrent,
+                              resultLine: _resultLine(profile.file),
+                              onTap: widget.autoTesting
+                                  ? () {}
+                                  : () => widget.onSelect(profile.file),
+                              onTogglePin: () {
+                                unawaited(widget.onTogglePin(profile));
+                              },
+                              onEdit: () {
+                                unawaited(widget.onEdit(profile));
+                              },
+                              onDelete: isSystem
+                                  ? null
+                                  : () {
+                                      unawaited(widget.onDelete(profile));
+                                    },
+                            );
+                          },
+                        ),
+                ),
+              ),
+              if (showAutoBox) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: _card,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: _line),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        widget.autoError != null
+                            ? 'Ошибка: ${widget.autoError}'
+                            : (widget.autoMessage ??
+                                  (widget.autoBest != null
+                                      ? 'Лучший: ${widget.autoBest}'
+                                            '${widget.autoBestLatency != null ? ' (${widget.autoBestLatency} мс)' : ''}'
+                                      : 'Автоподбор...')),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: widget.autoError != null
+                              ? const Color(0xFFFF7A7A)
+                              : _white,
+                          fontSize: 11.5,
+                          height: 1.35,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (widget.autoTesting) ...[
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                            value: widget.autoTotal > 0
+                                ? widget.autoDone / widget.autoTotal
+                                : null,
+                            minHeight: 4,
+                            backgroundColor: _line,
+                            valueColor: const AlwaysStoppedAnimation<Color>(
+                              _white,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '${widget.autoDone} / ${widget.autoTotal}',
+                          style: const TextStyle(color: _muted, fontSize: 10.5),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: SpringButton(
+                      label: widget.autoTesting
+                          ? 'Остановить тест'
+                          : 'Автоподбор',
+                      iconBuilder: (color) => AppSvgIcon(
+                        widget.autoTesting ? 'stop' : 'refresh',
+                        size: 16,
+                        color: color,
+                      ),
+                      iconGap: 8,
+                      height: 44,
+                      radius: 14,
+                      hoverRadius: 18,
+                      onTap: widget.autoTesting
+                          ? (widget.onCancelAutotest ?? () {})
+                          : (widget.onAutotest ?? () {}),
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SpringButton(
+                      label: 'Загрузить .bat',
+                      iconBuilder: (color) =>
+                          AppSvgIcon('folder', size: 16, color: color),
+                      iconGap: 8,
+                      height: 44,
+                      radius: 14,
+                      hoverRadius: 18,
+                      onTap: widget.onUpload,
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              SpringButton(
+                label: 'Закрыть',
+                height: 44,
+                radius: 14,
+                hoverRadius: 18,
+                background: Colors.transparent,
+                hoverBackground: const Color(0xFF1C1C1C),
+                onTap: () => Navigator.of(context).pop(),
+                textStyle: const TextStyle(
+                  color: _muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.3,
+                ),
+                hoverTextColor: _white,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ProfileRow extends StatelessWidget {
+  const _ProfileRow({
+    required this.file,
+    required this.selected,
+    required this.onTap,
+    this.onEdit,
+    this.onDelete,
+    this.onTogglePin,
+    this.pinned = false,
+    this.isActive = false,
+    this.isBest = false,
+    this.isTesting = false,
+    this.resultLine,
+  });
+
+  final String file;
+  final bool selected;
+  final bool pinned;
+  final bool isActive;
+  final bool isBest;
+  final bool isTesting;
+  final String? resultLine;
+  final VoidCallback onTap;
+  final VoidCallback? onEdit;
+  final VoidCallback? onDelete;
+  final VoidCallback? onTogglePin;
+
+  @override
+  Widget build(BuildContext context) {
+    return SpringButton(
+      onTap: onTap,
+      height: 46,
+      radius: 14,
+      hoverRadius: 16,
+      background: _card,
+      hoverBackground: const Color(0xFF1C1C1C),
+      borderColor: selected ? _white : _line,
+      hoverBorderColor: selected ? _white : _lineHover,
+      borderWidth: selected ? 1.4 : 1,
+      hoverScale: 1.02,
+      tapScale: 0.97,
+      padding: const EdgeInsets.only(left: 16, right: 8),
+      alignment: Alignment.centerLeft,
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  file,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _white,
+                    fontSize: 12.5,
+                    fontFamily: _monoFamily,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+                if (isTesting || resultLine != null) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    isTesting ? 'Тест: $file...' : (resultLine ?? ''),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: isTesting ? _muted : const Color(0xFF9AC7A0),
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ] else if (isActive || isBest) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    isBest ? 'ЛУЧШИЙ' : 'АКТИВЕН',
+                    style: TextStyle(
+                      color: isBest ? _white : _muted,
+                      fontSize: 9,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (onTogglePin != null) ...[
+            const SizedBox(width: 8),
+            SpringButton(
+              label: pinned ? '★' : '☆',
+              onTap: onTogglePin,
+              width: 26,
+              height: 26,
+              radius: 8,
+              hoverRadius: 9,
+              background: Colors.transparent,
+              hoverBackground: _line,
+              borderColor: Colors.transparent,
+              hoverBorderColor: Colors.transparent,
+              hoverScale: 1.1,
+              tapScale: 0.9,
+              textStyle: TextStyle(
+                color: pinned ? _white : _muted,
+                fontSize: 14,
+                fontWeight: FontWeight.w700,
+              ),
+              hoverTextColor: _white,
+            ),
+          ],
+          if (onEdit != null) ...[
+            const SizedBox(width: 8),
+            SpringButton(
+              label: 'Код',
+              onTap: onEdit,
+              width: 44,
+              height: 26,
+              radius: 8,
+              hoverRadius: 9,
+              background: Colors.transparent,
+              hoverBackground: _line,
+              borderColor: Colors.transparent,
+              hoverBorderColor: Colors.transparent,
+              hoverScale: 1.06,
+              tapScale: 0.94,
+              textStyle: const TextStyle(
+                color: _muted,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.2,
+              ),
+              hoverTextColor: _white,
+            ),
+          ],
+          if (onDelete != null) ...[
+            const SizedBox(width: 8),
+            SpringButton(
+              iconBuilder: (color) =>
+                  AppSvgIcon('delete', size: 16, color: color),
+              onTap: onDelete,
+              width: 26,
+              height: 26,
+              radius: 8,
+              hoverRadius: 9,
+              background: Colors.transparent,
+              hoverBackground: _line,
+              borderColor: Colors.transparent,
+              hoverBorderColor: Colors.transparent,
+              hoverScale: 1.1,
+              tapScale: 0.9,
+              textStyle: const TextStyle(color: _muted),
+              hoverTextColor: _white,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Редактор кода профиля
+// ---------------------------------------------------------------------------
+class _CodeDialog extends StatefulWidget {
+  const _CodeDialog({
+    required this.fileName,
+    required this.initialContent,
+    required this.onSave,
+  });
+
+  final String fileName;
+  final String initialContent;
+  final Future<String?> Function(String content) onSave;
+
+  @override
+  State<_CodeDialog> createState() => _CodeDialogState();
+}
+
+class _CodeDialogState extends State<_CodeDialog> {
+  late final TextEditingController _controller;
+  final SpringScrollController _scrollController = SpringScrollController();
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialContent);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    if (_saving) {
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+
+    final error = await widget.onSave(_controller.text);
+    if (!mounted) {
+      return;
+    }
+    if (error == null) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    setState(() {
+      _saving = false;
+      _error = error;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(20),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 600, maxHeight: 430),
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: SingleChildScrollView(
+            controller: _scrollController,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        widget.fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: _white,
+                          fontSize: 13,
+                          fontFamily: _monoFamily,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _card,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: _line),
+                      ),
+                      child: const Text(
+                        'BAT',
+                        style: TextStyle(
+                          color: _muted,
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 1,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  height: 260,
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: _card,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: _line),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: TextField(
+                      controller: _controller,
+                      expands: true,
+                      maxLines: null,
+                      minLines: null,
+                      textAlignVertical: TextAlignVertical.top,
+                      keyboardType: TextInputType.multiline,
+                      cursorColor: _white,
+                      cursorWidth: 1,
+                      style: const TextStyle(
+                        color: Color(0xFFEDEDED),
+                        fontSize: 12,
+                        height: 1.45,
+                        fontFamily: _monoFamily,
+                      ),
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        filled: false,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        contentPadding: EdgeInsets.zero,
+                      ),
+                    ),
+                  ),
+                ),
+                if (_error != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    _error!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: _muted,
+                      fontSize: 11.5,
+                      letterSpacing: 0.2,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: SpringButton(
+                        label: 'Отмена',
+                        height: 44,
+                        radius: 14,
+                        hoverRadius: 18,
+                        background: Colors.transparent,
+                        hoverBackground: const Color(0xFF1C1C1C),
+                        onTap: _saving
+                            ? null
+                            : () => Navigator.of(context).pop(false),
+                        textStyle: const TextStyle(
+                          color: _muted,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.5,
+                        ),
+                        hoverTextColor: _white,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: SpringButton(
+                        label: _saving ? 'Сохранение...' : 'Сохранить',
+                        height: 44,
+                        radius: 14,
+                        hoverRadius: 18,
+                        background: _white,
+                        hoverBackground: const Color(0xFFEDEDED),
+                        borderColor: _white,
+                        hoverBorderColor: _white,
+                        onTap: _saving ? null : _save,
+                        textStyle: const TextStyle(
+                          color: _bg,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.7,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Окно настроек
+// ---------------------------------------------------------------------------
+class _SettingsDialog extends StatefulWidget {
+  const _SettingsDialog({
+    required this.autoStart,
+    required this.runOnOpen,
+    required this.minimizeToTray,
+    required this.dnsProtection,
+    required this.onAutoStartChanged,
+    required this.onRunOnOpenChanged,
+    required this.onMinimizeToTrayChanged,
+    required this.onDnsProtectionChanged,
+    required this.onUpdateLists,
+    required this.onOptimize,
+    this.note,
+  });
+
+  final bool autoStart;
+  final bool runOnOpen;
+  final bool minimizeToTray;
+  final bool dnsProtection;
+  final ValueChanged<bool> onAutoStartChanged;
+  final ValueChanged<bool> onRunOnOpenChanged;
+  final ValueChanged<bool> onMinimizeToTrayChanged;
+  final ValueChanged<bool> onDnsProtectionChanged;
+  final Future<String> Function() onUpdateLists;
+  final Future<String> Function() onOptimize;
+  final String? note;
+
+  @override
+  State<_SettingsDialog> createState() => _SettingsDialogState();
+}
+
+class _SettingsDialogState extends State<_SettingsDialog> {
+  final SpringScrollController _scrollController = SpringScrollController();
+  String? _note;
+  String _basesLabel = 'Обновить базы';
+  bool _listsBusy = false;
+  bool _optimizeBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _note = widget.note;
+  }
+
+  @override
+  void didUpdateWidget(covariant _SettingsDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Родитель присылает свежий статус после сохранения настройки.
+    // Локальный результат «Обновить базы» / «Оптимизировать» при этом
+    // не должен затираться старым значением.
+    if (widget.note != oldWidget.note) {
+      _note = widget.note;
+    }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _runUpdateLists() async {
+    if (_listsBusy) {
+      return;
+    }
+    setState(() {
+      _listsBusy = true;
+      _basesLabel = 'Обновление...';
+    });
+    final text = await widget.onUpdateLists();
+    if (!mounted) {
+      return;
+    }
+    final failed = text.toLowerCase().startsWith('ошибка');
+    setState(() {
+      _listsBusy = false;
+      _basesLabel = failed ? 'Обновить базы' : 'Базы обновлены';
+      _note = text;
+    });
+  }
+
+  Future<void> _runOptimize() async {
+    if (_optimizeBusy) {
+      return;
+    }
+    setState(() {
+      _optimizeBusy = true;
+      _note = 'Оптимизация пресетов...';
+    });
+    final text = await widget.onOptimize();
+    if (!mounted) {
+      return;
+    }
+    final failed = text.toLowerCase().startsWith('ошибка');
+    setState(() {
+      _optimizeBusy = false;
+      _note = text;
+      if (failed) {
+        _basesLabel = 'Обновить базы';
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final note = _note ?? widget.note;
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400, maxHeight: 430),
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: SingleChildScrollView(
+            controller: _scrollController,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'НАСТРОЙКИ',
+                  style: TextStyle(
+                    color: _muted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.6,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                _SettingsToggle(
+                  label: 'Автозапуск с Windows',
+                  value: widget.autoStart,
+                  onChanged: widget.onAutoStartChanged,
+                ),
+                Container(height: 1, color: _line),
+                _SettingsToggle(
+                  label: 'Сразу запускать обход при открытии',
+                  value: widget.runOnOpen,
+                  onChanged: widget.onRunOnOpenChanged,
+                ),
+                Container(height: 1, color: _line),
+                _SettingsToggle(
+                  label: 'Сворачивать в трей вместо закрытия',
+                  value: widget.minimizeToTray,
+                  onChanged: widget.onMinimizeToTrayChanged,
+                ),
+                Container(height: 1, color: _line),
+                _SettingsToggle(
+                  label: 'Защита DNS (1.1.1.1 + DoH)',
+                  value: widget.dnsProtection,
+                  onChanged: widget.onDnsProtectionChanged,
+                ),
+                const SizedBox(height: 14),
+                SpringButton(
+                  label: _basesLabel,
+                  iconBuilder: (color) => AppSvgIcon(
+                    _basesLabel == 'Базы обновлены'
+                        ? 'shield_check'
+                        : 'refresh',
+                    size: 16,
+                    color: color,
+                  ),
+                  iconGap: 8,
+                  height: 44,
+                  radius: 14,
+                  hoverRadius: 18,
+                  onTap: _listsBusy
+                      ? () {}
+                      : () => unawaited(_runUpdateLists()),
+                  textStyle: const TextStyle(
+                    color: _white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SpringButton(
+                  label: _optimizeBusy
+                      ? 'Оптимизация...'
+                      : 'Оптимизировать ИИ и игры',
+                  iconBuilder: (color) =>
+                      AppSvgIcon('shield_check', size: 16, color: color),
+                  iconGap: 8,
+                  height: 44,
+                  radius: 14,
+                  hoverRadius: 18,
+                  onTap: _optimizeBusy
+                      ? () {}
+                      : () => unawaited(_runOptimize()),
+                  textStyle: const TextStyle(
+                    color: _white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+                if (note != null && note.trim().isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: _card,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: _line),
+                    ),
+                    child: Text(
+                      note,
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Color(0xFFBDBDBD),
+                        fontSize: 11,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                SpringButton(
+                  label: 'Закрыть',
+                  height: 44,
+                  radius: 14,
+                  hoverRadius: 18,
+                  background: Colors.transparent,
+                  hoverBackground: const Color(0xFF1C1C1C),
+                  onTap: () => Navigator.of(context).pop(),
+                  textStyle: const TextStyle(
+                    color: _muted,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+                  hoverTextColor: _white,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SettingsToggle extends StatelessWidget {
+  const _SettingsToggle({
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 50,
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFFEDEDED),
+                fontSize: 12.5,
+                letterSpacing: 0.2,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          _SpringSwitch(value: value, onChanged: onChanged),
+        ],
+      ),
+    );
+  }
+}
+
+class _SpringSwitch extends StatelessWidget {
+  const _SpringSwitch({required this.value, required this.onChanged});
+
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => onChanged(!value),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+          width: 48,
+          height: 28,
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: value ? _white : _card,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: value ? _white : _lineHover),
+          ),
+          child: AnimatedAlign(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
+            alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeOutCubic,
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                color: value ? _bg : _muted,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Окно создания
+// ---------------------------------------------------------------------------
+class ServiceBrandIcon extends StatelessWidget {
+  const ServiceBrandIcon(
+    this.slug,
+    this.fallbackLetter, {
+    super.key,
+    this.size = 16,
+  });
+
+  final String slug;
+  final String fallbackLetter;
+  final double size;
+
+  Widget _fallback() {
+    final trimmed = fallbackLetter.trim();
+    final letter = trimmed.isEmpty ? '?' : trimmed.substring(0, 1).toUpperCase();
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: _line,
+        shape: BoxShape.circle,
+        border: Border.all(color: _lineHover, width: 0.5),
+      ),
+      child: Text(
+        letter,
+        style: TextStyle(
+          color: _white,
+          fontSize: size * 0.55,
+          fontWeight: FontWeight.w800,
+          height: 1,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: SvgPicture.network(
+        'https://cdn.simpleicons.org/$slug/FFFFFF',
+        width: size,
+        height: size,
+        fit: BoxFit.contain,
+        placeholderBuilder: (context) => _fallback(),
+        errorBuilder: (context, error, stackTrace) => _fallback(),
+      ),
+    );
+  }
+}
+
+class ServiceStatusBadge extends StatelessWidget {
+  const ServiceStatusBadge(this.status, {super.key});
+
+  final String status;
+
+  @override
+  Widget build(BuildContext context) {
+    final (Color color, Color background, String symbol) = switch (status) {
+      'working' => (
+        const Color(0xFF22C55E),
+        const Color(0x2622C55E),
+        '✓',
+      ),
+      'partial' => (
+        const Color(0xFFEAB308),
+        const Color(0x26EAB308),
+        '?',
+      ),
+      _ => (
+        const Color(0xFFEF4444),
+        const Color(0x26EF4444),
+        '×',
+      ),
+    };
+
+    return Container(
+      width: 16,
+      height: 16,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: background,
+        shape: BoxShape.circle,
+        border: Border.all(color: color, width: 1),
+      ),
+      child: Text(
+        symbol,
+        style: TextStyle(
+          color: color,
+          fontSize: 10,
+          fontWeight: FontWeight.w900,
+          height: 1,
+        ),
+      ),
+    );
+  }
+}
+
+class _ServiceEntry {
+  const _ServiceEntry({
+    required this.name,
+    required this.slug,
+    required this.status,
+    required this.group,
+    required this.domains,
+    this.ports = '',
+  });
+
+  final String name;
+  final String slug;
+  final String status;
+  final int group; // 0 — Популярное, 1 — Игры, 2 — Соцсети и ИИ
+  final List<String> domains;
+  final String ports;
+}
+
+const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
+  _ServiceEntry(
+    name: 'YouTube',
+    slug: 'youtube',
+    status: 'working',
+    group: 0,
+    domains: <String>['youtube.com', 'googlevideo.com', 'ytimg.com', 'youtu.be'],
+  ),
+  _ServiceEntry(
+    name: 'Discord',
+    slug: 'discord',
+    status: 'working',
+    group: 0,
+    domains: <String>[
+      'discord.com',
+      'discord.gg',
+      'discordapp.com',
+      'discord.media',
+    ],
+    ports: 'UDP 50000-65535',
+  ),
+  _ServiceEntry(
+    name: 'Telegram',
+    slug: 'telegram',
+    status: 'partial',
+    group: 0,
+    domains: <String>['telegram.org', 't.me', 'tdesktop.com'],
+  ),
+  _ServiceEntry(
+    name: 'SoundCloud',
+    slug: 'soundcloud',
+    status: 'working',
+    group: 0,
+    domains: <String>['soundcloud.com', 'sndcdn.com'],
+  ),
+  _ServiceEntry(
+    name: 'Spotify',
+    slug: 'spotify',
+    status: 'partial',
+    group: 0,
+    domains: <String>['spotify.com', 'scdn.co', 'spotifycdn.com'],
+  ),
+  _ServiceEntry(
+    name: 'Roblox (Войс)',
+    slug: 'roblox',
+    status: 'working',
+    group: 0,
+    domains: <String>['roblox.com', 'rbxcdn.com', 'rbxinfra.net'],
+    ports: 'UDP 49152-65535',
+  ),
+  _ServiceEntry(
+    name: 'Fortnite (EOS и EAC)',
+    slug: 'fortnite',
+    status: 'working',
+    group: 1,
+    domains: <String>[
+      'fortnite.com',
+      'epicgames.com',
+      'epicgames.dev',
+      'easyanticheat.net',
+      'eac-cdn.com',
+    ],
+  ),
+  _ServiceEntry(
+    name: 'Rust (Серверы и EAC)',
+    slug: 'rust',
+    status: 'working',
+    group: 1,
+    domains: <String>[
+      'facepunch.com',
+      'rust.facepunch.com',
+      'easyanticheat.net',
+      'eac-cdn.com',
+      'epicgames.dev',
+    ],
+  ),
+  _ServiceEntry(
+    name: 'Brawl Stars / Supercell',
+    slug: 'supercell',
+    status: 'working',
+    group: 1,
+    domains: <String>[
+      'supercell.com',
+      'brawlstarsgame.com',
+      'clashroyaleapp.com',
+      'clashofclans.com',
+    ],
+  ),
+  _ServiceEntry(
+    name: 'Dead by Daylight',
+    slug: 'deadbydaylight',
+    status: 'working',
+    group: 1,
+    domains: <String>['deadbydaylight.com', 'bhvrdbd.com', 'easyanticheat.net'],
+  ),
+  _ServiceEntry(
+    name: 'EA App / Apex',
+    slug: 'ea',
+    status: 'working',
+    group: 1,
+    domains: <String>['ea.com', 'origin.com', 'respawn.com'],
+  ),
+  _ServiceEntry(
+    name: 'Ubisoft Connect',
+    slug: 'ubisoft',
+    status: 'working',
+    group: 1,
+    domains: <String>['ubisoft.com', 'ubi.com'],
+  ),
+  _ServiceEntry(
+    name: 'Battle.net',
+    slug: 'battledotnet',
+    status: 'partial',
+    group: 1,
+    domains: <String>['battle.net', 'blizzard.com', 'blz-contentstack.com'],
+  ),
+  _ServiceEntry(
+    name: 'GTA Online',
+    slug: 'rockstargames',
+    status: 'partial',
+    group: 1,
+    domains: <String>['rockstargames.com', 'rsg.sc'],
+  ),
+  _ServiceEntry(
+    name: 'Minecraft',
+    slug: 'minecraft',
+    status: 'working',
+    group: 1,
+    domains: <String>[
+      'minecraft.net',
+      'mojang.com',
+      'modrinth.com',
+      'curseforge.com',
+    ],
+  ),
+  _ServiceEntry(
+    name: 'VRChat',
+    slug: 'vrchat',
+    status: 'working',
+    group: 1,
+    domains: <String>['vrchat.com', 'vrchat.cloud'],
+  ),
+  _ServiceEntry(
+    name: 'Instagram / Threads',
+    slug: 'instagram',
+    status: 'working',
+    group: 2,
+    domains: <String>['instagram.com', 'cdninstagram.com', 'threads.net'],
+  ),
+  _ServiceEntry(
+    name: 'X (Twitter)',
+    slug: 'x',
+    status: 'working',
+    group: 2,
+    domains: <String>['x.com', 'twitter.com', 'twimg.com', 't.co'],
+  ),
+  _ServiceEntry(
+    name: 'Patreon',
+    slug: 'patreon',
+    status: 'working',
+    group: 2,
+    domains: <String>['patreon.com', 'patreonusercontent.com'],
+  ),
+  _ServiceEntry(
+    name: 'DeepSeek',
+    slug: 'deepseek',
+    status: 'working',
+    group: 2,
+    domains: <String>['deepseek.com', 'chat.deepseek.com', 'api.deepseek.com'],
+  ),
+  _ServiceEntry(
+    name: 'OpenCode',
+    slug: 'gnubash',
+    status: 'working',
+    group: 2,
+    domains: <String>['opencode.ai', 'api.opencode.ai'],
+  ),
+  _ServiceEntry(
+    name: 'Figma / Canva / Notion',
+    slug: 'figma',
+    status: 'partial',
+    group: 2,
+    domains: <String>['figma.com', 'canva.com', 'notion.so', 'miro.com'],
+  ),
+  _ServiceEntry(
+    name: 'ChatGPT',
+    slug: 'openai',
+    status: 'broken',
+    group: 2,
+    domains: <String>['chatgpt.com', 'openai.com'],
+  ),
+  _ServiceEntry(
+    name: 'Gemini',
+    slug: 'googlegemini',
+    status: 'broken',
+    group: 2,
+    domains: <String>['gemini.google.com', 'aistudio.google.com'],
+  ),
+  _ServiceEntry(
+    name: 'Claude',
+    slug: 'anthropic',
+    status: 'broken',
+    group: 2,
+    domains: <String>['claude.ai', 'anthropic.com'],
+  ),
+];
+
+class _CreateRequest {
+  const _CreateRequest({
+    required this.name,
+    required this.exe,
+    required this.services,
+    required this.customDomains,
+    required this.customPorts,
+    required this.pin,
+    required this.startNow,
+  });
+
+  final String name;
+  final String exe;
+  final List<String> services;
+  final String customDomains;
+  final String customPorts;
+  final bool pin;
+  final bool startNow;
+}
+
+class _CreateDialog extends StatefulWidget {
+  const _CreateDialog({required this.onCreate});
+
+  final Future<String?> Function(_CreateRequest request) onCreate;
+
+  @override
+  State<_CreateDialog> createState() => _CreateDialogState();
+}
+
+class _CreateDialogState extends State<_CreateDialog> {
+  static const String _portsGames = '27015, 7777';
+  static const String _portsWeb = '80, 443';
+  static const String _portsAll = '27015, 7777, 80, 443';
+
+  final TextEditingController _nameController = TextEditingController();
+  final TextEditingController _pathController = TextEditingController();
+  final TextEditingController _portsController = TextEditingController();
+  final SpringScrollController _scrollController = SpringScrollController();
+
+  int _mode = 0;
+  bool _aiGamesPreset = false;
+  bool _overviewOpen = false;
+  int _tab = 0;
+  bool _pin = false;
+  bool _saving = false;
+  String? _error;
+  final Set<String> _selected = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController.addListener(_refresh);
+    _portsController.text = _portsGames;
+  }
+
+  @override
+  void dispose() {
+    _nameController.removeListener(_refresh);
+    _nameController.dispose();
+    _pathController.dispose();
+    _portsController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _refresh() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  bool get _canSave =>
+      _nameController.text.trim().isNotEmpty || _selected.isNotEmpty;
+
+  List<_ServiceEntry> get _selectedServices => _serviceCatalog
+      .where((entry) => _selected.contains(entry.slug))
+      .toList(growable: false);
+
+  List<_ServiceEntry> get _visibleServices =>
+      _serviceCatalog.where((entry) => entry.group == _tab).toList();
+
+  Future<void> _openOverview() async {
+    if (_overviewOpen) {
+      return;
+    }
+    _overviewOpen = true;
+    try {
+      final selected = await _showSpringDialogOn<_AppChoice>(
+        context,
+        (dialogContext) => const _OverviewDialog(),
+      );
+      if (!mounted || selected == null) {
+        return;
+      }
+      setState(() {
+        _pathController.text = selected.exe;
+        _pathController.selection = TextSelection.collapsed(
+          offset: selected.exe.length,
+        );
+        if (_nameController.text.trim().isEmpty) {
+          _nameController.text = selected.title;
+          _nameController.selection = TextSelection.collapsed(
+            offset: selected.title.length,
+          );
+        }
+      });
+    } finally {
+      _overviewOpen = false;
+    }
+  }
+
+  void _selectMode(int mode) {
+    if (_mode == mode) {
+      return;
+    }
+    setState(() {
+      _mode = mode;
+      _portsController.text = switch (mode) {
+        1 => _portsWeb,
+        2 => _portsAll,
+        _ => _portsGames,
+      };
+      _portsController.selection = TextSelection.collapsed(
+        offset: _portsController.text.length,
+      );
+    });
+  }
+
+  void _toggleAiGamesPreset() {
+    setState(() {
+      _aiGamesPreset = !_aiGamesPreset;
+      if (_aiGamesPreset) {
+        if (_nameController.text.trim().isEmpty) {
+          _nameController.text = 'ai_games_ru';
+          _nameController.selection = TextSelection.collapsed(
+            offset: _nameController.text.length,
+          );
+        }
+        _mode = 2;
+        _portsController.text = '$_portsAll, 9000-9100, 5222';
+        _portsController.selection = TextSelection.collapsed(
+          offset: _portsController.text.length,
+        );
+      }
+    });
+  }
+
+  void _toggleService(_ServiceEntry entry) {
+    if (_saving) {
+      return;
+    }
+    setState(() {
+      if (!_selected.remove(entry.slug)) {
+        _selected.add(entry.slug);
+      }
+      if (_nameController.text.trim().isEmpty && _selected.isNotEmpty) {
+        final first = _serviceCatalog.firstWhere(
+          (item) => _selected.contains(item.slug),
+        );
+        _nameController.text = first.name;
+        _nameController.selection = TextSelection.collapsed(
+          offset: first.name.length,
+        );
+      }
+      _error = null;
+    });
+  }
+
+  Future<void> _save(bool startNow) async {
+    if (_saving || !_canSave) {
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    final services = _selectedServices;
+    final domains = <String>{
+      for (final service in services) ...service.domains,
+    }.join(', ');
+    final fallbackName = services.isNotEmpty ? services.first.name : 'custom';
+    final name = _nameController.text.trim().isEmpty
+        ? fallbackName
+        : _nameController.text.trim();
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final error = await widget.onCreate(
+      _CreateRequest(
+        name: name,
+        exe: _pathController.text.trim(),
+        services: services.map((entry) => entry.slug).toList(growable: false),
+        customDomains: domains,
+        customPorts: _portsController.text.trim(),
+        pin: _pin,
+        startNow: startNow,
+      ),
+    );
+    if (!mounted) {
+      return;
+    }
+    if (error == null) {
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() {
+      _saving = false;
+      _error = error;
+    });
+  }
+
+  Widget _serviceCard(_ServiceEntry entry) {
+    final selected = _selected.contains(entry.slug);
+    return _ServiceSelectCard(
+      entry: entry,
+      selected: selected,
+      onTap: () => _toggleService(entry),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final services = _visibleServices;
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560, maxHeight: 470),
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'СОЗДАТЬ ПРОФИЛЬ',
+                      style: TextStyle(
+                        color: _muted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.6,
+                      ),
+                    ),
+                  ),
+                  if (_selected.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: Text(
+                        '${_selected.length} выбрано',
+                        style: const TextStyle(
+                          color: _mutedDim,
+                          fontSize: 10,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                    ),
+                  SpringButton(
+                    label: '×',
+                    onTap: _saving
+                        ? null
+                        : () => Navigator.of(context).pop(),
+                    width: 26,
+                    height: 26,
+                    radius: 8,
+                    hoverRadius: 9,
+                    background: Colors.transparent,
+                    hoverBackground: _line,
+                    borderColor: Colors.transparent,
+                    hoverBorderColor: Colors.transparent,
+                    hoverScale: 1.1,
+                    tapScale: 0.9,
+                    textStyle: const TextStyle(
+                      color: _muted,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    hoverTextColor: _white,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: SingleChildScrollView(
+                  controller: _scrollController,
+                  padding: const EdgeInsets.only(right: 6, bottom: 8),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const _DialogLabel('Быстрый пресет'),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: SpringButton(
+                          label: _aiGamesPreset
+                              ? '✓ ИИ + Игры (РФ)'
+                              : 'ИИ + Игры (РФ)',
+                          iconBuilder: (color) => AppSvgIcon(
+                            'shield_check',
+                            size: 15,
+                            color: color,
+                          ),
+                          iconGap: 6,
+                          height: 40,
+                          radius: 20,
+                          hoverRadius: 22,
+                          background: _aiGamesPreset ? _white : _card,
+                          hoverBackground: _aiGamesPreset
+                              ? const Color(0xFFEDEDED)
+                              : const Color(0xFF1C1C1C),
+                          borderColor: _aiGamesPreset ? _white : _line,
+                          hoverBorderColor: _aiGamesPreset ? _white : _lineHover,
+                          onTap: _saving ? null : _toggleAiGamesPreset,
+                          textStyle: TextStyle(
+                            color: _aiGamesPreset ? _bg : _white,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.3,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      const _DialogLabel('Название'),
+                      _AppTextField(
+                        controller: _nameController,
+                        hint: 'например, Rust + Discord',
+                      ),
+                      const SizedBox(height: 10),
+                      const _DialogLabel('Приложение (.exe)'),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _AppTextField(
+                              controller: _pathController,
+                              hint: 'game.exe',
+                              mono: true,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          SpringButton(
+                            label: 'Обзор',
+                            iconBuilder: (color) =>
+                                AppSvgIcon('folder', size: 16, color: color),
+                            iconGap: 6,
+                            width: 92,
+                            height: 46,
+                            radius: 12,
+                            hoverRadius: 16,
+                            onTap: _saving
+                                ? null
+                                : () => unawaited(_openOverview()),
+                            textStyle: const TextStyle(
+                              color: _white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.3,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          const Text(
+                            'Режим:',
+                            style: TextStyle(
+                              color: _muted,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.4,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _ModeSelector(
+                              mode: _mode,
+                              onChanged: _selectMode,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      const _DialogLabel('Порты / Домены'),
+                      _AppTextField(
+                        controller: _portsController,
+                        hint: _portsWeb,
+                        mono: true,
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          const Expanded(
+                            child: Text(
+                              'СЕРВИСЫ И ИГРЫ',
+                              style: TextStyle(
+                                color: _muted,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.4,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '${_serviceCatalog.length}',
+                            style: const TextStyle(
+                              color: _mutedDim,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _OverviewFilterButton(
+                              label: 'Популярное',
+                              selected: _tab == 0,
+                              onTap: () {
+                                if (_tab != 0) {
+                                  setState(() => _tab = 0);
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: _OverviewFilterButton(
+                              label: 'Игры',
+                              selected: _tab == 1,
+                              onTap: () {
+                                if (_tab != 1) {
+                                  setState(() => _tab = 1);
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            flex: 2,
+                            child: _OverviewFilterButton(
+                              label: 'Соцсети и ИИ',
+                              selected: _tab == 2,
+                              onTap: () {
+                                if (_tab != 2) {
+                                  setState(() => _tab = 2);
+                                }
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      LayoutBuilder(
+                        builder: (context, constraints) {
+                          final cardWidth = (constraints.maxWidth - 8) / 2;
+                          return Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (final entry in services)
+                                SizedBox(
+                                  width: cardWidth,
+                                  child: _serviceCard(entry),
+                                ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Закрепить вверху списка',
+                      style: TextStyle(
+                        color: Color(0xFFEDEDED),
+                        fontSize: 12,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                  ),
+                  _SpringSwitch(
+                    value: _pin,
+                    onChanged: _saving
+                        ? (_) {}
+                        : (value) => setState(() => _pin = value),
+                  ),
+                ],
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFFF7A7A),
+                    fontSize: 11,
+                    height: 1.3,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: SpringButton(
+                      label: 'Сохранить',
+                      height: 46,
+                      radius: 14,
+                      hoverRadius: 18,
+                      background: _card,
+                      hoverBackground: const Color(0xFF1C1C1C),
+                      borderColor: _line,
+                      hoverBorderColor: _lineHover,
+                      onTap: _canSave && !_saving
+                          ? () => unawaited(_save(false))
+                          : null,
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.4,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 2,
+                    child: SpringButton(
+                      label: _saving ? 'Создание...' : 'Создать и запустить',
+                      height: 46,
+                      radius: 14,
+                      hoverRadius: 18,
+                      background: _white,
+                      hoverBackground: const Color(0xFFEDEDED),
+                      borderColor: _white,
+                      hoverBorderColor: _white,
+                      onTap: _canSave && !_saving
+                          ? () => unawaited(_save(true))
+                          : null,
+                      textStyle: const TextStyle(
+                        color: _bg,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ServiceSelectCard extends StatelessWidget {
+  const _ServiceSelectCard({
+    required this.entry,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final _ServiceEntry entry;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SpringButton(
+      onTap: onTap,
+      height: 52,
+      radius: 12,
+      hoverRadius: 14,
+      background: _card,
+      hoverBackground: const Color(0xFF1C1C1C),
+      borderColor: selected ? _white : _line,
+      hoverBorderColor: selected ? _white : _lineHover,
+      borderWidth: selected ? 1.5 : 1,
+      hoverScale: 1.01,
+      tapScale: 0.98,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: Row(
+        children: [
+          ServiceBrandIcon(entry.slug, entry.name),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  entry.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  entry.domains.take(2).join(', '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _muted,
+                    fontSize: 9,
+                    fontFamily: _monoFamily,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          ServiceStatusBadge(entry.status),
+        ],
+      ),
+    );
+  }
+}
+
+class _AppChoice {
+  const _AppChoice(this.exe, this.title, {this.isGame = false});
+
+  final String exe;
+  final String title;
+  final bool isGame;
+}
+
+const List<_AppChoice> _popularApps = <_AppChoice>[
+  _AppChoice('RustClient.exe', 'Rust', isGame: true),
+  _AppChoice('Discord.exe', 'Discord'),
+  _AppChoice('RobloxPlayerBeta.exe', 'Roblox', isGame: true),
+  _AppChoice(
+    'DeadByDaylight-Win64-Shipping.exe',
+    'Dead by Daylight',
+    isGame: true,
+  ),
+  _AppChoice('r5apex.exe', 'Apex Legends', isGame: true),
+  _AppChoice('EADesktop.exe', 'EA app'),
+  _AppChoice('upc.exe', 'Ubisoft Connect'),
+  _AppChoice('Battle.net.exe', 'Battle.net'),
+  _AppChoice('GTA5.exe', 'GTA V', isGame: true),
+  _AppChoice('javaw.exe', 'Minecraft (Java)', isGame: true),
+  _AppChoice('VRChat.exe', 'VRChat', isGame: true),
+  _AppChoice('Telegram.exe', 'Telegram'),
+  _AppChoice('Spotify.exe', 'Spotify'),
+  _AppChoice('chrome.exe', 'Google Chrome'),
+];
+
+String _titleFromExe(String exe) {
+  final stem = exe.toLowerCase().endsWith('.exe')
+      ? exe.substring(0, exe.length - 4)
+      : exe;
+  final cleaned = stem.replaceAll(RegExp(r'[_-]+'), ' ').trim();
+  return cleaned.isEmpty ? exe : cleaned;
+}
+
+Future<Map<String, String>> _queryRunningProcesses() async {
+  try {
+    final result = await Process.run(
+      'tasklist',
+      const <String>['/FO', 'CSV', '/NH'],
+      stdoutEncoding: systemEncoding,
+      stderrEncoding: systemEncoding,
+    ).timeout(const Duration(seconds: 4));
+    if (result.exitCode != 0) {
+      return <String, String>{};
+    }
+    final processes = <String, String>{};
+    for (final line in result.stdout.toString().split(RegExp(r'\r?\n'))) {
+      final match = RegExp(
+        r'^"([^"]+\.exe)"',
+        caseSensitive: false,
+      ).firstMatch(line.trim());
+      if (match == null) {
+        continue;
+      }
+      final name = match.group(1);
+      if (name == null || name.isEmpty) {
+        continue;
+      }
+      processes[name.toLowerCase()] = name;
+    }
+    return processes;
+  } catch (_) {
+    return <String, String>{};
+  }
+}
+
+class _OverviewDialog extends StatefulWidget {
+  const _OverviewDialog();
+
+  @override
+  State<_OverviewDialog> createState() => _OverviewDialogState();
+}
+
+class _OverviewDialogState extends State<_OverviewDialog> {
+  final TextEditingController _searchController = TextEditingController();
+  final SpringScrollController _scrollController = SpringScrollController();
+  Map<String, String> _running = <String, String>{};
+  bool _loadingRunning = true;
+  bool _gamesOnly = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _searchController.addListener(_refresh);
+    unawaited(_loadRunning());
+  }
+
+  @override
+  void dispose() {
+    _searchController.removeListener(_refresh);
+    _searchController.dispose();
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _refresh() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _loadRunning() async {
+    final running = await _queryRunningProcesses();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _running = running;
+      _loadingRunning = false;
+    });
+  }
+
+  String get _query => _searchController.text.trim().toLowerCase();
+
+  List<_AppChoice> get _visiblePopular {
+    final query = _query;
+    return _popularApps
+        .where((app) {
+          if (_gamesOnly && !app.isGame) {
+            return false;
+          }
+          if (query.isEmpty) {
+            return true;
+          }
+          return app.title.toLowerCase().contains(query) ||
+              app.exe.toLowerCase().contains(query);
+        })
+        .toList(growable: false);
+  }
+
+  List<_AppChoice> get _visibleRunning {
+    if (_gamesOnly) {
+      return const <_AppChoice>[];
+    }
+    final query = _query;
+    final popular = _popularApps.map((app) => app.exe.toLowerCase()).toSet();
+    final result = <_AppChoice>[];
+    for (final entry in _running.entries) {
+      if (popular.contains(entry.key)) {
+        continue;
+      }
+      final title = _titleFromExe(entry.value);
+      if (query.isNotEmpty &&
+          !title.toLowerCase().contains(query) &&
+          !entry.value.toLowerCase().contains(query)) {
+        continue;
+      }
+      result.add(_AppChoice(entry.value, title));
+    }
+    result.sort(
+      (a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()),
+    );
+    return result;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final popular = _visiblePopular;
+    final running = _visibleRunning;
+    final total = popular.length + running.length;
+
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 430, maxHeight: 430),
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'ВЫБОР ПРОГРАММЫ',
+                      style: TextStyle(
+                        color: _muted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.6,
+                      ),
+                    ),
+                  ),
+                  if (_loadingRunning)
+                    const SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.5,
+                        color: _muted,
+                      ),
+                    )
+                  else
+                    Text(
+                      '${_running.length} процессов',
+                      style: const TextStyle(
+                        color: _mutedDim,
+                        fontSize: 10,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _AppTextField(
+                controller: _searchController,
+                hint: 'Поиск по названию или .exe...',
+                autofocus: true,
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: _OverviewFilterButton(
+                      label: 'Все',
+                      selected: !_gamesOnly,
+                      onTap: () {
+                        if (_gamesOnly) {
+                          setState(() => _gamesOnly = false);
+                        }
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: _OverviewFilterButton(
+                      label: 'Популярные игры',
+                      selected: _gamesOnly,
+                      onTap: () {
+                        if (!_gamesOnly) {
+                          setState(() => _gamesOnly = true);
+                        }
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Container(height: 1, color: _line),
+              const SizedBox(height: 8),
+              Flexible(
+                child: total == 0
+                    ? const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 28),
+                        child: Text(
+                          'Ничего не найдено',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: _muted, fontSize: 12),
+                        ),
+                      )
+                    : ListView(
+                        controller: _scrollController,
+                        shrinkWrap: true,
+                        padding: const EdgeInsets.only(right: 4),
+                        children: [
+                          if (popular.isNotEmpty) ...[
+                            const _OverviewSectionLabel('ПОПУЛЯРНЫЕ'),
+                            const SizedBox(height: 6),
+                            for (final app in popular)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: _OverviewRow(
+                                  title: app.title,
+                                  exe: app.exe,
+                                  running: _running.containsKey(
+                                    app.exe.toLowerCase(),
+                                  ),
+                                  onTap: () => Navigator.of(context).pop(app),
+                                ),
+                              ),
+                          ],
+                          if (running.isNotEmpty) ...[
+                            if (popular.isNotEmpty) const SizedBox(height: 6),
+                            const _OverviewSectionLabel('ЗАПУЩЕННЫЕ'),
+                            const SizedBox(height: 6),
+                            for (final app in running)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 6),
+                                child: _OverviewRow(
+                                  title: app.title,
+                                  exe: app.exe,
+                                  running: true,
+                                  onTap: () => Navigator.of(context).pop(app),
+                                ),
+                              ),
+                          ],
+                        ],
+                      ),
+              ),
+              const SizedBox(height: 10),
+              SpringButton(
+                label: 'Закрыть',
+                height: 42,
+                radius: 14,
+                hoverRadius: 18,
+                background: Colors.transparent,
+                hoverBackground: const Color(0xFF1C1C1C),
+                onTap: () => Navigator.of(context).pop(),
+                textStyle: const TextStyle(
+                  color: _muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.3,
+                ),
+                hoverTextColor: _white,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _OverviewFilterButton extends StatelessWidget {
+  const _OverviewFilterButton({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return SpringButton(
+      label: label,
+      height: 38,
+      radius: 12,
+      hoverRadius: 14,
+      background: selected ? _white : _card,
+      hoverBackground: selected
+          ? const Color(0xFFEDEDED)
+          : const Color(0xFF1C1C1C),
+      borderColor: selected ? _white : _line,
+      hoverBorderColor: selected ? _white : _lineHover,
+      hoverScale: 1.02,
+      tapScale: 0.97,
+      onTap: onTap,
+      textStyle: TextStyle(
+        color: selected ? _bg : _white,
+        fontSize: 11.5,
+        fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+        letterSpacing: 0.2,
+      ),
+      hoverTextColor: selected ? _bg : _white,
+    );
+  }
+}
+
+class _OverviewSectionLabel extends StatelessWidget {
+  const _OverviewSectionLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      text,
+      style: const TextStyle(
+        color: _mutedDim,
+        fontSize: 9,
+        fontWeight: FontWeight.w800,
+        letterSpacing: 1.2,
+      ),
+    );
+  }
+}
+
+class _OverviewRow extends StatelessWidget {
+  const _OverviewRow({
+    required this.title,
+    required this.exe,
+    required this.onTap,
+    this.running = false,
+  });
+
+  final String title;
+  final String exe;
+  final VoidCallback onTap;
+  final bool running;
+
+  @override
+  Widget build(BuildContext context) {
+    return SpringButton(
+      onTap: onTap,
+      height: 46,
+      radius: 12,
+      hoverRadius: 14,
+      background: _card,
+      hoverBackground: const Color(0xFF1C1C1C),
+      borderColor: _line,
+      hoverBorderColor: _lineHover,
+      hoverScale: 1.01,
+      tapScale: 0.98,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      alignment: Alignment.centerLeft,
+      child: Row(
+        children: [
+          const AppSvgIcon('app', size: 16, color: _muted),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _white,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  exe,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _muted,
+                    fontSize: 10.5,
+                    fontFamily: _monoFamily,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (running) ...[
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: _bg,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: _line),
+              ),
+              child: const Text(
+                'В ПРОЦЕССАХ',
+                style: TextStyle(
+                  color: _muted,
+                  fontSize: 8,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.6,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ModeSelector extends StatelessWidget {
+  const _ModeSelector({required this.mode, required this.onChanged});
+
+  final int mode;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 42,
+      child: Container(
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          color: _card,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: _line),
+        ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            AnimatedAlign(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              alignment: switch (mode) {
+                0 => Alignment.centerLeft,
+                1 => Alignment.center,
+                _ => Alignment.centerRight,
+              },
+              child: FractionallySizedBox(
+                widthFactor: 1 / 3,
+                heightFactor: 1,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: _white,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: _ModeButton(
+                    icon: 'gamepad',
+                    label: 'Игры',
+                    selected: mode == 0,
+                    onTap: () => onChanged(0),
+                  ),
+                ),
+                Expanded(
+                  child: _ModeButton(
+                    icon: 'globe',
+                    label: 'Сайты',
+                    selected: mode == 1,
+                    onTap: () => onChanged(1),
+                  ),
+                ),
+                Expanded(
+                  child: _ModeButton(
+                    icon: 'shield',
+                    label: 'Всё сразу',
+                    selected: mode == 2,
+                    onTap: () => onChanged(2),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ModeButton extends StatelessWidget {
+  const _ModeButton({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = selected ? _bg : _muted;
+    return SpringButton(
+      onTap: onTap,
+      height: 34,
+      radius: 10,
+      hoverRadius: 10,
+      background: Colors.transparent,
+      hoverBackground: Colors.transparent,
+      borderColor: Colors.transparent,
+      hoverBorderColor: Colors.transparent,
+      hoverScale: 1.03,
+      tapScale: 0.95,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 200),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            child: AppSvgIcon(
+              icon,
+              key: ValueKey(color),
+              size: 14,
+              color: color,
+            ),
+          ),
+          const SizedBox(width: 5),
+          AnimatedDefaultTextStyle(
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
+            style: TextStyle(
+              color: color,
+              fontFamily: _fontFamily,
+              fontSize: 11.5,
+              fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+              letterSpacing: 0.2,
+            ),
+            child: Text(label, maxLines: 1, textAlign: TextAlign.center),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Виджеты
+// ---------------------------------------------------------------------------
+class AppSvgIcon extends StatelessWidget {
+  const AppSvgIcon(
+    this.name, {
+    super.key,
+    this.size = 16,
+    this.color = Colors.white,
+  });
+
+  static const Map<String, String> _inline = {
+    'stop':
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+        '<rect x="5.5" y="5.5" width="13" height="13" rx="3.5" fill="#FFFFFF"/>'
+        '</svg>',
+    'refresh':
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" '
+        'stroke-linejoin="round">'
+        '<polyline points="23 4 23 10 17 10"/>'
+        '<polyline points="1 20 1 14 7 14"/>'
+        '<path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>'
+        '</svg>',
+    'github': _githubMark,
+  };
+
+  final String name;
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorFilter = ColorFilter.mode(color, BlendMode.srcIn);
+    final raw = _inline[name];
+    if (raw != null) {
+      return SvgPicture.string(
+        raw,
+        width: size,
+        height: size,
+        fit: BoxFit.contain,
+        colorFilter: colorFilter,
+      );
+    }
+    return SvgPicture.asset(
+      'assets/icons/$name.svg',
+      width: size,
+      height: size,
+      fit: BoxFit.contain,
+      colorFilter: colorFilter,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Скруглённая рамка окна
+// ---------------------------------------------------------------------------
+const double _windowRadius = 24;
+
+class _WindowFrame extends StatelessWidget {
+  const _WindowFrame({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(_windowRadius),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ColoredBox(color: _bg, child: child),
+          IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(_windowRadius),
+                border: Border.all(color: const Color(0x1FFFFFFF)),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Кастомный заголовок окна
+// ---------------------------------------------------------------------------
+class _TitleBar extends StatefulWidget {
+  const _TitleBar({
+    required this.active,
+    required this.onSettings,
+    required this.onClose,
+  });
+
+  final bool active;
+  final VoidCallback onSettings;
+  final VoidCallback onClose;
+
+  @override
+  State<_TitleBar> createState() => _TitleBarState();
+}
+
+class _TitleBarState extends State<_TitleBar> {
+  bool _hover = false;
+
+  void _setHover(bool value) {
+    if (_hover == value) {
+      return;
+    }
+    setState(() => _hover = value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      onEnter: (_) => _setHover(true),
+      onExit: (_) => _setHover(false),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            height: 54,
+            child: Stack(
+              children: [
+                const Positioned.fill(
+                  child: DragToMoveArea(child: SizedBox.expand()),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 7, 12, 7),
+                  child: Row(
+                    children: [
+                      IgnorePointer(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            AppSvgIcon(
+                              widget.active ? 'shield_check' : 'shield',
+                              size: 18,
+                              color: widget.active
+                                  ? _white
+                                  : const Color(0xFF8A8A8A),
+                            ),
+                            const SizedBox(width: 10),
+                            const Text(
+                              'obhodfot',
+                              style: TextStyle(
+                                color: Color(0xFF666666),
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: 0.8,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const Spacer(),
+                      _WindowButtonGroup(
+                        highlighted: _hover,
+                        children: [
+                          _WindowButton(
+                            icon: 'settings',
+                            tooltip: 'Настройки',
+                            onTap: widget.onSettings,
+                          ),
+                          const SizedBox(width: 2),
+                          _WindowButton(
+                            icon: 'minus',
+                            tooltip: 'Свернуть',
+                            onTap: () => windowManager.minimize(),
+                          ),
+                          const SizedBox(width: 2),
+                          _WindowButton(
+                            icon: 'close',
+                            tooltip: 'Закрыть',
+                            isClose: true,
+                            onTap: widget.onClose,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          _BarLine(highlighted: _hover),
+        ],
+      ),
+    );
+  }
+}
+
+class _WindowButtonGroup extends StatelessWidget {
+  const _WindowButtonGroup({required this.highlighted, required this.children});
+
+  final bool highlighted;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      padding: EdgeInsets.symmetric(
+        horizontal: highlighted ? 6 : 5,
+        vertical: highlighted ? 5 : 4,
+      ),
+      decoration: BoxDecoration(
+        color: highlighted ? const Color(0xFF1F1F1F) : const Color(0xFF161616),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: children),
+    );
+  }
+}
+
+class _BarLine extends StatelessWidget {
+  const _BarLine({required this.highlighted});
+
+  final bool highlighted;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      height: highlighted ? 2 : 1,
+      margin: const EdgeInsets.symmetric(horizontal: 28),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(2),
+        gradient: LinearGradient(
+          colors: [
+            const Color(0x00FFFFFF),
+            Color(highlighted ? 0x2EFFFFFF : 0x0FFFFFFF),
+            const Color(0x00FFFFFF),
+          ],
+          stops: const [0.0, 0.5, 1.0],
+        ),
+      ),
+    );
+  }
+}
+
+class _WindowButton extends StatefulWidget {
+  const _WindowButton({
+    required this.icon,
+    required this.onTap,
+    this.tooltip,
+    this.isClose = false,
+  });
+
+  final String icon;
+  final VoidCallback onTap;
+  final String? tooltip;
+  final bool isClose;
+
+  @override
+  State<_WindowButton> createState() => _WindowButtonState();
+}
+
+class _WindowButtonState extends State<_WindowButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final hoverColor = widget.isClose
+        ? const Color(0xFF3A2020)
+        : const Color(0xFF262626);
+
+    final button = MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: AnimatedScale(
+          scale: _hover ? 1.08 : 1.0,
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 150),
+            curve: Curves.easeOutCubic,
+            width: 34,
+            height: 34,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: _hover ? hoverColor : Colors.transparent,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: AnimatedOpacity(
+              duration: const Duration(milliseconds: 150),
+              curve: Curves.easeOutCubic,
+              opacity: _hover ? 1 : 0.85,
+              child: AppSvgIcon(widget.icon, size: 18, color: _white),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (widget.tooltip == null) {
+      return button;
+    }
+    return Tooltip(
+      message: widget.tooltip!,
+      waitDuration: const Duration(milliseconds: 450),
+      child: button,
+    );
+  }
+}
+
+class _AppLogo extends StatelessWidget {
+  const _AppLogo({required this.size});
+
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return SvgPicture.asset(
+      'icon_openapp.svg',
+      width: size,
+      height: size,
+      fit: BoxFit.contain,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Стартовая диагностика
+// ---------------------------------------------------------------------------
+class _DiagnosticsScreen extends StatelessWidget {
+  const _DiagnosticsScreen({
+    required this.progress,
+    required this.status,
+    required this.failed,
+    required this.onRetry,
+    required this.onOffline,
+  });
+
+  final double progress;
+  final String status;
+  final bool failed;
+  final VoidCallback onRetry;
+  final VoidCallback onOffline;
+
+  @override
+  Widget build(BuildContext context) {
+    final clamped = progress.clamp(0.0, 1.0).toDouble();
+    return ColoredBox(
+      color: _bg,
+      child: Align(
+        alignment: const Alignment(0, -0.22),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const _AppLogo(size: 54),
+            const SizedBox(height: 30),
+            SizedBox(
+              width: 180,
+              height: 3,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: ColoredBox(
+                  color: _track,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 320),
+                      curve: Curves.easeOutCubic,
+                      width: 180 * clamped,
+                      height: 3,
+                      decoration: BoxDecoration(
+                        color: _white,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 180),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              child: Text(
+                status,
+                key: ValueKey(status),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: _statusGrey,
+                  fontSize: 12,
+                  letterSpacing: 0.4,
+                ),
+              ),
+            ),
+            if (failed) ...[
+              const SizedBox(height: 22),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SpringButton(
+                    label: 'Повторить',
+                    width: 120,
+                    height: 38,
+                    radius: 12,
+                    hoverRadius: 14,
+                    background: _white,
+                    hoverBackground: const Color(0xFFEDEDED),
+                    borderColor: _white,
+                    hoverBorderColor: _white,
+                    onTap: onRetry,
+                    textStyle: const TextStyle(
+                      color: _bg,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.7,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  SpringButton(
+                    label: 'Войти офлайн',
+                    width: 132,
+                    height: 38,
+                    radius: 12,
+                    hoverRadius: 14,
+                    background: Colors.transparent,
+                    hoverBackground: _card,
+                    borderColor: _line,
+                    hoverBorderColor: _lineHover,
+                    onTap: onOffline,
+                    textStyle: const TextStyle(
+                      color: _muted,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.3,
+                    ),
+                    hoverTextColor: _white,
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Нижняя панель
+// ---------------------------------------------------------------------------
+class _SystemBadge extends StatelessWidget {
+  const _SystemBadge({required this.label, required this.version});
+
+  final String label;
+  final String version;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: version,
+      waitDuration: const Duration(milliseconds: 450),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const AppSvgIcon('shield_check', size: 12, color: _lineHover),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: const TextStyle(
+              color: _mutedDim,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.4,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PingIndicator extends StatelessWidget {
+  const _PingIndicator({
+    required this.ping,
+    required this.busy,
+    required this.online,
+    required this.onTap,
+  });
+
+  final int? ping;
+  final bool busy;
+  final bool online;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = busy
+        ? 'Пинг: ...'
+        : ping != null
+        ? 'Пинг: $ping мс'
+        : 'Пинг: нет сети';
+    return SpringButton(
+      label: label,
+      iconBuilder: (color) => AppSvgIcon('globe', size: 12, color: color),
+      iconGap: 6,
+      width: 150,
+      height: 30,
+      radius: 10,
+      hoverRadius: 10,
+      background: Colors.transparent,
+      hoverBackground: _card,
+      borderColor: Colors.transparent,
+      hoverBorderColor: Colors.transparent,
+      hoverScale: 1.03,
+      tapScale: 0.96,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      onTap: onTap,
+      textStyle: TextStyle(
+        color: online ? _muted : _mutedDim,
+        fontSize: 11.5,
+        fontWeight: FontWeight.w600,
+        letterSpacing: 0.4,
+      ),
+      hoverTextColor: _white,
+    );
+  }
+}
+
+class _InfoButton extends StatefulWidget {
+  const _InfoButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  State<_InfoButton> createState() => _InfoButtonState();
+}
+
+class _InfoButtonState extends State<_InfoButton> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = _hover ? _white : _ghost;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: SpringButton(
+        onTap: widget.onTap,
+        height: 32,
+        radius: 10,
+        hoverRadius: 12,
+        background: Colors.transparent,
+        hoverBackground: _card,
+        borderColor: Colors.transparent,
+        hoverBorderColor: Colors.transparent,
+        hoverScale: 1.04,
+        tapScale: 0.95,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: AnimatedDefaultTextStyle(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          style: TextStyle(
+            color: color,
+            fontFamily: _fontFamily,
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.2,
+          ),
+          child: const Text('INFO', maxLines: 1),
+        ),
+      ),
+    );
+  }
+}
+
+class _InfoDialog extends StatefulWidget {
+  const _InfoDialog({required this.onCheck});
+
+  final Future<Map<String, dynamic>?> Function(List<String> urls) onCheck;
+
+  @override
+  State<_InfoDialog> createState() => _InfoDialogState();
+}
+
+class _InfoDialogState extends State<_InfoDialog> {
+  final Map<String, String> _statuses = <String, String>{
+    for (final entry in _serviceCatalog) entry.slug: entry.status,
+  };
+
+  bool _checking = false;
+  String? _note;
+
+  String _key(String raw) {
+    var value = raw.trim().toLowerCase();
+    value = value.replaceFirst(RegExp(r'^https?://'), '');
+    value = value.split('/').first;
+    if (value.startsWith('www.')) {
+      value = value.substring(4);
+    }
+    return value;
+  }
+
+  Future<void> _check() async {
+    if (_checking) {
+      return;
+    }
+    setState(() {
+      _checking = true;
+      _note = null;
+    });
+    final urls = _serviceCatalog
+        .map((entry) => 'https://${entry.domains.first}')
+        .toList(growable: false);
+    final response = await widget.onCheck(urls);
+    if (!mounted) {
+      return;
+    }
+    if (response == null || response['_status'] != 200) {
+      setState(() {
+        _checking = false;
+        _note = 'core.exe не отвечает — проверка недоступна';
+      });
+      return;
+    }
+
+    final raw = response['results'];
+    final resolved = <String, String>{};
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is! Map) {
+          continue;
+        }
+        final url = item['url'];
+        final status = item['status'];
+        if (url is String && status is String) {
+          resolved[_key(url)] = status;
+        }
+      }
+    }
+
+    final checkedAt = TimeOfDay.now().format(context);
+    setState(() {
+      _checking = false;
+      for (final entry in _serviceCatalog) {
+        final status =
+            resolved[_key('https://${entry.domains.first}')] ??
+            resolved[_key(entry.domains.first)];
+        if (status != null) {
+          _statuses[entry.slug] = status;
+        }
+      }
+      _note = 'Проверено ${resolved.length} • $checkedAt';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 470, maxHeight: 470),
+        child: SpringScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const _AppLogo(size: 36),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: const [
+                        Text(
+                          'obhodfot v1.0.0',
+                          style: TextStyle(
+                            color: _white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.4,
+                          ),
+                        ),
+                        SizedBox(height: 3),
+                        Text(
+                          'автор hlepnik',
+                          style: TextStyle(
+                            color: _muted,
+                            fontSize: 11.5,
+                            letterSpacing: 0.2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  SpringButton(
+                    label: '×',
+                    onTap: () => Navigator.of(context).pop(),
+                    width: 26,
+                    height: 26,
+                    radius: 8,
+                    hoverRadius: 9,
+                    background: Colors.transparent,
+                    hoverBackground: _line,
+                    borderColor: Colors.transparent,
+                    hoverBorderColor: Colors.transparent,
+                    hoverScale: 1.1,
+                    tapScale: 0.9,
+                    textStyle: const TextStyle(
+                      color: _muted,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    hoverTextColor: _white,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  '[✓] Работает 100%  •  [?] 50/50  •  [×] Пока не работает',
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: _muted.withValues(alpha: 0.95),
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SpringButton(
+                label: _checking
+                    ? 'Проверка...'
+                    : 'Проверить доступность сейчас',
+                iconBuilder: (color) =>
+                    AppSvgIcon('shield_check', size: 16, color: color),
+                iconGap: 8,
+                height: 44,
+                radius: 14,
+                hoverRadius: 18,
+                background: _white,
+                hoverBackground: const Color(0xFFEDEDED),
+                borderColor: _white,
+                hoverBorderColor: _white,
+                onTap: _checking ? null : () => unawaited(_check()),
+                textStyle: const TextStyle(
+                  color: _bg,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.5,
+                ),
+              ),
+              if (_note != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _note!,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: _note!.startsWith('core.exe')
+                        ? const Color(0xFFFF7A7A)
+                        : _muted,
+                    fontSize: 10.5,
+                    height: 1.3,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              Container(height: 1, color: _line),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'СЕРВИСЫ И ИГРЫ',
+                      style: TextStyle(
+                        color: _muted,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.4,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '${_serviceCatalog.length}',
+                    style: const TextStyle(
+                      color: _mutedDim,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final tileWidth = (constraints.maxWidth - 8) / 2;
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final entry in _serviceCatalog)
+                        SizedBox(
+                          width: tileWidth,
+                          child: _InfoServiceTile(
+                            entry: entry,
+                            status: _statuses[entry.slug] ?? entry.status,
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 14),
+              SpringButton(
+                label: 'Закрыть',
+                height: 44,
+                radius: 14,
+                hoverRadius: 18,
+                background: Colors.transparent,
+                hoverBackground: const Color(0xFF1C1C1C),
+                onTap: () => Navigator.of(context).pop(),
+                textStyle: const TextStyle(
+                  color: _muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.3,
+                ),
+                hoverTextColor: _white,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _InfoServiceTile extends StatelessWidget {
+  const _InfoServiceTile({required this.entry, required this.status});
+
+  final _ServiceEntry entry;
+  final String status;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 34,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _line),
+      ),
+      child: Row(
+        children: [
+          ServiceBrandIcon(entry.slug, entry.name),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              entry.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: _white,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          const SizedBox(width: 5),
+          ServiceStatusBadge(status),
+        ],
+      ),
+    );
+  }
+}
+
+class _GithubBadge extends StatefulWidget {
+  const _GithubBadge({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  State<_GithubBadge> createState() => _GithubBadgeState();
+}
+
+class _GithubBadgeState extends State<_GithubBadge> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = _hover ? _white : _ghost;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: SpringButton(
+        onTap: widget.onTap,
+        height: 32,
+        radius: 10,
+        hoverRadius: 12,
+        background: Colors.transparent,
+        hoverBackground: _card,
+        borderColor: Colors.transparent,
+        hoverBorderColor: Colors.transparent,
+        hoverScale: 1.04,
+        tapScale: 0.95,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            TweenAnimationBuilder<Color?>(
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+              tween: ColorTween(end: color),
+              builder: (context, value, child) {
+                return SvgPicture.string(
+                  _githubMark,
+                  width: 15,
+                  height: 15,
+                  fit: BoxFit.contain,
+                  colorFilter: ColorFilter.mode(
+                    value ?? color,
+                    BlendMode.srcIn,
+                  ),
+                );
+              },
+            ),
+            const SizedBox(width: 7),
+            AnimatedDefaultTextStyle(
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+              style: TextStyle(
+                color: color,
+                fontFamily: _fontFamily,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                letterSpacing: 0.2,
+              ),
+              child: const Text('github obhodfot', maxLines: 1),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class SpringButton extends StatefulWidget {
+  const SpringButton({
+    super.key,
+    this.label,
+    this.child,
+    required this.onTap,
+    this.width,
+    this.height = 48,
+    this.radius = 16,
+    this.hoverRadius = 20,
+    this.background = _card,
+    this.hoverBackground = const Color(0xFF1C1C1C),
+    this.borderColor = _line,
+    this.hoverBorderColor = _lineHover,
+    this.borderWidth = 1,
+    this.hoverScale = 1.03,
+    this.tapScale = 0.94,
+    this.hoverTextColor,
+    this.iconBuilder,
+    this.iconGap = 8,
+    this.textStyle = const TextStyle(
+      color: _white,
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
+      letterSpacing: 1.2,
+    ),
+    this.padding = EdgeInsets.zero,
+    this.alignment = Alignment.center,
+    this.decorationDuration = const Duration(milliseconds: 220),
+    this.decorationCurve = Curves.easeOutCubic,
+  });
+
+  final String? label;
+  final Widget? child;
+  final VoidCallback? onTap;
+  final double? width;
+  final double height;
+  final double radius;
+  final double hoverRadius;
+  final Color background;
+  final Color hoverBackground;
+  final Color borderColor;
+  final Color hoverBorderColor;
+  final double borderWidth;
+  final double hoverScale;
+  final double tapScale;
+  final Color? hoverTextColor;
+  final Widget Function(Color color)? iconBuilder;
+  final double iconGap;
+  final TextStyle textStyle;
+  final EdgeInsetsGeometry padding;
+  final AlignmentGeometry alignment;
+  final Duration decorationDuration;
+  final Curve decorationCurve;
+
+  @override
+  State<SpringButton> createState() => _SpringButtonState();
+}
+
+class _SpringButtonState extends State<SpringButton> {
+  bool _hover = false;
+  bool _pressed = false;
+  Duration _scaleDuration = const Duration(milliseconds: 220);
+  Curve _scaleCurve = Curves.easeOutBack;
+
+  void _setHover(bool value) {
+    setState(() {
+      _hover = value;
+      if (value) {
+        _scaleDuration = const Duration(milliseconds: 220);
+        _scaleCurve = Curves.easeOutBack;
+      } else {
+        _pressed = false;
+        _scaleDuration = const Duration(milliseconds: 260);
+        _scaleCurve = Curves.easeOutCubic;
+      }
+    });
+  }
+
+  void _setPressed(bool value) {
+    setState(() {
+      _pressed = value;
+      if (value) {
+        _scaleDuration = const Duration(milliseconds: 100);
+        _scaleCurve = Curves.easeOutCubic;
+      } else {
+        _scaleDuration = const Duration(milliseconds: 350);
+        _scaleCurve = Curves.elasticOut;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onTap != null;
+    final hovered = _hover && enabled;
+    final pressed = _pressed && enabled;
+    final scale = pressed
+        ? widget.tapScale
+        : (hovered ? widget.hoverScale : 1.0);
+    final baseTextColor = widget.textStyle.color ?? _white;
+    final textColor = !enabled
+        ? _mutedDim
+        : (hovered ? (widget.hoverTextColor ?? baseTextColor) : baseTextColor);
+
+    final Widget content;
+    if (widget.child != null) {
+      content = widget.child!;
+    } else if (widget.iconBuilder == null) {
+      content = AnimatedDefaultTextStyle(
+        duration: widget.decorationDuration,
+        curve: widget.decorationCurve,
+        style: widget.textStyle.copyWith(color: textColor),
+        child: Text(
+          widget.label ?? '',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.center,
+        ),
+      );
+    } else {
+      final label = widget.label;
+      content = AnimatedDefaultTextStyle(
+        duration: widget.decorationDuration,
+        curve: widget.decorationCurve,
+        style: widget.textStyle.copyWith(color: textColor),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            widget.iconBuilder!(textColor),
+            if (label != null && label.isNotEmpty) ...[
+              SizedBox(width: widget.iconGap),
+              Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return MouseRegion(
+      cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: enabled ? (_) => _setHover(true) : null,
+      onExit: enabled ? (_) => _setHover(false) : null,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: enabled ? (_) => _setPressed(true) : null,
+        onTapUp: enabled ? (_) => _setPressed(false) : null,
+        onTapCancel: enabled ? () => _setPressed(false) : null,
+        onTap: widget.onTap,
+        child: AnimatedScale(
+          scale: scale,
+          duration: _scaleDuration,
+          curve: _scaleCurve,
+          child: AnimatedContainer(
+            duration: widget.decorationDuration,
+            curve: widget.decorationCurve,
+            width: widget.width,
+            height: widget.height,
+            padding: widget.padding,
+            alignment: widget.alignment,
+            decoration: BoxDecoration(
+              color: !enabled
+                  ? Colors.transparent
+                  : (hovered || pressed
+                        ? widget.hoverBackground
+                        : widget.background),
+              borderRadius: BorderRadius.circular(
+                hovered ? widget.hoverRadius : widget.radius,
+              ),
+              border: Border.all(
+                color: !enabled
+                    ? _line
+                    : (hovered ? widget.hoverBorderColor : widget.borderColor),
+                width: widget.borderWidth,
+              ),
+            ),
+            child: content,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AppTextField extends StatelessWidget {
+  const _AppTextField({
+    required this.controller,
+    required this.hint,
+    this.mono = false,
+    this.autofocus = false,
+  });
+
+  final TextEditingController controller;
+  final String hint;
+  final bool mono;
+  final bool autofocus;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 46,
+      child: TextField(
+        controller: controller,
+        autofocus: autofocus,
+        cursorColor: _white,
+        cursorWidth: 1,
+        textAlignVertical: TextAlignVertical.center,
+        style: TextStyle(
+          color: _white,
+          fontSize: 13,
+          fontFamily: mono ? _monoFamily : _fontFamily,
+        ),
+        decoration: InputDecoration(
+          isDense: true,
+          hintText: hint,
+          hintStyle: TextStyle(
+            color: _muted,
+            fontSize: 12,
+            fontFamily: mono ? _monoFamily : _fontFamily,
+          ),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 14,
+            vertical: 12,
+          ),
+          border: _outline(_line),
+          enabledBorder: _outline(_line),
+          focusedBorder: _outline(_white),
+        ),
+      ),
+    );
+  }
+}
+
+class _DialogLabel extends StatelessWidget {
+  const _DialogLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        text,
+        style: const TextStyle(
+          color: _muted,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.4,
+        ),
+      ),
+    );
+  }
+}

@@ -1,0 +1,37 @@
+# === Flutter / Dart ===
+.dart_tool/
+.packages
+.pub/
+.pub-cache/
+build/
+/flutter_export_environment.sh
+.flutter-plugins
+.flutter-plugins-dependencies
+windows/flutter/ephemeral/
+**/doc/api/
+**/ios/Flutter/.last_build_id
+app.*.symbols
+app.*.map.json
+
+# === Binaries & archives ===
+*.exe
+*.dll
+*.sys
+*.zip
+release/
+
+# === Old zapret bundle ===
+zapret-discord-youtube-2.0.0*
+
+# === WIP installer (not part of source upload) ===
+installer_obhodfot/
+
+# === Local config / IDE / OS junk ===
+troll_obhodfot/settings.json
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
