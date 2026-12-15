@@ -1,0 +1,1360 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+
+// ---------------------------------------------------------------------------
+// Константы проекта
+// ---------------------------------------------------------------------------
+const String kRepo = 'hlepnik/obhodfot';
+const String kRepoUrl = 'https://github.com/$kRepo';
+const String kApiLatest = 'https://api.github.com/repos/$kRepo/releases/latest';
+const String kMainArchive =
+    'https://codeload.github.com/$kRepo/zip/refs/heads/main';
+const String kDefaultInstallDir = r'C:\Program Files\obhodfot';
+const String kUninstallRegKey =
+    r'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\obhodfot';
+const String kInstallMarker = '.obhodfot_install';
+
+// Зеркала GitHub для случаев, когда прямой доступ к release-assets
+// недоступен (например, без VPN). Скачанный файл всегда проверяется по
+// SHA-256 из ответа GitHub API, если контрольная сумма там указана.
+const List<String> kGitHubMirrors = [
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+  'https://ghproxy.net/',
+];
+const String kApiMirror = 'https://gh-proxy.com/';
+
+// ---------------------------------------------------------------------------
+// Модели
+// ---------------------------------------------------------------------------
+class InstallerOptions {
+  const InstallerOptions({
+    required this.installDir,
+    this.desktopShortcut = true,
+    this.defenderExclusion = true,
+  });
+
+  final String installDir;
+  final bool desktopShortcut;
+  final bool defenderExclusion;
+
+  Map<String, Object?> toJson() => {
+    'installDir': installDir,
+    'desktopShortcut': desktopShortcut,
+    'defenderExclusion': defenderExclusion,
+  };
+
+  factory InstallerOptions.fromJson(Map<String, dynamic> json) {
+    return InstallerOptions(
+      installDir: (json['installDir'] ?? kDefaultInstallDir).toString(),
+      desktopShortcut: json['desktopShortcut'] != false,
+      defenderExclusion: json['defenderExclusion'] != false,
+    );
+  }
+}
+
+class AppRelease {
+  const AppRelease({
+    required this.version,
+    required this.source,
+    this.tag = '',
+    this.url,
+    this.size,
+    this.sha256,
+    this.htmlUrl = kRepoUrl,
+  });
+
+  final String version;
+  final String source; // latest | main | local
+  final String tag;
+  final String? url;
+  final int? size;
+  final String? sha256;
+  final String htmlUrl;
+
+  bool get isFallback => source != 'latest';
+}
+
+class InstallOutcome {
+  const InstallOutcome({
+    required this.exePath,
+    required this.installDir,
+    this.warning,
+  });
+
+  final String exePath;
+  final String installDir;
+  final String? warning;
+}
+
+class InstallerException implements Exception {
+  const InstallerException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class ElevationResult {
+  const ElevationResult({this.pid, this.error});
+
+  final int? pid;
+  final String? error;
+
+  bool get started => pid != null;
+}
+
+// ---------------------------------------------------------------------------
+// Движок установки
+// ---------------------------------------------------------------------------
+class InstallerEngine {
+  InstallerEngine({String? logPath, this.loadUninstaller})
+    : logFile = File(
+        logPath ?? p.join(Directory.systemTemp.path, 'obhodfot-setup.log'),
+      );
+
+  final File logFile;
+  final Future<Uint8List> Function()? loadUninstaller;
+
+  void log(String message) {
+    try {
+      logFile.writeAsStringSync(
+        '${DateTime.now().toIso8601String()} $message\n',
+        mode: FileMode.append,
+        flush: true,
+      );
+    } catch (_) {
+      // Логирование не должно ломать установку.
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // PowerShell
+  // -------------------------------------------------------------------------
+  Future<ProcessResult> _powershell(
+    String script, {
+    Duration timeout = const Duration(seconds: 40),
+  }) {
+    final wrapped =
+        r'''
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$OutputEncoding = [Console]::OutputEncoding
+''' +
+        script;
+    final encoded = base64Encode(_utf16Le(wrapped));
+    return Process.run(
+      'powershell.exe',
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-STA',
+        '-WindowStyle',
+        'Hidden',
+        '-EncodedCommand',
+        encoded,
+      ],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    ).timeout(timeout);
+  }
+
+  static List<int> _utf16Le(String value) {
+    final bytes = <int>[];
+    for (final unit in value.codeUnits) {
+      bytes.add(unit & 0xFF);
+      bytes.add((unit >> 8) & 0xFF);
+    }
+    return bytes;
+  }
+
+  static String _psQuote(String value) => "'${value.replaceAll("'", "''")}'";
+
+  Future<bool> isAdmin() async {
+    try {
+      final result = await _powershell(r'''
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  Write-Output 'ADMIN'
+} else {
+  Write-Output 'USER'
+}
+''', timeout: const Duration(seconds: 20));
+      final value = result.stdout.toString().toUpperCase();
+      return value.contains('ADMIN');
+    } catch (e) {
+      log('admin check failed: $e');
+      return false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // GitHub
+  // -------------------------------------------------------------------------
+  /// Возвращает прямой URL и резервные зеркала для ссылок GitHub.
+  static List<String> mirrorCandidates(String url) {
+    final result = <String>[url];
+    final uri = Uri.tryParse(url);
+    if (uri == null) return result;
+    final host = uri.host.toLowerCase();
+    if (host == 'api.github.com') {
+      result.add('$kApiMirror$url');
+    } else if (host == 'github.com' ||
+        host == 'raw.githubusercontent.com' ||
+        host == 'codeload.github.com') {
+      for (final mirror in kGitHubMirrors) {
+        result.add('$mirror$url');
+      }
+    }
+    return result;
+  }
+
+  Future<Map<String, dynamic>?> _fetchReleaseJson() async {
+    for (final endpoint in mirrorCandidates(kApiLatest)) {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 8)
+        ..userAgent = 'obhodfot-setup/1.2'
+        ..findProxy = ((_) => 'DIRECT');
+      try {
+        final request = await client
+            .getUrl(Uri.parse(endpoint))
+            .timeout(const Duration(seconds: 10));
+        request.headers.set(
+          HttpHeaders.acceptHeader,
+          'application/vnd.github+json',
+        );
+        final response = await request.close().timeout(
+          const Duration(seconds: 12),
+        );
+        final body = await response
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 12));
+
+        if (response.statusCode == 200) {
+          final decoded = jsonDecode(body);
+          if (decoded is Map) {
+            log('release API: $endpoint');
+            return Map<String, dynamic>.from(decoded);
+          }
+          log('release API invalid JSON from $endpoint');
+        } else {
+          log('release API $endpoint: HTTP ${response.statusCode}');
+        }
+      } catch (e) {
+        log('release API $endpoint error: $e');
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return null;
+  }
+
+  Future<AppRelease> resolveRelease() async {
+    final data = await _fetchReleaseJson();
+    if (data != null) {
+      final tag = (data['tag_name'] ?? '').toString().trim();
+      final htmlUrl = (data['html_url'] ?? kRepoUrl).toString();
+      final assets = (data['assets'] as List<dynamic>? ?? const [])
+          .whereType<Map>()
+          .map((item) => Map<String, dynamic>.from(item))
+          .toList();
+
+      final zips = assets.where((asset) {
+        return (asset['name'] ?? '').toString().toLowerCase().endsWith('.zip');
+      }).toList();
+
+      zips.sort((a, b) => _assetScore(b).compareTo(_assetScore(a)));
+
+      if (zips.isNotEmpty) {
+        final asset = zips.first;
+        final url = (asset['browser_download_url'] ?? '').toString();
+        if (url.isNotEmpty) {
+          final release = AppRelease(
+            version: _versionLabel(tag),
+            tag: tag,
+            source: 'latest',
+            url: url,
+            size: (asset['size'] as num?)?.toInt(),
+            sha256: _parseSha256(asset['digest']),
+            htmlUrl: htmlUrl,
+          );
+          log(
+            'release: ${release.version} ${asset['name']} '
+            '${release.size} bytes sha256=${release.sha256 ?? '-'}',
+          );
+          return release;
+        }
+      }
+      log('release has no .zip asset, falling back to main');
+    }
+
+    final local = _findLocalPayload();
+    if (local != null) {
+      log('local payload: ${local.path}');
+      return AppRelease(
+        version: 'Актуальная сборка',
+        source: 'local',
+        url: local.uri.toString(),
+        size: local.lengthSync(),
+      );
+    }
+
+    log('fallback archive: $kMainArchive');
+    return const AppRelease(
+      version: 'Актуальная сборка',
+      source: 'main',
+      url: kMainArchive,
+    );
+  }
+
+  static String? _parseSha256(Object? digest) {
+    final value = (digest ?? '').toString().trim();
+    const prefix = 'sha256:';
+    if (value.toLowerCase().startsWith(prefix)) {
+      final hash = value.substring(prefix.length).trim();
+      if (hash.length == 64) return hash.toLowerCase();
+    }
+    return null;
+  }
+
+  static int _assetScore(Map<String, dynamic> asset) {
+    final name = (asset['name'] ?? '').toString().toLowerCase();
+    var score = 0;
+    if (name.contains('windows')) score += 20;
+    if (name.contains('win64') || name.contains('x64')) score += 10;
+    if (name.contains('setup') || name.contains('installer')) score -= 5;
+    return score;
+  }
+
+  static String _versionLabel(String tag) {
+    final value = tag.trim();
+    if (value.isEmpty) return 'Актуальная сборка';
+    return value.toLowerCase().startsWith('v') ? value : 'v$value';
+  }
+
+  File? _findLocalPayload() {
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final candidates = [
+      p.join(exeDir, 'payload.zip'),
+      p.join(exeDir, 'obhodfot.zip'),
+      p.join(Directory.current.path, 'payload.zip'),
+      p.join(Directory.current.path, 'obhodfot.zip'),
+    ];
+    for (final path in candidates) {
+      final file = File(path);
+      if (file.existsSync() && file.lengthSync() > 1024) {
+        return file;
+      }
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Выбор папки
+  // -------------------------------------------------------------------------
+  Future<String?> pickFolder(String initialPath) async {
+    final escaped = _psQuote(initialPath);
+    final script =
+        r'''
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Выберите папку для установки obhodfot'
+$dialog.ShowNewFolderButton = $true
+$initial = __INITIAL__
+if ($initial -and (Test-Path -LiteralPath $initial)) {
+  $dialog.SelectedPath = $initial
+}
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write($dialog.SelectedPath)
+}
+'''
+            .replaceAll('__INITIAL__', escaped);
+
+    try {
+      final result = await _powershell(
+        script,
+        timeout: const Duration(minutes: 10),
+      );
+      final value = result.stdout.toString().trim();
+      return value.isEmpty ? null : value;
+    } catch (e) {
+      log('folder picker failed: $e');
+      throw const InstallerException('Не удалось открыть выбор папки');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Установка
+  // -------------------------------------------------------------------------
+  Future<InstallOutcome> install({
+    required InstallerOptions options,
+    required void Function(double value, String status) onProgress,
+    AppRelease? release,
+    bool checkAdmin = true,
+  }) async {
+    final installDir = _normalizeInstallDir(options.installDir);
+    if (installDir == null) {
+      throw const InstallerException(
+        'Укажите корректный абсолютный путь для установки',
+      );
+    }
+
+    if (checkAdmin && !await isAdmin()) {
+      throw const InstallerException(
+        'Для установки нужны права администратора',
+      );
+    }
+
+    onProgress(0.02, 'Завершение старых процессов...');
+    await _killOldProcesses();
+    onProgress(0.05, 'Проверка обновлений GitHub...');
+
+    final rel = release ?? await resolveRelease();
+    final tempDir = await Directory.systemTemp.createTemp('obhodfot-setup-dl-');
+
+    try {
+      final expectedTotal = rel.size;
+      File archiveFile;
+
+      if (rel.source == 'local') {
+        final uri = Uri.tryParse(rel.url ?? '');
+        if (uri == null) {
+          throw const InstallerException('Локальная сборка не найдена');
+        }
+        archiveFile = File(uri.toFilePath());
+        if (!await archiveFile.exists()) {
+          throw const InstallerException('Локальная сборка не найдена');
+        }
+        onProgress(0.16, 'Подготовка локальной сборки...');
+      } else {
+        onProgress(0.08, 'Скачивание с GitHub...');
+        archiveFile = await _download(
+          Uri.parse(rel.url!),
+          tempDir,
+          expectedTotal: expectedTotal,
+          expectedSha256: rel.sha256,
+          onProgress: (received, total) {
+            final knownTotal = total;
+            final fraction = (knownTotal != null && knownTotal > 0)
+                ? (received / knownTotal).clamp(0.0, 1.0)
+                : (received / (12 * 1024 * 1024)).clamp(0.0, 0.94);
+            onProgress(
+              0.08 + 0.64 * fraction,
+              _downloadStatus(received, knownTotal),
+            );
+          },
+        );
+      }
+
+      onProgress(0.74, 'Распаковка файлов...');
+      final directory = Directory(installDir);
+      try {
+        await directory.create(recursive: true);
+      } catch (e) {
+        throw InstallerException('Не удалось создать папку установки: $e');
+      }
+
+      final extracted = await extractZip(
+        archiveFile,
+        installDir,
+        onProgress: (done, total) {
+          final fraction = total > 0 ? done / total : 1.0;
+          onProgress(
+            0.74 + 0.12 * fraction.clamp(0.0, 1.0),
+            'Распаковка файлов...',
+          );
+        },
+      );
+
+      String? exeRelative;
+      for (final relative in extracted) {
+        if (p.basename(relative).toLowerCase() == 'obhodfot.exe') {
+          exeRelative = relative;
+          break;
+        }
+      }
+      if (exeRelative == null) {
+        if (rel.source == 'main') {
+          throw const InstallerException(
+            'В архиве ветки main пока нет obhodfot.exe. '
+            'Опубликуйте релиз со сборкой приложения.',
+          );
+        }
+        throw const InstallerException(
+          'В загруженном архиве не найден obhodfot.exe',
+        );
+      }
+
+      final exePath = p.joinAll([installDir, ...exeRelative.split('/')]);
+      if (!await File(exePath).exists()) {
+        throw const InstallerException('Не удалось распаковать obhodfot.exe');
+      }
+
+      final warnings = <String>[];
+
+      try {
+        await File(p.join(installDir, kInstallMarker))
+            .writeAsString('obhodfot\n', flush: true);
+      } catch (e) {
+        log('marker write failed: $e');
+      }
+
+      onProgress(0.86, 'Установка деинсталлятора...');
+      final uninstallerOk = await _installUninstaller(installDir);
+      if (!uninstallerOk) {
+        warnings.add('Деинсталлятор не установлен');
+      }
+
+      if (options.defenderExclusion) {
+        onProgress(0.88, 'Исключение Windows Defender...');
+        final ok = await _addDefenderExclusion(installDir);
+        if (!ok) {
+          warnings.add('Windows Defender: исключение не добавлено');
+        }
+      } else {
+        onProgress(0.90, 'Подготовка...');
+      }
+
+      if (options.desktopShortcut) {
+        onProgress(0.93, 'Настройка ярлыков...');
+        final ok = await _createDesktopShortcut(exePath, installDir);
+        if (!ok) {
+          warnings.add('Ярлык на рабочем столе не создан');
+        }
+      } else {
+        onProgress(0.94, 'Подготовка...');
+      }
+
+      onProgress(0.97, 'Регистрация приложения...');
+      final registered = await _registerUninstall(
+        installDir,
+        exePath,
+        rel.version,
+      );
+      if (!registered) {
+        warnings.add('Запись в реестр не добавлена');
+      }
+
+      onProgress(1.0, 'Установка завершена');
+      log('installed: $exePath');
+
+      return InstallOutcome(
+        exePath: exePath,
+        installDir: installDir,
+        warning: warnings.isEmpty ? null : warnings.join('\n'),
+      );
+    } finally {
+      try {
+        await tempDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _killOldProcesses() async {
+    for (final name in const [
+      'obhodfot.exe',
+      'core.exe',
+      'winws2.exe',
+      'winws.exe',
+    ]) {
+      try {
+        final result = await Process.run(
+          'taskkill.exe',
+          ['/F', '/T', '/IM', name],
+          stdoutEncoding: systemEncoding,
+          stderrEncoding: systemEncoding,
+        );
+        log('taskkill $name: ${result.exitCode}');
+      } catch (e) {
+        log('taskkill $name failed: $e');
+      }
+    }
+
+    // Ждём фактического выхода процессов: иначе файлы ещё заняты.
+    for (var attempt = 0; attempt < 20; attempt++) {
+      if (!await _anyProcessRunning(const [
+        'obhodfot.exe',
+        'core.exe',
+        'winws2.exe',
+        'winws.exe',
+      ])) {
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+
+    // WinDivert — kernel-драйвер. После завершения winws2.exe служба может
+    // остаться запущенной и держать WinDivert64.sys, из-за чего установка
+    // падает с PathAccessException (errno 32). Останавливаем её принудительно.
+    await _stopWinDivertDriver();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+  }
+
+  Future<bool> _anyProcessRunning(List<String> names) async {
+    try {
+      final result = await Process.run(
+        'tasklist.exe',
+        ['/NH', '/FO', 'CSV'],
+        stdoutEncoding: systemEncoding,
+        stderrEncoding: systemEncoding,
+      );
+      final output = result.stdout.toString().toLowerCase();
+      for (final name in names) {
+        if (output.contains('"${name.toLowerCase()}"')) {
+          log('still running: $name');
+          return true;
+        }
+      }
+      return false;
+    } catch (e) {
+      log('tasklist check failed: $e');
+      return false;
+    }
+  }
+
+  Future<void> _stopWinDivertDriver() async {
+    const script = r'''
+$ErrorActionPreference = 'SilentlyContinue'
+# WinDivert — kernel-драйвер, Get-Service его не показывает.
+foreach ($n in @('WinDivert', 'WinDivert1.4', 'WinDivert1.3', 'WinDivert1.2')) {
+  & sc.exe stop $n 2>$null | Out-Null
+}
+for ($i = 0; $i -lt 25; $i++) {
+  $running = @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'WinDivert*' -and $_.State -ne 'Stopped' })
+  if ($running.Count -eq 0) { break }
+  foreach ($d in $running) {
+    & sc.exe stop $d.Name 2>$null | Out-Null
+  }
+  Start-Sleep -Milliseconds 200
+}
+foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'WinDivert*' })) {
+  if ($d.State -eq 'Stopped') {
+    # Возвращаем обычный запуск по требованию, чтобы приложение снова
+    # могло поднять драйвер при следующем старте.
+    & sc.exe config $d.Name start= demand 2>$null | Out-Null
+  }
+  Write-Output ($d.Name + '=' + $d.State)
+}
+''';
+    try {
+      final result = await _powershell(
+        script,
+        timeout: const Duration(seconds: 20),
+      );
+      final output = result.stdout.toString().trim();
+      if (output.isNotEmpty) {
+        log('windivert: $output');
+      } else {
+        log('windivert: not installed');
+      }
+    } catch (e) {
+      log('windivert stop failed: $e');
+    }
+  }
+
+  Future<File> _download(
+    Uri uri,
+    Directory tempDir, {
+    int? expectedTotal,
+    String? expectedSha256,
+    required void Function(int received, int? total) onProgress,
+  }) async {
+    final candidates = mirrorCandidates(uri.toString());
+    Object? lastError;
+
+    for (var index = 0; index < candidates.length; index++) {
+      final candidate = candidates[index];
+      final file = File(p.join(tempDir.path, 'obhodfot-latest-$index.zip'));
+      try {
+        await _downloadOnce(
+          Uri.parse(candidate),
+          file,
+          expectedTotal: expectedTotal,
+          onProgress: onProgress,
+        );
+
+        if (expectedSha256 != null && expectedSha256.isNotEmpty) {
+          final actual = await sha256File(file);
+          if (actual.toLowerCase() != expectedSha256.toLowerCase()) {
+            throw InstallerException('Контрольная сумма архива не совпала');
+          }
+          log('sha256 ok: $actual');
+        }
+        log('downloaded from: $candidate');
+        return file;
+      } catch (e) {
+        lastError = e;
+        log('download $candidate failed: $e');
+        try {
+          if (await file.exists()) await file.delete();
+        } catch (_) {}
+      }
+    }
+    if (lastError is InstallerException) throw lastError;
+    throw InstallerException('Не удалось скачать сборку: $lastError');
+  }
+
+  static Future<String> sha256File(File file) async {
+    final digest = await sha256.bind(file.openRead()).first;
+    return digest.toString();
+  }
+
+  Future<void> _downloadOnce(
+    Uri uri,
+    File file, {
+    int? expectedTotal,
+    required void Function(int received, int? total) onProgress,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12)
+      ..userAgent = 'obhodfot-setup/1.2'
+      ..autoUncompress = false
+      // Не зависим от системного прокси/VPN: прямое подключение, а при
+      // недоступности сработают зеркала из kGitHubMirrors.
+      ..findProxy = ((_) => 'DIRECT');
+    IOSink? sink;
+
+    try {
+      if (await file.exists()) await file.delete();
+      final request = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 15));
+      request.headers.set(HttpHeaders.acceptHeader, '*/*');
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      final response = await request.close().timeout(
+        const Duration(seconds: 20),
+      );
+      if (response.statusCode != HttpStatus.ok) {
+        throw InstallerException(
+          'Сервер загрузки ответил ${response.statusCode}',
+        );
+      }
+
+      final reportedLength = response.contentLength;
+      final total = reportedLength > 0 ? reportedLength : expectedTotal;
+
+      sink = file.openWrite();
+      var received = 0;
+      var lastUpdate = DateTime.now();
+
+      await for (final chunk in response.timeout(const Duration(seconds: 45))) {
+        sink.add(chunk);
+        received += chunk.length;
+        final now = DateTime.now();
+        if (now.difference(lastUpdate).inMilliseconds >= 90) {
+          lastUpdate = now;
+          onProgress(received, total);
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      if (received == 0) {
+        throw const InstallerException('GitHub вернул пустой архив');
+      }
+      if (reportedLength > 0 && received < reportedLength) {
+        throw const InstallerException('Загрузка архива прервалась');
+      }
+
+      onProgress(received, total);
+      log('downloaded $received bytes to ${file.path}');
+    } catch (e) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+      if (e is InstallerException) rethrow;
+      throw InstallerException('Не удалось скачать сборку: $e');
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static String formatMegabytes(int bytes) =>
+      (bytes / (1024 * 1024)).toStringAsFixed(1).replaceAll('.', ',');
+
+  static String _downloadStatus(int received, int? total) {
+    if (total != null && total > 0) {
+      return 'Скачивание с GitHub '
+          '(${formatMegabytes(received)} / ${formatMegabytes(total)} МБ)...';
+    }
+    return 'Скачивание с GitHub (${formatMegabytes(received)} МБ)...';
+  }
+
+  static String? _normalizeInstallDir(String input) {
+    var value = input.trim();
+    if (value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+            (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.substring(1, value.length - 1).trim();
+    }
+    value = value.replaceAll(RegExp(r'[\\/]+$'), '');
+    if (value.isEmpty || !p.isAbsolute(value)) return null;
+    if (RegExp(r'^[a-zA-Z]:$').hasMatch(value)) return null;
+    if (value.contains('"')) return null;
+    return p.normalize(value);
+  }
+
+  // -------------------------------------------------------------------------
+  // Распаковка zip
+  // -------------------------------------------------------------------------
+  Future<List<String>> extractZip(
+    File zipFile,
+    String destination, {
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final bytes = await zipFile.readAsBytes();
+    final archive = ZipDecoder().decodeBytes(bytes, verify: true);
+
+    final fileNames = <ArchiveFile, String>{};
+    for (final entry in archive) {
+      if (entry.isDirectory || entry.isSymbolicLink) continue;
+      final clean = cleanZipName(entry.name);
+      if (clean.isNotEmpty) fileNames[entry] = clean;
+    }
+
+    var prefix = '';
+    if (fileNames.isNotEmpty) {
+      final values = fileNames.values.toList();
+      final first = values.first.split('/').first;
+      if (first.isNotEmpty &&
+          values.every(
+            (name) => name.contains('/') && name.split('/').first == first,
+          )) {
+        prefix = '$first/';
+      }
+    }
+
+    final extracted = <String>[];
+    var done = 0;
+    final total = fileNames.length;
+
+    for (final entry in archive) {
+      if (entry.isSymbolicLink) continue;
+      final clean = cleanZipName(entry.name);
+      if (clean.isEmpty) continue;
+
+      var relative = clean;
+      if (prefix.isNotEmpty) {
+        if (!relative.startsWith(prefix)) continue;
+        relative = relative.substring(prefix.length);
+      }
+      if (relative.isEmpty) continue;
+
+      final segments = relative.split('/');
+      final target = p.joinAll([destination, ...segments]);
+
+      if (entry.isDirectory) {
+        await Directory(target).create(recursive: true);
+        continue;
+      }
+
+      await File(target).parent.create(recursive: true);
+      final data = entry.readBytes() ?? Uint8List(0);
+      try {
+        await _writeExtractedFile(File(target), data, relative);
+      } on FileSystemException catch (e) {
+        log('extract failed $relative: $e');
+        throw InstallerException(
+          'Файл занят другим процессом: $relative. '
+          'Закройте obhodfot и повторите установку.',
+        );
+      }
+      entry.clear();
+      extracted.add(relative);
+      done++;
+      if (done % 3 == 0) {
+        onProgress?.call(done, total);
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    onProgress?.call(total, total);
+    return extracted;
+  }
+
+  Future<void> _writeExtractedFile(
+    File target,
+    Uint8List data,
+    String relative,
+  ) async {
+    // Не перезаписываем идентичные файлы. Это важно для WinDivert64.sys и
+    // других файлов, которые могут быть залочены драйвером или антивирусом:
+    // если содержимое не изменилось, файл можно оставить как есть.
+    if (await target.exists()) {
+      try {
+        if (await target.length() == data.length) {
+          final existing = await target.readAsBytes();
+          if (_sameBytes(existing, data)) {
+            log('unchanged: $relative');
+            return;
+          }
+        }
+      } catch (e) {
+        log('compare failed $relative: $e');
+      }
+    }
+
+    final temp = File(
+      p.join(
+        target.parent.path,
+        '.${p.basename(target.path)}.obhodfot-new-$pid-'
+        '${DateTime.now().microsecondsSinceEpoch}',
+      ),
+    );
+    FileSystemException? lastError;
+    for (var attempt = 0; attempt < 15; attempt++) {
+      try {
+        await temp.writeAsBytes(data, flush: true);
+        if (await target.exists()) {
+          try {
+            await target.delete();
+          } on FileSystemException {
+            if (await target.exists()) rethrow;
+          }
+        }
+        await temp.rename(target.path);
+        if (attempt > 0) {
+          log('replaced after ${attempt + 1} attempts: $relative');
+        }
+        return;
+      } on FileSystemException catch (e) {
+        lastError = e;
+        log('write $relative attempt ${attempt + 1}: $e');
+        try {
+          if (await temp.exists()) await temp.delete();
+        } catch (_) {}
+        await Future<void>.delayed(Duration(milliseconds: 150 + attempt * 100));
+      }
+    }
+    try {
+      if (await temp.exists()) await temp.delete();
+    } catch (_) {}
+    throw lastError ??
+        FileSystemException('Не удалось записать файл', target.path);
+  }
+
+  static bool _sameBytes(Uint8List a, Uint8List b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  static String cleanZipName(String name) {
+    final normalized = name.replaceAll('\\', '/');
+    if (normalized.isEmpty || normalized.startsWith('/')) return '';
+    final parts = <String>[];
+    for (final part in normalized.split('/')) {
+      if (part.isEmpty || part == '.') continue;
+      if (part == '..' || part.contains(':') || part.contains('\u0000')) {
+        return '';
+      }
+      parts.add(part);
+    }
+    if (parts.isEmpty) return '';
+    final clean = parts.join('/');
+    final lower = clean.toLowerCase();
+    if (lower == '__macosx' ||
+        lower.startsWith('__macosx/') ||
+        lower == '.ds_store' ||
+        lower.endsWith('/.ds_store')) {
+      return '';
+    }
+    return clean;
+  }
+
+  // -------------------------------------------------------------------------
+  // Windows-интеграция
+  // -------------------------------------------------------------------------
+  Future<bool> _addDefenderExclusion(String installDir) async {
+    final script =
+        r'''
+try {
+  Add-MpPreference -ExclusionPath __DIR__ -ErrorAction Stop
+  Write-Output 'OK'
+} catch {
+  Write-Output ('ERR ' + $_.Exception.Message)
+  exit 1
+}
+'''
+            .replaceAll('__DIR__', _psQuote(installDir));
+
+    try {
+      final result = await _powershell(script);
+      log('defender: ${result.exitCode} ${result.stdout}');
+      return result.exitCode == 0;
+    } catch (e) {
+      log('defender error: $e');
+      return false;
+    }
+  }
+
+  Future<bool> _createDesktopShortcut(String exePath, String installDir) async {
+    final script =
+        r'''
+$ErrorActionPreference = 'Stop'
+try {
+  $desktop = [Environment]::GetFolderPath('Desktop')
+  $lnk = Join-Path $desktop 'obhodfot.lnk'
+  $shell = New-Object -ComObject WScript.Shell
+  $shortcut = $shell.CreateShortcut($lnk)
+  $shortcut.TargetPath = __EXE__
+  $shortcut.WorkingDirectory = __DIR__
+  $shortcut.IconLocation = __ICON__
+  $shortcut.Description = 'obhodfot'
+  $shortcut.Save()
+  Write-Output 'OK'
+} catch {
+  Write-Output ('ERR ' + $_.Exception.Message)
+  exit 1
+}
+'''
+            .replaceAll('__EXE__', _psQuote(exePath))
+            .replaceAll('__DIR__', _psQuote(installDir))
+            .replaceAll('__ICON__', _psQuote('$exePath,0'));
+
+    try {
+      final result = await _powershell(script);
+      log('shortcut: ${result.exitCode} ${result.stdout}');
+      return result.exitCode == 0;
+    } catch (e) {
+      log('shortcut error: $e');
+      return false;
+    }
+  }
+
+  Future<bool> _installUninstaller(String installDir) async {
+    try {
+      final bytes = await _readUninstallerBytes();
+      if (bytes == null || bytes.isEmpty) {
+        log('uninstaller source not found');
+        return false;
+      }
+      final target = p.join(installDir, 'uninstall_obhodfot.exe');
+      await File(target).writeAsBytes(bytes, flush: true);
+      log('uninstaller installed: $target (${bytes.length} bytes)');
+
+      // Подчищаем файлы от прошлых версий установщика.
+      for (final legacyName in const ['uninstall.exe', 'uninstall.ps1']) {
+        final legacy = File(p.join(installDir, legacyName));
+        if (await legacy.exists()) {
+          try {
+            await legacy.delete();
+          } catch (_) {}
+        }
+      }
+      return true;
+    } catch (e) {
+      log('uninstaller install error: $e');
+      return false;
+    }
+  }
+
+  Future<Uint8List?> _readUninstallerBytes() async {
+    final loader = loadUninstaller;
+    if (loader != null) {
+      return loader();
+    }
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final candidates = [
+      p.join(
+        exeDir,
+        'data',
+        'flutter_assets',
+        'assets',
+        'uninstall_obhodfot.exe',
+      ),
+      p.join(exeDir, 'uninstall_obhodfot.exe'),
+      p.join(Directory.current.path, 'assets', 'uninstall_obhodfot.exe'),
+      p.join(Directory.current.path, 'uninstaller', 'uninstall_obhodfot.exe'),
+    ];
+    for (final path in candidates) {
+      final file = File(path);
+      if (file.existsSync() && file.lengthSync() > 1024) {
+        log('uninstaller source: $path');
+        return file.readAsBytes();
+      }
+    }
+    return null;
+  }
+
+  Future<bool> _registerUninstall(
+    String installDir,
+    String exePath,
+    String versionLabel,
+  ) async {
+    try {
+      final uninstallerExe = p.join(installDir, 'uninstall_obhodfot.exe');
+      String uninstallCommand;
+      String quietUninstallCommand;
+
+      if (await File(uninstallerExe).exists()) {
+        uninstallCommand = '"$uninstallerExe"';
+        quietUninstallCommand = '"$uninstallerExe" --silent';
+      } else {
+        // Фолбэк для отладочных запусков без собранного
+        // uninstall_obhodfot.exe.
+        final uninstallScriptPath = p.join(installDir, 'uninstall.ps1');
+        final uninstallBody =
+            r'''
+$ErrorActionPreference = 'SilentlyContinue'
+Get-Process -Name 'obhodfot','core','winws2' | Stop-Process -Force
+$desktop = [Environment]::GetFolderPath('Desktop')
+Remove-Item -LiteralPath (Join-Path $desktop 'obhodfot.lnk') -Force
+$publicDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
+Remove-Item -LiteralPath (Join-Path $publicDesktop 'obhodfot.lnk') -Force
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'obhodfot' -Force
+Remove-Item -LiteralPath 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\obhodfot' -Recurse -Force
+$dir = __DIR__
+Remove-MpPreference -ExclusionPath $dir
+if ($env:LOCALAPPDATA) { Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'obhodfot') -Recurse -Force }
+Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList '/c', ('ping 127.0.0.1 -n 3 >nul & rmdir /s /q "' + $dir + '"')
+'''
+                .replaceAll('__DIR__', _psQuote(installDir));
+
+        await File(uninstallScriptPath).writeAsBytes([
+          0xEF,
+          0xBB,
+          0xBF,
+          ...utf8.encode(uninstallBody),
+        ], flush: true);
+        uninstallCommand =
+            'powershell.exe -NoProfile -ExecutionPolicy Bypass -File '
+            '"$uninstallScriptPath"';
+        quietUninstallCommand = uninstallCommand;
+      }
+
+      var displayVersion = versionLabel.trim();
+      if (displayVersion.toLowerCase().startsWith('v')) {
+        displayVersion = displayVersion.substring(1);
+      }
+      if (!RegExp(r'^\d').hasMatch(displayVersion)) {
+        displayVersion = '1.2.0';
+      }
+
+      final script =
+          r'''
+$ErrorActionPreference = 'Stop'
+try {
+  $key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\obhodfot'
+  New-Item -Path $key -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'DisplayName' -Value 'obhodfot' -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'DisplayVersion' -Value __VERSION__ -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'Publisher' -Value 'hlepnik' -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'InstallLocation' -Value __DIR__ -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'DisplayIcon' -Value __ICON__ -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'UninstallString' -Value __UNINSTALL__ -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'QuietUninstallString' -Value __QUIET__ -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'URLInfoAbout' -Value 'https://github.com/hlepnik/obhodfot' -PropertyType String -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null
+  New-ItemProperty -Path $key -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
+  Write-Output 'OK'
+} catch {
+  Write-Output ('ERR ' + $_.Exception.Message)
+  exit 1
+}
+'''
+              .replaceAll('__VERSION__', _psQuote(displayVersion))
+              .replaceAll('__DIR__', _psQuote(installDir))
+              .replaceAll('__ICON__', _psQuote('$exePath,0'))
+              .replaceAll('__UNINSTALL__', _psQuote(uninstallCommand))
+              .replaceAll('__QUIET__', _psQuote(quietUninstallCommand));
+
+      final result = await _powershell(script);
+      log('registry: ${result.exitCode} ${result.stdout}');
+      return result.exitCode == 0;
+    } catch (e) {
+      log('registry error: $e');
+      return false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Запуск / ссылки
+  // -------------------------------------------------------------------------
+  Future<void> launchInstalled(String exePath) async {
+    final dir = File(exePath).parent.path;
+    await Process.start(
+      exePath,
+      const [],
+      workingDirectory: dir,
+      mode: ProcessStartMode.detached,
+    );
+  }
+
+  Future<void> openFolder(String path) async {
+    await Process.start('explorer.exe', [
+      path,
+    ], mode: ProcessStartMode.detached);
+  }
+
+  Future<void> openRepo() async {
+    await Process.start('rundll32.exe', [
+      'url.dll,FileProtocolHandler',
+      kRepoUrl,
+    ], mode: ProcessStartMode.detached);
+  }
+
+  // -------------------------------------------------------------------------
+  // UAC / handoff
+  // -------------------------------------------------------------------------
+  Future<String> _handoffPath() async {
+    return p.join(Directory.systemTemp.path, 'obhodfot-setup-handoff.json');
+  }
+
+  Future<String> writeHandoff(InstallerOptions options) async {
+    final path = await _handoffPath();
+    final payload = {
+      'createdAt': DateTime.now().toUtc().toIso8601String(),
+      'options': options.toJson(),
+    };
+    await File(path).writeAsString(jsonEncode(payload), flush: true);
+    log('handoff written: $path');
+    return path;
+  }
+
+  Future<InstallerOptions?> consumeHandoff() async {
+    final path = await _handoffPath();
+    final file = File(path);
+    if (!await file.exists()) return null;
+
+    try {
+      final text = await file.readAsString();
+      try {
+        await file.delete();
+      } catch (_) {}
+      final data = jsonDecode(text) as Map<String, dynamic>;
+      final created = DateTime.tryParse((data['createdAt'] ?? '').toString());
+      if (created == null ||
+          DateTime.now().toUtc().difference(created).inSeconds > 180) {
+        log('stale handoff ignored');
+        return null;
+      }
+      final options = data['options'];
+      if (options is Map) {
+        final parsed = InstallerOptions.fromJson(
+          Map<String, dynamic>.from(options),
+        );
+        log('handoff consumed: ${parsed.installDir}');
+        return parsed;
+      }
+    } catch (e) {
+      log('handoff parse error: $e');
+    }
+    return null;
+  }
+
+  Future<ElevationResult> launchElevated(InstallerOptions options) async {
+    final requestPath = await writeHandoff(options);
+    final exePath = Platform.resolvedExecutable;
+    final workDir = File(exePath).parent.path;
+    final arguments = '--elevated --request="$requestPath"';
+
+    final script =
+        r'''
+$ErrorActionPreference = 'Stop'
+try {
+  $process = Start-Process -FilePath __EXE__ -ArgumentList __ARGS__ -WorkingDirectory __DIR__ -Verb RunAs -PassThru
+  Write-Output $process.Id
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}
+'''
+            .replaceAll('__EXE__', _psQuote(exePath))
+            .replaceAll('__ARGS__', _psQuote(arguments))
+            .replaceAll('__DIR__', _psQuote(workDir));
+
+    try {
+      final result = await _powershell(
+        script,
+        timeout: const Duration(minutes: 10),
+      );
+      if (result.exitCode != 0) {
+        log('elevation failed: ${result.stderr}');
+        try {
+          await File(requestPath).delete();
+        } catch (_) {}
+        final error = result.stderr.toString().trim();
+        return ElevationResult(
+          error: error.isEmpty
+              ? 'Запрос UAC отклонён'
+              : 'Не удалось запустить установщик с правами администратора',
+        );
+      }
+
+      for (final line in result.stdout.toString().split(RegExp(r'\r?\n'))) {
+        final pid = int.tryParse(line.trim());
+        if (pid != null) {
+          log('elevated pid: $pid');
+          return ElevationResult(pid: pid);
+        }
+      }
+
+      try {
+        await File(requestPath).delete();
+      } catch (_) {}
+      return const ElevationResult(
+        error: 'Не удалось получить PID установщика',
+      );
+    } on TimeoutException {
+      try {
+        await File(requestPath).delete();
+      } catch (_) {}
+      return const ElevationResult(error: 'Время ожидания UAC истекло');
+    } catch (e) {
+      log('elevation error: $e');
+      try {
+        await File(requestPath).delete();
+      } catch (_) {}
+      return const ElevationResult(
+        error: 'Не удалось запросить права администратора',
+      );
+    }
+  }
+
+  Future<void> waitForProcessExit(int pid) async {
+    log('waiting for elevated pid $pid');
+    var failures = 0;
+    while (true) {
+      try {
+        final result = await Process.run(
+          'tasklist.exe',
+          ['/FI', 'PID eq $pid', '/NH', '/FO', 'CSV'],
+          stdoutEncoding: systemEncoding,
+          stderrEncoding: systemEncoding,
+        );
+        final output = result.stdout.toString();
+        if (!output.contains('"$pid"')) {
+          log('elevated pid exited');
+          return;
+        }
+        failures = 0;
+      } catch (e) {
+        failures++;
+        log('tasklist wait error: $e');
+        if (failures >= 5) return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+    }
+  }
+}

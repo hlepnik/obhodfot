@@ -1,0 +1,29 @@
+name: obhodfot_setup
+description: "Установщик obhodfot"
+publish_to: 'none'
+version: 1.2.0+3
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  archive: 4.0.7
+  crypto: ^3.0.8
+  flutter_svg: 2.6.0
+  material_ui: ^1.13.0
+  path: 1.9.1
+  window_manager: 0.5.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon_openapp.svg
+    - assets/icons/
+    - assets/uninstall_obhodfot.exe
