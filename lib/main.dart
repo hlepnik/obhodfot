@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:tray_manager/legacy.dart' as tray;
 import 'package:window_manager/window_manager.dart';
@@ -30,6 +31,8 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
+const String _appVersion = '1.2.0';
+const String _appRepo = 'hlepnik/obhodfot';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -555,15 +558,6 @@ class _CoreApi {
     return _errorOf(response, 'core.exe не отвечает');
   }
 
-  Future<Map<String, dynamic>?> checkServices(List<String> urls) {
-    return _request(
-      'POST',
-      '/check-services',
-      body: <String, dynamic>{'urls': urls},
-      timeout: const Duration(seconds: 30),
-    );
-  }
-
   Future<Map<String, dynamic>?> settings() {
     return _request('GET', '/settings', timeout: const Duration(seconds: 10));
   }
@@ -711,6 +705,15 @@ class _HomeScreenState extends State<_HomeScreen>
   bool _pingBusy = false;
   String _osVersion = '';
 
+  // Автообновление: проверяем релиз при запуске и сразу скачиваем установщик.
+  _UpdateInfo? _startupUpdate;
+  File? _updateFile;
+  bool _updateDownloading = false;
+  bool _updateInstalling = false;
+  int _updateReceived = 0;
+  int? _updateTotal;
+  String? _updateError;
+
   // Состояние core.exe
   String? _activeProfile;
   String? _backendError;
@@ -732,6 +735,7 @@ class _HomeScreenState extends State<_HomeScreen>
     _runDiagnostics();
     unawaited(_bootstrapBackend());
     unawaited(_initTray());
+    unawaited(_autoUpdateOnStartup());
     _statusTimer = Timer.periodic(
       const Duration(seconds: 2),
       (_) => unawaited(_pollStatus()),
@@ -1982,6 +1986,316 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Автообновление
+  // -------------------------------------------------------------------------
+
+  Future<void> _autoUpdateOnStartup() async {
+    // Не мешаем старту: даём приложению и ядру подняться.
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (!mounted) {
+      return;
+    }
+    final info = await _UpdateChecker.check();
+    if (!mounted || !info.available) {
+      return;
+    }
+    setState(() => _startupUpdate = info);
+    if (info.canAutoDownload) {
+      await _downloadUpdate(info);
+    }
+  }
+
+  Future<void> _downloadUpdate([_UpdateInfo? info]) async {
+    final target = info ?? _startupUpdate;
+    if (target == null || !target.canAutoDownload || _updateDownloading) {
+      return;
+    }
+    setState(() {
+      _startupUpdate = target;
+      _updateDownloading = true;
+      _updateInstalling = false;
+      _updateError = null;
+      _updateReceived = 0;
+      _updateTotal = target.assetSize;
+    });
+    try {
+      final file = await _UpdateChecker.downloadSetup(
+        target,
+        onProgress: (received, total) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _updateReceived = received;
+            _updateTotal = total;
+          });
+        },
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _updateFile = file;
+        _updateDownloading = false;
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _updateDownloading = false;
+        _updateError = error is FormatException
+            ? 'В релизе нет установщика — скачайте вручную'
+            : 'Не удалось скачать обновление';
+      });
+    }
+  }
+
+  Future<void> _installUpdate() async {
+    final file = _updateFile;
+    if (file == null || !await file.exists()) {
+      if (mounted) {
+        setState(() {
+          _updateError = 'Установщик не найден — скачайте заново';
+        });
+      }
+      return;
+    }
+    if (mounted) {
+      setState(() {
+        _updateInstalling = true;
+        _updateError = null;
+      });
+    }
+    try {
+      final escaped = file.path.replaceAll("'", "''");
+      await Process.start(
+        'powershell.exe',
+        <String>[
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          "Start-Process -FilePath '$escaped' -Verb RunAs",
+        ],
+        mode: ProcessStartMode.detached,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() => _updateInstalling = false);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _updateInstalling = false;
+        _updateError = 'Не удалось запустить установщик';
+      });
+    }
+  }
+
+  void _dismissUpdate() {
+    setState(() => _startupUpdate = null);
+  }
+
+  String _formatMegabytes(int bytes) {
+    final mb = bytes / (1024 * 1024);
+    return '${mb.toStringAsFixed(1).replaceAll('.', ',')} МБ';
+  }
+
+  Widget _buildUpdateStrip() {
+    final info = _startupUpdate;
+    if (info == null) {
+      return const SizedBox.shrink();
+    }
+    final downloading = _updateDownloading;
+    final ready = !downloading && _updateFile != null;
+    final failed = !downloading && !ready && _updateError != null;
+
+    final String title;
+    final String subtitle;
+    final Color accent;
+    if (downloading) {
+      final total = _updateTotal;
+      final percent = total != null && total > 0
+          ? (_updateReceived * 100 / total).clamp(0, 100).toDouble()
+          : null;
+      title = 'Скачивается обновление ${info.latest}…';
+      subtitle = total != null && total > 0
+          ? '${_formatMegabytes(_updateReceived)} из ${_formatMegabytes(total)}'
+                '${percent != null ? ' • ${percent.toStringAsFixed(0)}%' : ''}'
+          : _formatMegabytes(_updateReceived);
+      accent = const Color(0xFF60A5FA);
+    } else if (ready) {
+      title = 'Обновление ${info.latest} готово';
+      subtitle = 'Установите сейчас — приложение закроется автоматически';
+      accent = const Color(0xFF22C55E);
+    } else if (failed) {
+      title = _updateError!;
+      subtitle = 'Можно повторить или скачать вручную с GitHub';
+      accent = const Color(0xFFEAB308);
+    } else {
+      return const SizedBox.shrink();
+    }
+
+    final double? progress;
+    if (downloading) {
+      final total = _updateTotal;
+      progress = total != null && total > 0
+          ? (_updateReceived / total).clamp(0, 1).toDouble()
+          : null;
+    } else {
+      progress = null;
+    }
+
+    return Container(
+      width: 560,
+      padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _lineHover),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x66000000),
+            blurRadius: 24,
+            offset: Offset(0, 8),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              SizedBox(
+                width: 18,
+                height: 18,
+                child: downloading
+                    ? CircularProgressIndicator(
+                        strokeWidth: 2,
+                        value: progress,
+                        valueColor: AlwaysStoppedAnimation<Color>(accent),
+                        backgroundColor: _line,
+                      )
+                    : Icon(
+                        ready
+                            ? Icons.new_releases_outlined
+                            : Icons.wifi_off_rounded,
+                        size: 18,
+                        color: accent,
+                      ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: accent,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: _muted,
+                        fontSize: 9.8,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (ready) ...[
+                SpringButton(
+                  label: _updateInstalling ? 'Запуск...' : 'Установить',
+                  height: 30,
+                  width: 102,
+                  radius: 9,
+                  hoverRadius: 11,
+                  background: _white,
+                  hoverBackground: const Color(0xFFEDEDED),
+                  borderColor: _white,
+                  hoverBorderColor: _white,
+                  onTap: _updateInstalling
+                      ? null
+                      : () => unawaited(_installUpdate()),
+                  textStyle: const TextStyle(
+                    color: _bg,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ] else if (failed) ...[
+                SpringButton(
+                  label: 'Повторить',
+                  height: 30,
+                  width: 96,
+                  radius: 9,
+                  hoverRadius: 11,
+                  background: _white,
+                  hoverBackground: const Color(0xFFEDEDED),
+                  borderColor: _white,
+                  hoverBorderColor: _white,
+                  onTap: () => unawaited(_downloadUpdate()),
+                  textStyle: const TextStyle(
+                    color: _bg,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              SpringButton(
+                label: 'Позже',
+                height: 30,
+                width: 68,
+                radius: 9,
+                hoverRadius: 11,
+                background: Colors.transparent,
+                hoverBackground: _line,
+                borderColor: Colors.transparent,
+                hoverBorderColor: Colors.transparent,
+                onTap: _dismissUpdate,
+                textStyle: const TextStyle(
+                  color: _muted,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w600,
+                ),
+                hoverTextColor: _white,
+              ),
+            ],
+          ),
+          if (downloading && progress != null) ...[
+            const SizedBox(height: 9),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(3),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 4,
+                backgroundColor: _line,
+                valueColor: AlwaysStoppedAnimation<Color>(accent),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Future<void> _toggleRunning() async {
     if (_busy || _isAutoTesting) {
       return;
@@ -2020,19 +2334,30 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     _isDialogOpen = true;
     try {
       await _showSpringDialog<void>(
-        (dialogContext) => _InfoDialog(onCheck: _checkServices),
+        (dialogContext) => const _InfoDialog(),
       );
     } finally {
       _isDialogOpen = false;
     }
   }
 
-  Future<Map<String, dynamic>?> _checkServices(List<String> urls) async {
-    final ready = await _ensureBackend();
-    if (!ready) {
-      return null;
+  Future<void> _openLogsDialog() async {
+    if (_isDialogOpen) {
+      return;
     }
-    return _api.checkServices(urls);
+    _isDialogOpen = true;
+    try {
+      await _showSpringDialog<void>(
+        (dialogContext) => _LogsDialog(
+          active: _active,
+          profile: _active ? (_activeProfile ?? _selectedFile) : _selectedFile,
+          isAdmin: _isAdmin,
+          backendReady: _backendReady,
+        ),
+      );
+    } finally {
+      _isDialogOpen = false;
+    }
   }
 
   Future<void> _openProfilesModal() async {
@@ -2287,6 +2612,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             children: [
               _TitleBar(
                 active: _active,
+                onLogs: _openLogsDialog,
                 onSettings: _openSettingsModal,
                 onClose: _handleCloseButton,
               ),
@@ -2425,6 +2751,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             bottom: 20,
             child: _GithubBadge(onTap: _openGithub),
           ),
+          if (_startupUpdate != null)
+            Positioned(
+              left: 16,
+              right: 16,
+              top: 68,
+              child: Center(child: _buildUpdateStrip()),
+            ),
           if (_diagVisible)
             Positioned.fill(
               child: AnimatedOpacity(
@@ -3547,6 +3880,32 @@ class ServiceBrandIcon extends StatelessWidget {
   final String fallbackLetter;
   final double size;
 
+  /// Локальные иконки: работают без интернета и без VPN.
+  static const Set<String> _bundled = <String>{
+    'anthropic',
+    'battledotnet',
+    'deepseek',
+    'discord',
+    'ea',
+    'figma',
+    'fortnite',
+    'gnubash',
+    'googlegemini',
+    'instagram',
+    'patreon',
+    'roblox',
+    'rockstargames',
+    'rust',
+    'soundcloud',
+    'spotify',
+    'supercell',
+    'telegram',
+    'ubisoft',
+    'vrchat',
+    'x',
+    'youtube',
+  };
+
   Widget _fallback() {
     final trimmed = fallbackLetter.trim();
     final letter = trimmed.isEmpty ? '?' : trimmed.substring(0, 1).toUpperCase();
@@ -3573,14 +3932,18 @@ class ServiceBrandIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (!_bundled.contains(slug)) {
+      return _fallback();
+    }
     return SizedBox(
       width: size,
       height: size,
-      child: SvgPicture.network(
-        'https://cdn.simpleicons.org/$slug/FFFFFF',
+      child: SvgPicture.asset(
+        'assets/brands/$slug.svg',
         width: size,
         height: size,
         fit: BoxFit.contain,
+        colorFilter: const ColorFilter.mode(_white, BlendMode.srcIn),
         placeholderBuilder: (context) => _fallback(),
         errorBuilder: (context, error, stackTrace) => _fallback(),
       ),
@@ -3642,6 +4005,7 @@ class _ServiceEntry {
     required this.status,
     required this.group,
     required this.domains,
+    this.checks = const <String>[],
     this.ports = '',
   });
 
@@ -3650,7 +4014,19 @@ class _ServiceEntry {
   final String status;
   final int group; // 0 — Популярное, 1 — Игры, 2 — Соцсети и ИИ
   final List<String> domains;
+
+  /// Конкретные адреса для проверки. Если пусто — используются [domains].
+  final List<String> checks;
   final String ports;
+
+  /// Проверяем все ключевые узлы сервиса, а не только главную страницу:
+  /// так сразу видно, что, например, сайт открывается, а CDN или API — нет.
+  List<String> get probes {
+    final source = checks.isNotEmpty
+        ? checks
+        : domains.map((domain) => 'https://$domain').toList(growable: false);
+    return List<String>.unmodifiable(source);
+  }
 }
 
 const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
@@ -3660,6 +4036,11 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'working',
     group: 0,
     domains: <String>['youtube.com', 'googlevideo.com', 'ytimg.com', 'youtu.be'],
+    checks: <String>[
+      'https://www.youtube.com/',
+      'https://i.ytimg.com/',
+      'https://redirector.googlevideo.com/',
+    ],
   ),
   _ServiceEntry(
     name: 'Discord',
@@ -3672,6 +4053,11 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
       'discordapp.com',
       'discord.media',
     ],
+    checks: <String>[
+      'https://discord.com/',
+      'https://cdn.discordapp.com/',
+      'https://discord.gg/',
+    ],
     ports: 'UDP 50000-65535',
   ),
   _ServiceEntry(
@@ -3680,6 +4066,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'partial',
     group: 0,
     domains: <String>['telegram.org', 't.me', 'tdesktop.com'],
+    checks: <String>['https://telegram.org/', 'https://t.me/'],
   ),
   _ServiceEntry(
     name: 'SoundCloud',
@@ -3694,6 +4081,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'partial',
     group: 0,
     domains: <String>['spotify.com', 'scdn.co', 'spotifycdn.com'],
+    checks: <String>['https://open.spotify.com/', 'https://i.scdn.co/'],
   ),
   _ServiceEntry(
     name: 'Roblox (Войс)',
@@ -3701,6 +4089,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'working',
     group: 0,
     domains: <String>['roblox.com', 'rbxcdn.com', 'rbxinfra.net'],
+    checks: <String>['https://www.roblox.com/', 'https://thumbnails.roblox.com/'],
     ports: 'UDP 49152-65535',
   ),
   _ServiceEntry(
@@ -3714,6 +4103,10 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
       'epicgames.dev',
       'easyanticheat.net',
       'eac-cdn.com',
+    ],
+    checks: <String>[
+      'https://www.fortnite.com/',
+      'https://www.epicgames.com/',
     ],
   ),
   _ServiceEntry(
@@ -3787,6 +4180,10 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
       'modrinth.com',
       'curseforge.com',
     ],
+    checks: <String>[
+      'https://www.minecraft.net/',
+      'https://api.minecraftservices.com/',
+    ],
   ),
   _ServiceEntry(
     name: 'VRChat',
@@ -3822,6 +4219,10 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'working',
     group: 2,
     domains: <String>['deepseek.com', 'chat.deepseek.com', 'api.deepseek.com'],
+    checks: <String>[
+      'https://chat.deepseek.com/',
+      'https://api.deepseek.com/',
+    ],
   ),
   _ServiceEntry(
     name: 'OpenCode',
@@ -3829,6 +4230,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'working',
     group: 2,
     domains: <String>['opencode.ai', 'api.opencode.ai'],
+    checks: <String>['https://opencode.ai/'],
   ),
   _ServiceEntry(
     name: 'Figma / Canva / Notion',
@@ -3836,6 +4238,11 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'partial',
     group: 2,
     domains: <String>['figma.com', 'canva.com', 'notion.so', 'miro.com'],
+    checks: <String>[
+      'https://www.figma.com/',
+      'https://www.canva.com/',
+      'https://www.notion.so/',
+    ],
   ),
   _ServiceEntry(
     name: 'ChatGPT',
@@ -3843,6 +4250,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'broken',
     group: 2,
     domains: <String>['chatgpt.com', 'openai.com'],
+    checks: <String>['https://chatgpt.com/', 'https://api.openai.com/'],
   ),
   _ServiceEntry(
     name: 'Gemini',
@@ -3850,6 +4258,10 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'broken',
     group: 2,
     domains: <String>['gemini.google.com', 'aistudio.google.com'],
+    checks: <String>[
+      'https://gemini.google.com/',
+      'https://aistudio.google.com/',
+    ],
   ),
   _ServiceEntry(
     name: 'Claude',
@@ -3857,8 +4269,204 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'broken',
     group: 2,
     domains: <String>['claude.ai', 'anthropic.com'],
+    checks: <String>['https://claude.ai/', 'https://api.anthropic.com/'],
   ),
 ];
+
+// ---------------------------------------------------------------------------
+// Реальная проверка сервисов (без core.exe и без системного прокси)
+// ---------------------------------------------------------------------------
+
+class _ServiceProbe {
+  const _ServiceProbe({
+    required this.url,
+    required this.status,
+    required this.latencyMs,
+    this.code,
+    this.error,
+  });
+
+  final String url;
+  final String status; // working | partial | broken
+  final int latencyMs;
+  final int? code;
+  final String? error;
+
+  String get host {
+    final parsed = Uri.tryParse(url);
+    return parsed?.host.isNotEmpty == true ? parsed!.host : url;
+  }
+}
+
+class _ServiceCheckResult {
+  const _ServiceCheckResult({required this.probes, required this.status});
+
+  final List<_ServiceProbe> probes;
+  final String status;
+}
+
+class _ProbeJob {
+  const _ProbeJob(this.slug, this.uri);
+
+  final String slug;
+  final Uri uri;
+}
+
+class _ServiceChecker {
+  static const Duration _timeout = Duration(seconds: 4);
+  static const String _userAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/126.0 Safari/537.36';
+
+  /// Проверяет все узлы всех сервисов параллельно (до 8 соединений).
+  ///
+  /// Важно: используется прямое соединение, без системного прокси. Иначе
+  /// VPN/прокси-клиент может отвечать за заблокированный сервис, и проверка
+  /// ошибочно показывала «работает».
+  static Future<Map<String, _ServiceCheckResult>> checkAll(
+    List<_ServiceEntry> entries, {
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final client = HttpClient()
+      ..connectionTimeout = _timeout
+      ..idleTimeout = const Duration(seconds: 2)
+      ..findProxy = ((_) => 'DIRECT');
+
+    final jobs = <_ProbeJob>[
+      for (final entry in entries)
+        for (final url in entry.probes) _ProbeJob(entry.slug, Uri.parse(url)),
+    ];
+    final raw = <String, List<_ServiceProbe>>{
+      for (final entry in entries) entry.slug: <_ServiceProbe>[],
+    };
+    final total = jobs.length;
+    var done = 0;
+    var cursor = 0;
+
+    Future<void> worker() async {
+      while (cursor < jobs.length) {
+        final job = jobs[cursor++];
+        final probe = await _probe(client, job.uri);
+        raw[job.slug]!.add(probe);
+        done++;
+        onProgress?.call(done, total);
+      }
+    }
+
+    try {
+      await Future.wait(<Future<void>>[
+        for (var i = 0; i < 8; i++) worker(),
+      ]);
+    } finally {
+      client.close(force: true);
+    }
+
+    return <String, _ServiceCheckResult>{
+      for (final entry in entries)
+        entry.slug: _aggregate(raw[entry.slug] ?? const <_ServiceProbe>[]),
+    };
+  }
+
+  static Future<_ServiceProbe> _probe(HttpClient client, Uri uri) async {
+    final watch = Stopwatch()..start();
+    try {
+      final request = await client.getUrl(uri).timeout(_timeout);
+      request.followRedirects = true;
+      request.maxRedirects = 4;
+      request.headers.set(HttpHeaders.userAgentHeader, _userAgent);
+      request.headers.set(
+        HttpHeaders.acceptHeader,
+        'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+      );
+      request.headers.set(
+        HttpHeaders.acceptLanguageHeader,
+        'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+      );
+      request.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+
+      final response = await request.close().timeout(_timeout);
+      final code = response.statusCode;
+      try {
+        final socket = await response
+            .detachSocket()
+            .timeout(const Duration(seconds: 1));
+        socket.destroy();
+      } catch (_) {
+        // Тело ответа не нужно — достаточно заголовков.
+      }
+      watch.stop();
+      return _ServiceProbe(
+        url: uri.toString(),
+        status: _classify(code),
+        latencyMs: watch.elapsedMilliseconds,
+        code: code,
+      );
+    } catch (error) {
+      watch.stop();
+      return _ServiceProbe(
+        url: uri.toString(),
+        status: 'broken',
+        latencyMs: watch.elapsedMilliseconds,
+        error: _shortError(error),
+      );
+    }
+  }
+
+  static String _classify(int code) {
+    if (code >= 200 && code < 400) {
+      return 'working';
+    }
+    if (code >= 400 && code < 600) {
+      // Сервер ответил (403, 429, 503) — узел доступен, но с ограничениями.
+      return 'partial';
+    }
+    return 'broken';
+  }
+
+  static _ServiceCheckResult _aggregate(
+    List<_ServiceProbe> probes,
+  ) {
+    final sorted = <_ServiceProbe>[...probes]
+      ..sort((a, b) => a.url.compareTo(b.url));
+    if (sorted.isEmpty) {
+      return const _ServiceCheckResult(
+        probes: <_ServiceProbe>[],
+        status: 'broken',
+      );
+    }
+    final working = sorted.where((probe) => probe.status == 'working').length;
+    final partial = sorted.where((probe) => probe.status == 'partial').length;
+    final String status;
+    if (working == sorted.length) {
+      status = 'working';
+    } else if (working > 0 || partial == sorted.length) {
+      status = 'partial';
+    } else {
+      status = 'broken';
+    }
+    return _ServiceCheckResult(probes: sorted, status: status);
+  }
+
+  static String _shortError(Object error) {
+    if (error is TimeoutException) {
+      return 'таймаут';
+    }
+    if (error is SocketException) {
+      final detailed = error.osError?.message ?? error.message;
+      return _trim(detailed);
+    }
+    return _trim(error.toString());
+  }
+
+  static String _trim(String value) {
+    var text = value.trim();
+    text = text.replaceFirst(RegExp(r'^[A-Za-z]+Exception:\s*'), '');
+    if (text.length > 90) {
+      text = '${text.substring(0, 90)}…';
+    }
+    return text;
+  }
+}
 
 class _CreateRequest {
   const _CreateRequest({
@@ -4123,28 +4731,6 @@ class _CreateDialogState extends State<_CreateDialog> {
                         ),
                       ),
                     ),
-                  SpringButton(
-                    label: '×',
-                    onTap: _saving
-                        ? null
-                        : () => Navigator.of(context).pop(),
-                    width: 26,
-                    height: 26,
-                    radius: 8,
-                    hoverRadius: 9,
-                    background: Colors.transparent,
-                    hoverBackground: _line,
-                    borderColor: Colors.transparent,
-                    hoverBorderColor: Colors.transparent,
-                    hoverScale: 1.1,
-                    tapScale: 0.9,
-                    textStyle: const TextStyle(
-                      color: _muted,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    hoverTextColor: _white,
-                  ),
                 ],
               ),
               const SizedBox(height: 10),
@@ -4423,6 +5009,23 @@ class _CreateDialogState extends State<_CreateDialog> {
                     ),
                   ),
                 ],
+              ),
+              const SizedBox(height: 8),
+              SpringButton(
+                label: 'Закрыть',
+                height: 44,
+                radius: 14,
+                hoverRadius: 18,
+                background: Colors.transparent,
+                hoverBackground: const Color(0xFF1C1C1C),
+                onTap: _saving ? null : () => Navigator.of(context).pop(),
+                textStyle: const TextStyle(
+                  color: _muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.3,
+                ),
+                hoverTextColor: _white,
               ),
             ],
           ),
@@ -5195,11 +5798,13 @@ class _WindowFrame extends StatelessWidget {
 class _TitleBar extends StatefulWidget {
   const _TitleBar({
     required this.active,
+    required this.onLogs,
     required this.onSettings,
     required this.onClose,
   });
 
   final bool active;
+  final VoidCallback onLogs;
   final VoidCallback onSettings;
   final VoidCallback onClose;
 
@@ -5264,6 +5869,12 @@ class _TitleBarState extends State<_TitleBar> {
                       _WindowButtonGroup(
                         highlighted: _hover,
                         children: [
+                          _WindowButton(
+                            icon: 'logs',
+                            tooltip: 'Журнал и диагностика',
+                            onTap: widget.onLogs,
+                          ),
+                          const SizedBox(width: 2),
                           _WindowButton(
                             icon: 'settings',
                             tooltip: 'Настройки',
@@ -5684,10 +6295,249 @@ class _InfoButtonState extends State<_InfoButton> {
   }
 }
 
-class _InfoDialog extends StatefulWidget {
-  const _InfoDialog({required this.onCheck});
+class _UpdateInfo {
+  const _UpdateInfo({
+    required this.current,
+    this.latest,
+    this.url,
+    this.notes = '',
+    this.error,
+    this.setupUrl,
+    this.assetName,
+    this.assetSize,
+  });
 
-  final Future<Map<String, dynamic>?> Function(List<String> urls) onCheck;
+  final String current;
+  final String? latest;
+  final String? url;
+  final String notes;
+  final String? error;
+
+  /// Прямая ссылка на установщик из релиза (если он там есть).
+  final String? setupUrl;
+  final String? assetName;
+  final int? assetSize;
+
+  bool get available =>
+      latest != null && _UpdateChecker.compare(latest!, current) > 0;
+  bool get canAutoDownload => available && setupUrl != null;
+}
+
+class _UpdateChecker {
+  static const Duration _timeout = Duration(seconds: 8);
+  static const String _releasesUrl =
+      'https://github.com/$_appRepo/releases';
+
+  static Future<_UpdateInfo> check() async {
+    final client = HttpClient()
+      ..connectionTimeout = _timeout
+      ..findProxy = ((_) => 'DIRECT');
+    try {
+      final request = await client
+          .getUrl(
+            Uri.parse(
+              'https://api.github.com/repos/$_appRepo/releases/latest',
+            ),
+          )
+          .timeout(_timeout);
+      request.headers.set(HttpHeaders.userAgentHeader, 'obhodfot/$_appVersion');
+      request.headers.set(
+        HttpHeaders.acceptHeader,
+        'application/vnd.github+json',
+      );
+      final response = await request.close().timeout(_timeout);
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(_timeout);
+      if (response.statusCode == 404) {
+        return const _UpdateInfo(
+          current: _appVersion,
+          url: _releasesUrl,
+        );
+      }
+      if (response.statusCode != 200) {
+        return _UpdateInfo(
+          current: _appVersion,
+          url: _releasesUrl,
+          error: 'GitHub ответил HTTP ${response.statusCode}',
+        );
+      }
+      final decoded = jsonDecode(body);
+      if (decoded is! Map) {
+        return const _UpdateInfo(
+          current: _appVersion,
+          url: _releasesUrl,
+          error: 'некорректный ответ GitHub',
+        );
+      }
+      final tag = decoded['tag_name'];
+      final htmlUrl = decoded['html_url'];
+      final notes = decoded['body'];
+      final latest = tag is String
+          ? tag.trim().replaceFirst(RegExp(r'^[vV]'), '')
+          : null;
+
+      // Ищем установщик: сначала obhodfot-setup.exe, затем любой .exe.
+      String? setupUrl;
+      String? setupName;
+      int? setupSize;
+      final rawAssets = decoded['assets'];
+      if (rawAssets is List) {
+        final exes = <Map<dynamic, dynamic>>[];
+        for (final asset in rawAssets) {
+          if (asset is! Map) {
+            continue;
+          }
+          final name = (asset['name'] ?? '').toString().toLowerCase();
+          if (name.endsWith('.exe')) {
+            exes.add(asset);
+          }
+        }
+        exes.sort((a, b) {
+          final an = (a['name'] ?? '').toString().toLowerCase();
+          final bn = (b['name'] ?? '').toString().toLowerCase();
+          final aSetup = an.contains('setup') ? 0 : 1;
+          final bSetup = bn.contains('setup') ? 0 : 1;
+          return aSetup.compareTo(bSetup);
+        });
+        if (exes.isNotEmpty) {
+          final asset = exes.first;
+          final link = (asset['browser_download_url'] ?? '').toString();
+          if (link.isNotEmpty) {
+            setupUrl = link;
+            setupName = (asset['name'] ?? '').toString();
+            setupSize = (asset['size'] as num?)?.toInt();
+          }
+        }
+      }
+
+      return _UpdateInfo(
+        current: _appVersion,
+        latest: latest,
+        url: htmlUrl is String && htmlUrl.trim().isNotEmpty
+            ? htmlUrl.trim()
+            : _releasesUrl,
+        notes: notes is String ? notes.trim() : '',
+        setupUrl: setupUrl,
+        assetName: setupName,
+        assetSize: setupSize,
+      );
+    } catch (error) {
+      return _UpdateInfo(
+        current: _appVersion,
+        url: _releasesUrl,
+        error: error is TimeoutException
+            ? 'таймаут соединения с GitHub'
+            : 'нет связи с GitHub',
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Скачивает установщик обновления в локальную папку обновлений.
+  static Future<File> downloadSetup(
+    _UpdateInfo info, {
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    final url = info.setupUrl;
+    if (url == null || url.isEmpty) {
+      throw const FormatException('в релизе нет установщика');
+    }
+    final base = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['TEMP'] ??
+        Directory.systemTemp.path;
+    final separator = Platform.pathSeparator;
+    final dir = Directory('$base${separator}obhodfot${separator}updates');
+    await dir.create(recursive: true);
+
+    final rawName = (info.assetName ?? '').trim();
+    final safeName = rawName.isEmpty
+        ? 'obhodfot-setup.exe'
+        : rawName.replaceAll(RegExp(r'[^\w.\-]'), '_');
+    final target = File('${dir.path}$separator$safeName');
+    final part = File('${target.path}.part');
+
+    // Уже скачанный установщик не качаем заново.
+    if (await target.exists()) {
+      final expected = info.assetSize;
+      if (expected == null || await target.length() == expected) {
+        return target;
+      }
+    }
+
+    final client = HttpClient()
+      ..connectionTimeout = _timeout
+      ..findProxy = ((_) => 'DIRECT');
+    try {
+      final request = await client.getUrl(Uri.parse(url)).timeout(_timeout);
+      request.followRedirects = true;
+      request.maxRedirects = 8;
+      request.headers.set(
+        HttpHeaders.userAgentHeader,
+        'obhodfot/$_appVersion',
+      );
+      final response = await request.close().timeout(_timeout);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw HttpException(
+          'GitHub ответил HTTP ${response.statusCode}',
+          uri: Uri.parse(url),
+        );
+      }
+      final total = response.contentLength > 0
+          ? response.contentLength
+          : info.assetSize;
+      final sink = part.openWrite();
+      var received = 0;
+      try {
+        await for (final chunk in response) {
+          sink.add(chunk);
+          received += chunk.length;
+          onProgress?.call(received, total);
+        }
+      } finally {
+        await sink.close();
+      }
+      if (await target.exists()) {
+        await target.delete();
+      }
+      return await part.rename(target.path);
+    } catch (error) {
+      if (await part.exists()) {
+        await part.delete();
+      }
+      rethrow;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static int compare(String left, String right) {
+    List<int> parts(String value) {
+      final clean = value.trim().replaceFirst(RegExp(r'^[vV]'), '');
+      return clean
+          .split(RegExp(r'[.+\-]'))
+          .map((part) => int.tryParse(part) ?? 0)
+          .toList(growable: false);
+    }
+
+    final a = parts(left);
+    final b = parts(right);
+    final length = a.length > b.length ? a.length : b.length;
+    for (var i = 0; i < length; i++) {
+      final av = i < a.length ? a[i] : 0;
+      final bv = i < b.length ? b[i] : 0;
+      if (av != bv) {
+        return av > bv ? 1 : -1;
+      }
+    }
+    return 0;
+  }
+}
+
+class _InfoDialog extends StatefulWidget {
+  const _InfoDialog();
 
   @override
   State<_InfoDialog> createState() => _InfoDialogState();
@@ -5697,18 +6547,45 @@ class _InfoDialogState extends State<_InfoDialog> {
   final Map<String, String> _statuses = <String, String>{
     for (final entry in _serviceCatalog) entry.slug: entry.status,
   };
+  final Map<String, _ServiceCheckResult> _results =
+      <String, _ServiceCheckResult>{};
 
   bool _checking = false;
+  int _progressDone = 0;
+  int _progressTotal = 0;
   String? _note;
 
-  String _key(String raw) {
-    var value = raw.trim().toLowerCase();
-    value = value.replaceFirst(RegExp(r'^https?://'), '');
-    value = value.split('/').first;
-    if (value.startsWith('www.')) {
-      value = value.substring(4);
+  bool _updateChecking = false;
+  _UpdateInfo? _update;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_checkUpdates());
+  }
+
+  Future<void> _checkUpdates() async {
+    if (_updateChecking) {
+      return;
     }
-    return value;
+    setState(() => _updateChecking = true);
+    final info = await _UpdateChecker.check();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _updateChecking = false;
+      _update = info;
+    });
+  }
+
+  Future<void> _openRelease() async {
+    final url = _update?.url ?? 'https://github.com/$_appRepo/releases';
+    try {
+      await Process.run('cmd', <String>['/c', 'start', '', url]);
+    } catch (_) {
+      // Ссылка не открылась — молча игнорируем.
+    }
   }
 
   Future<void> _check() async {
@@ -5718,50 +6595,144 @@ class _InfoDialogState extends State<_InfoDialog> {
     setState(() {
       _checking = true;
       _note = null;
+      _progressDone = 0;
+      _progressTotal = 0;
     });
-    final urls = _serviceCatalog
-        .map((entry) => 'https://${entry.domains.first}')
-        .toList(growable: false);
-    final response = await widget.onCheck(urls);
-    if (!mounted) {
-      return;
-    }
-    if (response == null || response['_status'] != 200) {
+
+    try {
+      final results = await _ServiceChecker.checkAll(
+        _serviceCatalog,
+        onProgress: (done, total) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _progressDone = done;
+            _progressTotal = total;
+          });
+        },
+      );
+      if (!mounted) {
+        return;
+      }
+      final checkedAt = TimeOfDay.now().format(context);
       setState(() {
         _checking = false;
-        _note = 'core.exe не отвечает — проверка недоступна';
+        _results
+          ..clear()
+          ..addAll(results);
+        for (final entry in _serviceCatalog) {
+          _statuses[entry.slug] = results[entry.slug]?.status ?? entry.status;
+        }
+        _note = 'Проверено доменов: $_progressDone • $checkedAt';
       });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _checking = false;
+        _note = 'Не удалось выполнить проверку: $error';
+      });
+    }
+  }
+
+  Future<void> _openDetails(_ServiceEntry entry) async {
+    final result = _results[entry.slug];
+    if (result == null) {
       return;
     }
+    await _showSpringDialogOn<void>(
+      context,
+      (dialogContext) =>
+          _ServiceDetailsDialog(entry: entry, result: result),
+    );
+  }
 
-    final raw = response['results'];
-    final resolved = <String, String>{};
-    if (raw is List) {
-      for (final item in raw) {
-        if (item is! Map) {
-          continue;
-        }
-        final url = item['url'];
-        final status = item['status'];
-        if (url is String && status is String) {
-          resolved[_key(url)] = status;
-        }
-      }
+  Widget _buildUpdateBanner() {
+    final update = _update;
+    final checking = _updateChecking;
+    final available = update?.available == true;
+    final failed = update?.error != null;
+
+    final String text;
+    final Color color;
+    final String? actionLabel;
+    final VoidCallback? action;
+    if (checking) {
+      text = 'Проверка обновлений...';
+      color = _muted;
+      actionLabel = null;
+      action = null;
+    } else if (available) {
+      text = 'Доступна версия ${update!.latest}';
+      color = const Color(0xFF22C55E);
+      actionLabel = 'Скачать';
+      action = () => unawaited(_openRelease());
+    } else if (failed) {
+      text = 'Не удалось проверить обновления';
+      color = const Color(0xFFEAB308);
+      actionLabel = 'Повторить';
+      action = () => unawaited(_checkUpdates());
+    } else {
+      text = 'Установлена последняя версия';
+      color = _muted;
+      actionLabel = 'Проверить';
+      action = () => unawaited(_checkUpdates());
     }
 
-    final checkedAt = TimeOfDay.now().format(context);
-    setState(() {
-      _checking = false;
-      for (final entry in _serviceCatalog) {
-        final status =
-            resolved[_key('https://${entry.domains.first}')] ??
-            resolved[_key(entry.domains.first)];
-        if (status != null) {
-          _statuses[entry.slug] = status;
-        }
-      }
-      _note = 'Проверено ${resolved.length} • $checkedAt';
-    });
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: _line),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            available
+                ? Icons.new_releases_outlined
+                : (failed ? Icons.wifi_off_rounded : Icons.verified_outlined),
+            size: 15,
+            color: color,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: color,
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          if (actionLabel != null) ...[
+            const SizedBox(width: 8),
+            SpringButton(
+              label: actionLabel,
+              height: 28,
+              width: 86,
+              radius: 9,
+              hoverRadius: 11,
+              background: Colors.transparent,
+              hoverBackground: _line,
+              borderColor: _lineHover,
+              hoverBorderColor: _lineHover,
+              onTap: action,
+              textStyle: const TextStyle(
+                color: _white,
+                fontSize: 10,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   @override
@@ -5791,7 +6762,7 @@ class _InfoDialogState extends State<_InfoDialog> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: const [
                         Text(
-                          'obhodfot v1.0.0',
+                          'obhodfot v$_appVersion',
                           style: TextStyle(
                             color: _white,
                             fontSize: 15,
@@ -5811,34 +6782,16 @@ class _InfoDialogState extends State<_InfoDialog> {
                       ],
                     ),
                   ),
-                  SpringButton(
-                    label: '×',
-                    onTap: () => Navigator.of(context).pop(),
-                    width: 26,
-                    height: 26,
-                    radius: 8,
-                    hoverRadius: 9,
-                    background: Colors.transparent,
-                    hoverBackground: _line,
-                    borderColor: Colors.transparent,
-                    hoverBorderColor: Colors.transparent,
-                    hoverScale: 1.1,
-                    tapScale: 0.9,
-                    textStyle: const TextStyle(
-                      color: _muted,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                    ),
-                    hoverTextColor: _white,
-                  ),
                 ],
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
+              _buildUpdateBanner(),
+              const SizedBox(height: 10),
               FittedBox(
                 fit: BoxFit.scaleDown,
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  '[✓] Работает 100%  •  [?] 50/50  •  [×] Пока не работает',
+                  '[✓] Все узлы доступны  •  [?] Часть узлов  •  [×] Нет доступа',
                   maxLines: 1,
                   style: TextStyle(
                     color: _muted.withValues(alpha: 0.95),
@@ -5851,8 +6804,12 @@ class _InfoDialogState extends State<_InfoDialog> {
               const SizedBox(height: 12),
               SpringButton(
                 label: _checking
-                    ? 'Проверка...'
-                    : 'Проверить доступность сейчас',
+                    ? (_progressTotal > 0
+                          ? 'Проверка $_progressDone/$_progressTotal...'
+                          : 'Проверка...')
+                    : (_results.isEmpty
+                          ? 'Проверить доступность сейчас'
+                          : 'Проверить ещё раз'),
                 iconBuilder: (color) =>
                     AppSvgIcon('shield_check', size: 16, color: color),
                 iconGap: 8,
@@ -5926,6 +6883,9 @@ class _InfoDialogState extends State<_InfoDialog> {
                           child: _InfoServiceTile(
                             entry: entry,
                             status: _statuses[entry.slug] ?? entry.status,
+                            onTap: _results[entry.slug] == null
+                                ? null
+                                : () => unawaited(_openDetails(entry)),
                           ),
                         ),
                     ],
@@ -5958,14 +6918,19 @@ class _InfoDialogState extends State<_InfoDialog> {
 }
 
 class _InfoServiceTile extends StatelessWidget {
-  const _InfoServiceTile({required this.entry, required this.status});
+  const _InfoServiceTile({
+    required this.entry,
+    required this.status,
+    this.onTap,
+  });
 
   final _ServiceEntry entry;
   final String status;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final tile = Container(
       height: 34,
       padding: const EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
@@ -5991,6 +6956,1104 @@ class _InfoServiceTile extends StatelessWidget {
           ),
           const SizedBox(width: 5),
           ServiceStatusBadge(status),
+          if (onTap != null) ...[
+            const SizedBox(width: 3),
+            const Icon(Icons.chevron_right, size: 12, color: _mutedDim),
+          ],
+        ],
+      ),
+    );
+
+    if (onTap == null) {
+      return tile;
+    }
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(onTap: onTap, child: tile),
+    );
+  }
+}
+
+class _ServiceDetailsDialog extends StatelessWidget {
+  const _ServiceDetailsDialog({required this.entry, required this.result});
+
+  final _ServiceEntry entry;
+  final _ServiceCheckResult result;
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 470, maxHeight: 470),
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  ServiceBrandIcon(entry.slug, entry.name, size: 24),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          entry.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: _white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Проверено узлов: ${result.probes.length}',
+                          style: const TextStyle(
+                            color: _muted,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  ServiceStatusBadge(result.status),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      for (final probe in result.probes) ...[
+                        _ServiceProbeRow(probe: probe),
+                        const SizedBox(height: 6),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              SpringButton(
+                label: 'Закрыть',
+                height: 42,
+                radius: 14,
+                hoverRadius: 18,
+                background: Colors.transparent,
+                hoverBackground: const Color(0xFF1C1C1C),
+                onTap: () => Navigator.of(context).pop(),
+                textStyle: const TextStyle(
+                  color: _muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+                hoverTextColor: _white,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ServiceProbeRow extends StatelessWidget {
+  const _ServiceProbeRow({required this.probe});
+
+  final _ServiceProbe probe;
+
+  @override
+  Widget build(BuildContext context) {
+    final (Color color, String label) = switch (probe.status) {
+      'working' => (const Color(0xFF22C55E), 'доступен'),
+      'partial' => (const Color(0xFFEAB308), 'с ограничениями'),
+      _ => (const Color(0xFFEF4444), 'недоступен'),
+    };
+    final details = <String>[
+      if (probe.code != null) 'HTTP ${probe.code}',
+      '${probe.latencyMs} мс',
+      if (probe.error != null && probe.error!.trim().isNotEmpty) probe.error!,
+    ].join(' • ');
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: _line),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  probe.host,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _white,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '$label • $details',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: probe.status == 'broken'
+                        ? const Color(0xFFFF9A9A)
+                        : _muted,
+                    fontSize: 10,
+                    height: 1.3,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Журнал и диагностика
+// ---------------------------------------------------------------------------
+
+enum _LogLevel { info, success, warning, error }
+
+class _LogEntry {
+  const _LogEntry({
+    required this.time,
+    required this.title,
+    this.detail,
+    this.level = _LogLevel.info,
+  });
+
+  final DateTime? time;
+  final String title;
+  final String? detail;
+  final _LogLevel level;
+}
+
+class _LogParser {
+  static final RegExp _line = RegExp(
+    r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*(.*)$',
+  );
+
+  static List<_LogEntry> parseCore(String text) {
+    final lines = text
+        .split(RegExp(r'\r?\n'))
+        .where((line) => line.trim().isNotEmpty)
+        .toList(growable: false);
+
+    final entries = <_LogEntry>[];
+    for (final line in lines.reversed) {
+      final match = _line.firstMatch(line.trim());
+      DateTime? time;
+      var message = line.trim();
+      if (match != null) {
+        time = DateTime.tryParse('${match.group(1)} ${match.group(2)}');
+        message = (match.group(3) ?? '').trim();
+      }
+      if (message.isEmpty) {
+        continue;
+      }
+      entries.add(_humanize(message, time));
+      if (entries.length >= 180) {
+        break;
+      }
+    }
+    return entries;
+  }
+
+  static _LogEntry _entry(
+    DateTime? time,
+    String title, {
+    String? detail,
+    _LogLevel level = _LogLevel.info,
+  }) {
+    return _LogEntry(time: time, title: title, detail: detail, level: level);
+  }
+
+  static _LogEntry _humanize(String message, DateTime? time) {
+    final lower = message.toLowerCase();
+
+    if (lower.startsWith('core starting')) {
+      return _entry(time, 'Запуск сетевого ядра', level: _LogLevel.success);
+    }
+    if (lower.startsWith('admin:')) {
+      final raw = _after(message, 'admin:');
+      final admin = raw.contains('true');
+      final engine = raw.contains('engine found: true');
+      final good = admin && engine;
+      return _entry(
+        time,
+        'Проверка окружения',
+        detail:
+            'Администратор: ${admin ? 'да' : 'нет'} • '
+            'движок: ${engine ? 'найден' : 'не найден'}',
+        level: good ? _LogLevel.success : _LogLevel.warning,
+      );
+    }
+    if (lower.startsWith('listening on')) {
+      return _entry(
+        time,
+        'Локальный API готов',
+        detail: _after(message, 'listening on'),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('start requested (custom):')) {
+      return _entry(
+        time,
+        'Запуск пользовательского профиля',
+        detail: _after(message, 'start requested (custom):'),
+      );
+    }
+    if (lower.startsWith('start requested:')) {
+      return _entry(
+        time,
+        'Запуск профиля',
+        detail: _after(message, 'start requested:'),
+      );
+    }
+    if (lower.startsWith('profile applied:')) {
+      return _entry(
+        time,
+        'Профиль применён',
+        detail: _after(message, 'profile applied:'),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('started custom:')) {
+      return _entry(
+        time,
+        'Пользовательский профиль запущен',
+        detail: _after(message, 'started custom:'),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('started:')) {
+      return _entry(
+        time,
+        'Обход запущен',
+        detail: _after(message, 'started:'),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('start failed:') ||
+        lower.startsWith('custom start failed:')) {
+      return _entry(
+        time,
+        'Не удалось запустить профиль',
+        detail: message,
+        level: _LogLevel.error,
+      );
+    }
+    if (lower.startsWith('stop requested')) {
+      return _entry(
+        time,
+        'Остановка обхода',
+        level: _LogLevel.warning,
+      );
+    }
+    if (lower.startsWith('engine process finished')) {
+      final failed = lower.contains('error') || lower.contains('exit');
+      return _entry(
+        time,
+        'Движок остановлен',
+        detail: failed ? _after(message, 'engine process finished:') : null,
+        level: failed ? _LogLevel.warning : _LogLevel.info,
+      );
+    }
+    if (lower.startsWith('settings saved:')) {
+      return _entry(
+        time,
+        'Настройки сохранены',
+        detail: _settingsDetail(_after(message, 'settings saved:')),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('settings:')) {
+      return _entry(
+        time,
+        'Текущие настройки',
+        detail: _settingsDetail(_after(message, 'settings:')),
+      );
+    }
+    if (lower.startsWith('lists updated:') ||
+        lower.startsWith('startup lists:')) {
+      final prefix = lower.startsWith('lists updated:')
+          ? 'lists updated:'
+          : 'startup lists:';
+      return _entry(
+        time,
+        'Списки доменов обновлены',
+        detail: _listsDetail(_after(message, prefix)),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('autotest: testing')) {
+      return _entry(
+        time,
+        'Автоподбор: проверка профиля',
+        detail: _after(message, 'autotest: testing'),
+      );
+    }
+    if (lower.startsWith('autotest finished:')) {
+      return _entry(
+        time,
+        'Автоподбор завершён',
+        detail: _autotestDetail(_after(message, 'autotest finished:')),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('profile saved:')) {
+      return _entry(
+        time,
+        'Профиль сохранён',
+        detail: _after(message, 'profile saved:'),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('profile deleted:')) {
+      return _entry(
+        time,
+        'Профиль удалён',
+        detail: _after(message, 'profile deleted:'),
+      );
+    }
+    if (lower.startsWith('profile pin toggled:')) {
+      return _entry(
+        time,
+        'Закрепление профиля изменено',
+        detail: _after(message, 'profile pin toggled:'),
+      );
+    }
+    if (lower.startsWith('custom profile created:')) {
+      return _entry(
+        time,
+        'Создан пользовательский профиль',
+        detail: _after(message, 'custom profile created:'),
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('dns backup saved')) {
+      return _entry(
+        time,
+        'Резервная копия DNS сохранена',
+        level: _LogLevel.success,
+      );
+    }
+    if (lower.startsWith('shutdown requested')) {
+      return _entry(time, 'Завершение работы', level: _LogLevel.warning);
+    }
+    if (lower.startsWith('termination signal')) {
+      return _entry(
+        time,
+        'Получен сигнал завершения',
+        level: _LogLevel.warning,
+      );
+    }
+    if (lower.startsWith('server stopped')) {
+      return _entry(
+        time,
+        'Локальный API остановлен',
+        level: _LogLevel.warning,
+      );
+    }
+    if (lower.startsWith('startup autostart repair skipped')) {
+      return _entry(
+        time,
+        'Автозапуск не изменён',
+        detail: 'obhodfot.exe не найден — запись в реестре оставлена как есть',
+        level: _LogLevel.warning,
+      );
+    }
+    if (lower.startsWith('startup autostart repair failed') ||
+        lower.startsWith('startup lists update failed')) {
+      return _entry(
+        time,
+        'Ошибка при запуске',
+        detail: message,
+        level: _LogLevel.error,
+      );
+    }
+
+    final bad = lower.contains('failed') ||
+        lower.contains('error') ||
+        lower.contains('ошиб') ||
+        lower.contains('не удалось') ||
+        lower.contains('denied') ||
+        lower.contains('некоррект');
+    final warning = lower.contains('skipped') ||
+        lower.contains('warning') ||
+        lower.contains('restore');
+    return _entry(
+      time,
+      message,
+      level: bad
+          ? _LogLevel.error
+          : (warning ? _LogLevel.warning : _LogLevel.info),
+    );
+  }
+
+  static String _after(String message, String prefix) {
+    if (message.length <= prefix.length) {
+      return '';
+    }
+    return message.substring(prefix.length).trim();
+  }
+
+  static String _onOff(String? value) {
+    return value?.toLowerCase() == 'true' ? 'вкл' : 'выкл';
+  }
+
+  static String _settingsDetail(String raw) {
+    final values = <String, String>{};
+    for (final match in RegExp(r'(\w+)=(\w+)').allMatches(raw)) {
+      values[match.group(1)!] = match.group(2)!;
+    }
+    final parts = <String>[];
+    if (values.containsKey('autostart')) {
+      parts.add('автозапуск ${_onOff(values['autostart'])}');
+    }
+    if (values.containsKey('bypass')) {
+      parts.add('обход при входе ${_onOff(values['bypass'])}');
+    }
+    if (values.containsKey('tray')) {
+      parts.add('трей ${_onOff(values['tray'])}');
+    }
+    if (values.containsKey('dns')) {
+      parts.add('DNS ${_onOff(values['dns'])}');
+    }
+    return parts.isEmpty ? raw : parts.join(' • ');
+  }
+
+  static String _listsDetail(String raw) {
+    String? value(String key) {
+      return RegExp('$key=(\\d+)').firstMatch(raw)?.group(1);
+    }
+
+    final checked = value('checked');
+    final added = value('added');
+    final total = value('total');
+    final excluded = value('exclude_added');
+    final parts = <String>[
+      if (checked != null) 'проверено $checked',
+      if (added != null) 'добавлено $added',
+      if (total != null) 'всего $total',
+      if (excluded != null) 'исключений +$excluded',
+    ];
+    return parts.isEmpty ? raw : parts.join(' • ');
+  }
+
+  static String _autotestDetail(String raw) {
+    final best = RegExp('best="([^"]*)"').firstMatch(raw)?.group(1) ?? '';
+    final latency = RegExp(r'latency=(\d+)').firstMatch(raw)?.group(1);
+    if (best.isEmpty) {
+      return 'подходящий профиль не найден';
+    }
+    return latency == null ? best : '$best • $latency мс';
+  }
+}
+
+class _LogsDialog extends StatefulWidget {
+  const _LogsDialog({
+    required this.active,
+    required this.profile,
+    required this.isAdmin,
+    required this.backendReady,
+  });
+
+  final bool active;
+  final String profile;
+  final bool isAdmin;
+  final bool backendReady;
+
+  @override
+  State<_LogsDialog> createState() => _LogsDialogState();
+}
+
+class _LogsDialogState extends State<_LogsDialog> {
+  static const int _tailLimit = 64 * 1024;
+
+  int _tab = 0;
+  bool _loading = true;
+  bool _copied = false;
+  String? _error;
+  String _coreRaw = '';
+  String _engineRaw = '';
+  List<_LogEntry> _entries = const <_LogEntry>[];
+  DateTime? _updatedAt;
+
+  String get _logDir {
+    final base = Platform.environment['LOCALAPPDATA'] ??
+        Platform.environment['TEMP'] ??
+        Directory.systemTemp.path;
+    return '$base${Platform.pathSeparator}obhodfot';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<String> _tail(File file) async {
+    if (!await file.exists()) {
+      return '';
+    }
+    final length = await file.length();
+    final start = length > _tailLimit ? length - _tailLimit : 0;
+    final handle = await file.open();
+    try {
+      await handle.setPosition(start);
+      final bytes = await handle.read(length - start);
+      return utf8.decode(bytes, allowMalformed: true);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  Future<void> _load() async {
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _copied = false;
+      });
+    }
+    try {
+      final separator = Platform.pathSeparator;
+      final core = await _tail(File('$_logDir${separator}core.log'));
+      final engine = await _tail(File('$_logDir${separator}engine.log'));
+      final entries = _LogParser.parseCore(core);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _coreRaw = core;
+        _engineRaw = engine;
+        _entries = entries;
+        _loading = false;
+        _updatedAt = DateTime.now();
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loading = false;
+        _error = 'Не удалось прочитать журнал: $error';
+      });
+    }
+  }
+
+  Future<void> _copyReport() async {
+    final report = StringBuffer()
+      ..writeln('obhodfot v$_appVersion')
+      ..writeln('Обход: ${widget.active ? 'включён' : 'выключен'}')
+      ..writeln('Профиль: ${widget.profile.isEmpty ? 'не выбран' : widget.profile}')
+      ..writeln('Права: ${widget.isAdmin ? 'администратор' : 'пользователь'}')
+      ..writeln(
+        'Ядро: ${widget.backendReady ? 'на связи' : 'не отвечает'}',
+      )
+      ..writeln('Журнал: $_logDir')
+      ..writeln()
+      ..writeln('=== core.log ===')
+      ..writeln(_coreRaw)
+      ..writeln()
+      ..writeln('=== engine.log ===')
+      ..writeln(_engineRaw);
+
+    await Clipboard.setData(ClipboardData(text: report.toString()));
+    if (!mounted) {
+      return;
+    }
+    setState(() => _copied = true);
+  }
+
+  Future<void> _openFolder() async {
+    try {
+      final directory = Directory(_logDir);
+      if (!await directory.exists()) {
+        await directory.create(recursive: true);
+      }
+      await Process.run('explorer.exe', <String>[directory.path]);
+    } catch (_) {
+      // Проводник недоступен — не мешаем работе журнала.
+    }
+  }
+
+  String _timeLabel(DateTime? time) {
+    if (time == null) {
+      return '—';
+    }
+    String two(int value) => value.toString().padLeft(2, '0');
+    final now = DateTime.now();
+    final sameDay = time.year == now.year &&
+        time.month == now.month &&
+        time.day == now.day;
+    if (sameDay) {
+      return '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
+    }
+    return '${two(time.day)}.${two(time.month)} '
+        '${two(time.hour)}:${two(time.minute)}';
+  }
+
+  Widget _pill(String label, String value, Color color) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: _line),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            '$label: ',
+            style: const TextStyle(
+              color: _mutedDim,
+              fontSize: 9.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 190),
+            child: Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: color,
+                fontSize: 9.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _tabButton(String label, int index) {
+    final selected = _tab == index;
+    return SpringButton(
+      label: label,
+      height: 28,
+      width: 106,
+      radius: 9,
+      hoverRadius: 11,
+      background: selected ? _white : Colors.transparent,
+      hoverBackground: selected ? const Color(0xFFEDEDED) : _line,
+      borderColor: selected ? _white : _line,
+      hoverBorderColor: selected ? _white : _lineHover,
+      onTap: () => setState(() => _tab = index),
+      textStyle: TextStyle(
+        color: selected ? _bg : _muted,
+        fontSize: 10.5,
+        fontWeight: FontWeight.w700,
+      ),
+      hoverTextColor: selected ? _bg : _white,
+    );
+  }
+
+  Widget _empty(String text) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Text(
+          text,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: _muted, fontSize: 11.5, height: 1.4),
+        ),
+      ),
+    );
+  }
+
+  Widget _eventsView() {
+    if (_loading) {
+      return const Center(
+        child: SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            valueColor: AlwaysStoppedAnimation<Color>(_muted),
+          ),
+        ),
+      );
+    }
+    if (_error != null) {
+      return _empty(_error!);
+    }
+    if (_entries.isEmpty) {
+      return _empty(
+        'Пока нет событий. Запустите обход — здесь появятся понятные записи.',
+      );
+    }
+    return Container(
+      decoration: BoxDecoration(
+        color: _card.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _line),
+      ),
+      child: ListView.separated(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        itemCount: _entries.length,
+        separatorBuilder: (context, index) =>
+            Container(height: 1, color: _line.withValues(alpha: 0.55)),
+        itemBuilder: (context, index) => _LogRow(
+          entry: _entries[index],
+          time: _timeLabel(_entries[index].time),
+        ),
+      ),
+    );
+  }
+
+  Widget _engineView() {
+    if (_loading) {
+      return const Center(
+        child: SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            valueColor: AlwaysStoppedAnimation<Color>(_muted),
+          ),
+        ),
+      );
+    }
+    if (_engineRaw.trim().isEmpty) {
+      return _empty(
+        'Журнал движка пуст. Он заполняется после запуска обхода.',
+      );
+    }
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: _card.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _line),
+      ),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(10),
+        child: SelectableText(
+          _engineRaw,
+          style: const TextStyle(
+            color: Color(0xFFBDBDBD),
+            fontFamily: _monoFamily,
+            fontSize: 10,
+            height: 1.35,
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(20),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680, maxHeight: 480),
+        child: SizedBox(
+          width: 640,
+          height: 450,
+          child: Padding(
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 32,
+                      height: 32,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: _card,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: _line),
+                      ),
+                      child: const AppSvgIcon(
+                        'logs',
+                        size: 16,
+                        color: _white,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'ЖУРНАЛ И ДИАГНОСТИКА',
+                            style: TextStyle(
+                              color: _white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 1.4,
+                            ),
+                          ),
+                          SizedBox(height: 2),
+                          Text(
+                            'Понятные события и технические детали',
+                            style: TextStyle(
+                              color: _muted,
+                              fontSize: 10.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    _pill(
+                      'Обход',
+                      widget.active ? 'включён' : 'выключен',
+                      widget.active ? const Color(0xFF22C55E) : _muted,
+                    ),
+                    _pill(
+                      'Профиль',
+                      widget.profile.isEmpty ? 'не выбран' : widget.profile,
+                      _white,
+                    ),
+                    _pill(
+                      'Права',
+                      widget.isAdmin ? 'админ' : 'пользователь',
+                      widget.isAdmin ? const Color(0xFF22C55E) : _muted,
+                    ),
+                    _pill(
+                      'Ядро',
+                      widget.backendReady ? 'на связи' : 'не отвечает',
+                      widget.backendReady
+                          ? const Color(0xFF22C55E)
+                          : const Color(0xFFEF4444),
+                    ),
+                    _pill(
+                      'Обновлено',
+                      _updatedAt == null
+                          ? '—'
+                          : _timeLabel(_updatedAt),
+                      _muted,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    _tabButton('События', 0),
+                    const SizedBox(width: 6),
+                    _tabButton('Движок', 1),
+                    const Spacer(),
+                    if (_copied)
+                      const Text(
+                        'Отчёт скопирован',
+                        style: TextStyle(
+                          color: Color(0xFF22C55E),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: _tab == 0 ? _eventsView() : _engineView(),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    SpringButton(
+                      label: 'Обновить',
+                      iconBuilder: (color) =>
+                          AppSvgIcon('refresh', size: 14, color: color),
+                      iconGap: 6,
+                      height: 32,
+                      width: 104,
+                      radius: 10,
+                      hoverRadius: 12,
+                      onTap: _loading ? null : () => unawaited(_load()),
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    SpringButton(
+                      label: 'Копировать',
+                      iconBuilder: (color) =>
+                          AppSvgIcon('logs', size: 14, color: color),
+                      iconGap: 6,
+                      height: 32,
+                      width: 124,
+                      radius: 10,
+                      hoverRadius: 12,
+                      onTap: () => unawaited(_copyReport()),
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    SpringButton(
+                      label: 'Папка',
+                      iconBuilder: (color) =>
+                          AppSvgIcon('folder', size: 14, color: color),
+                      iconGap: 6,
+                      height: 32,
+                      width: 92,
+                      radius: 10,
+                      hoverRadius: 12,
+                      onTap: () => unawaited(_openFolder()),
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Spacer(),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SpringButton(
+                  label: 'Закрыть',
+                  height: 44,
+                  radius: 14,
+                  hoverRadius: 18,
+                  background: Colors.transparent,
+                  hoverBackground: const Color(0xFF1C1C1C),
+                  onTap: () => Navigator.of(context).pop(),
+                  textStyle: const TextStyle(
+                    color: _muted,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+                  hoverTextColor: _white,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LogRow extends StatelessWidget {
+  const _LogRow({required this.entry, required this.time});
+
+  final _LogEntry entry;
+  final String time;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = switch (entry.level) {
+      _LogLevel.success => const Color(0xFF22C55E),
+      _LogLevel.warning => const Color(0xFFEAB308),
+      _LogLevel.error => const Color(0xFFEF4444),
+      _LogLevel.info => _muted,
+    };
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 62,
+            child: Text(
+              time,
+              style: const TextStyle(
+                color: _mutedDim,
+                fontFamily: _monoFamily,
+                fontSize: 9.5,
+                height: 1.4,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Container(
+              width: 6,
+              height: 6,
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  entry.title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: entry.level == _LogLevel.error ||
+                            entry.level == _LogLevel.warning
+                        ? color
+                        : _white,
+                    fontSize: 10.8,
+                    fontWeight: FontWeight.w600,
+                    height: 1.35,
+                  ),
+                ),
+                if (entry.detail != null && entry.detail!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    entry.detail!,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: _muted,
+                      fontSize: 9.8,
+                      height: 1.35,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ],
       ),
     );
