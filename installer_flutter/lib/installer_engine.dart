@@ -222,7 +222,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     for (final endpoint in mirrorCandidates(kApiLatest)) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 8)
-        ..userAgent = 'obhodfot-setup/1.2'
+        ..userAgent = 'obhodfot-setup/1.3'
         ..findProxy = ((_) => 'DIRECT');
       try {
         final request = await client
@@ -720,7 +720,7 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'obhodfot-setup/1.2'
+      ..userAgent = 'obhodfot-setup/1.3'
       ..autoUncompress = false
       // Не зависим от системного прокси/VPN: прямое подключение, а при
       // недоступности сработают зеркала из kGitHubMirrors.
@@ -1148,7 +1148,7 @@ Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList '/c', ('ping
         displayVersion = displayVersion.substring(1);
       }
       if (!RegExp(r'^\d').hasMatch(displayVersion)) {
-        displayVersion = '1.2.0';
+        displayVersion = '1.3.0';
       }
 
       final script =

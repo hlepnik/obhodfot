@@ -60,7 +60,7 @@ echo.
 echo [4/6] Сборка Flutter-установщика...
 call flutter pub get
 if errorlevel 1 exit /b 1
-call flutter build windows --release --build-name 1.2.0 --build-number 3
+call flutter build windows --release --build-name 1.3.0 --build-number 4
 if errorlevel 1 exit /b 1
 if not exist "build\windows\x64\runner\Release\obhodfot_setup.exe" (
   echo Не найдена релизная сборка Flutter.

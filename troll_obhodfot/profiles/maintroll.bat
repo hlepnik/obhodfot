@@ -64,6 +64,13 @@ cd /d "%BIN%"
 --payload=tls_client_hello ^
 --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero ^
 --new ^
+--name="AI TLS" ^
+--filter-tcp=443 ^
+--hostlist="%LISTS%list-ai.txt" ^
+--import=h ^
+--payload=tls_client_hello ^
+--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda ^
+--new ^
 --name="Domain TLS" ^
 --filter-tcp=80,443 ^
 --hostlist="%LISTS%list-general.txt" ^

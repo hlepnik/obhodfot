@@ -664,6 +664,7 @@ class _HomeScreenState extends State<_HomeScreen>
   bool _runOnOpen = false;
   bool _minimizeToTray = false;
   bool _dnsProtection = false;
+  bool _autoRestartNetwork = true;
   bool _settingsLoaded = false;
   bool _autoBypassStarted = false;
   String? _lastProfile;
@@ -813,6 +814,7 @@ class _HomeScreenState extends State<_HomeScreen>
     final rawProfile = status['active_profile'];
     final active = rawProfile is String ? rawProfile.trim() : '';
     final wasActive = _active;
+    final wasActiveProfile = _activeProfile;
 
     _isAdmin = admin;
     _active = running;
@@ -836,7 +838,7 @@ class _HomeScreenState extends State<_HomeScreen>
       _backendError = null;
     }
 
-    if (wasActive != _active) {
+    if (wasActive != _active || wasActiveProfile != _activeProfile) {
       unawaited(_updateTrayMenu());
     }
   }
@@ -1029,6 +1031,7 @@ class _HomeScreenState extends State<_HomeScreen>
       }
       _selected = index;
     });
+    unawaited(_updateTrayMenu());
   }
 
   Future<void> _pollStatus() async {
@@ -1088,6 +1091,8 @@ class _HomeScreenState extends State<_HomeScreen>
     _runOnOpen = raw['autostart_bypass'] == true;
     _minimizeToTray = raw['minimize_to_tray'] == true;
     _dnsProtection = raw['dns_protection'] == true;
+    // Поле появилось в 1.3.0: для старых settings.json считаем включённым.
+    _autoRestartNetwork = raw['auto_restart_network'] != false;
     final last = raw['last_profile'];
     _lastProfile = last is String && last.trim().isNotEmpty
         ? last.trim()
@@ -1117,6 +1122,7 @@ class _HomeScreenState extends State<_HomeScreen>
       'autostart_bypass': _runOnOpen,
       'minimize_to_tray': _minimizeToTray,
       'dns_protection': _dnsProtection,
+      'auto_restart_network': _autoRestartNetwork,
       'last_profile': _lastProfile ?? '',
       'app_path': Platform.resolvedExecutable,
     });
@@ -1160,6 +1166,7 @@ class _HomeScreenState extends State<_HomeScreen>
         'bypass': _runOnOpen,
         'tray': _minimizeToTray,
         'dns': _dnsProtection,
+        'network': _autoRestartNetwork,
       }[key];
 
       setState(() => _setSettingValue(key, value));
@@ -1190,6 +1197,7 @@ class _HomeScreenState extends State<_HomeScreen>
         'bypass': 'Запуск обхода при входе',
         'tray': 'Сворачивание в трей',
         'dns': 'Защита DNS (1.1.1.1 / DoH)',
+        'network': 'Перезапуск обхода при смене сети',
       };
       final label = labels[key] ?? 'Настройка';
       final ok = await _pushSettings(
@@ -1214,6 +1222,8 @@ class _HomeScreenState extends State<_HomeScreen>
       _minimizeToTray = value;
     } else if (key == 'dns') {
       _dnsProtection = value;
+    } else if (key == 'network') {
+      _autoRestartNetwork = value;
     }
   }
 
@@ -1279,6 +1289,29 @@ class _HomeScreenState extends State<_HomeScreen>
       return;
     }
     try {
+      final profileItems = <tray.MenuItem>[
+        for (final profile in _profiles)
+          if (profile.file.isNotEmpty)
+            tray.MenuItem.checkbox(
+              key: 'profile:${profile.file}',
+              label: profile.file,
+              checked:
+                  _active &&
+                  (_activeProfile == null
+                      ? profile.file == _selectedFile
+                      : _activeProfile == profile.file),
+              onClick: (_) => unawaited(_switchProfileFromTray(profile.file)),
+            ),
+      ];
+      if (profileItems.isEmpty) {
+        profileItems.add(
+          tray.MenuItem(
+            key: 'profile:none',
+            label: 'Профили не найдены',
+            disabled: true,
+          ),
+        );
+      }
       await tray.trayManager.setContextMenu(
         tray.Menu(
           items: <tray.MenuItem>[
@@ -1288,6 +1321,11 @@ class _HomeScreenState extends State<_HomeScreen>
               onClick: (_) => unawaited(_showFromTray()),
             ),
             tray.MenuItem.separator(),
+            tray.MenuItem.submenu(
+              key: 'profiles',
+              label: 'Профиль',
+              submenu: tray.Menu(items: profileItems),
+            ),
             tray.MenuItem(
               key: 'toggle',
               label: _active ? 'Выключить обход' : 'Включить обход',
@@ -1304,6 +1342,46 @@ class _HomeScreenState extends State<_HomeScreen>
       );
     } catch (_) {
       // Трей недоступен — приложение продолжает работать как обычно.
+    }
+  }
+
+  Future<void> _switchProfileFromTray(String file) async {
+    if (_busy || _isAutoTesting || file.isEmpty) {
+      return;
+    }
+    final index = _profiles.indexWhere((profile) => profile.file == file);
+    if (index < 0) {
+      return;
+    }
+    setState(() {
+      _selected = index;
+      _backendError = null;
+    });
+    if (_active && _activeProfile == file) {
+      unawaited(_updateTrayMenu());
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _operationStatus = 'Переключение на $file...';
+    });
+    try {
+      final ok = await _startProfile(file);
+      if (ok && mounted) {
+        setState(() => _operationStatus = 'Профиль: $file');
+        unawaited(
+          Future<void>.delayed(const Duration(seconds: 2), () {
+            if (mounted && _operationStatus == 'Профиль: $file') {
+              setState(() => _operationStatus = null);
+            }
+          }),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+      unawaited(_updateTrayMenu());
     }
   }
 
@@ -1465,6 +1543,51 @@ class _HomeScreenState extends State<_HomeScreen>
 
   Future<void> _refreshAfterProfilesChanged() async {
     await _refreshStatusQuiet();
+  }
+
+  /// Запускает выбранный профиль и сразу проверяет доступность сервисов.
+  Future<void> _openProfileServiceCheck(String file) async {
+    if (_busy || _isAutoTesting || file.isEmpty) {
+      return;
+    }
+    final ready = await _ensureBackend();
+    if (!ready) {
+      if (mounted) {
+        setState(() {
+          _backendError ??= 'Запустите core.exe от имени администратора';
+        });
+      }
+      return;
+    }
+
+    if (!_active || _activeProfile != file) {
+      setState(() {
+        _busy = true;
+        _operationStatus = 'Запуск $file...';
+      });
+      bool ok = false;
+      try {
+        ok = await _startProfile(file);
+      } finally {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _operationStatus = null;
+          });
+        }
+      }
+      if (!ok) {
+        return;
+      }
+      // Даём winws2 время применить правила и поднять фильтр.
+      await Future<void>.delayed(const Duration(milliseconds: 900));
+    }
+    if (!mounted) {
+      return;
+    }
+    await _showSpringDialog<void>(
+      (dialogContext) => _ProfileServiceCheckDialog(profile: file),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -2070,17 +2193,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     try {
       final escaped = file.path.replaceAll("'", "''");
-      await Process.start(
-        'powershell.exe',
-        <String>[
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-Command',
-          "Start-Process -FilePath '$escaped' -Verb RunAs",
-        ],
-        mode: ProcessStartMode.detached,
-      );
+      await Process.start('powershell.exe', <String>[
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        "Start-Process -FilePath '$escaped' -Verb RunAs",
+      ], mode: ProcessStartMode.detached);
       if (!mounted) {
         return;
       }
@@ -2209,10 +2328,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                       subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: _muted,
-                        fontSize: 9.8,
-                      ),
+                      style: const TextStyle(color: _muted, fontSize: 9.8),
                     ),
                   ],
                 ),
@@ -2333,9 +2449,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
     _isDialogOpen = true;
     try {
-      await _showSpringDialog<void>(
-        (dialogContext) => const _InfoDialog(),
-      );
+      await _showSpringDialog<void>((dialogContext) => const _InfoDialog());
     } finally {
       _isDialogOpen = false;
     }
@@ -2406,6 +2520,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               onCancelAutotest: _isAutoTesting
                   ? () => unawaited(_cancelAutotest())
                   : null,
+              onCheckServices: _isAutoTesting
+                  ? null
+                  : (profile) async {
+                      if (profile.file.isEmpty) {
+                        return;
+                      }
+                      unawaited(_openProfileServiceCheck(profile.file));
+                    },
               onSelect: (file) {
                 Navigator.of(dialogContext).pop();
                 unawaited(_selectProfile(file));
@@ -2523,6 +2645,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               runOnOpen: _runOnOpen,
               minimizeToTray: _minimizeToTray,
               dnsProtection: _dnsProtection,
+              autoRestartNetwork: _autoRestartNetwork,
               note: _settingsNote,
               onAutoStartChanged: (value) {
                 setDialogState(() {});
@@ -2543,6 +2666,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               onDnsProtectionChanged: (value) {
                 setDialogState(() {});
                 unawaited(_changeSetting('dns', value).then((_) => refresh()));
+              },
+              onAutoRestartNetworkChanged: (value) {
+                setDialogState(() {});
+                unawaited(
+                  _changeSetting('network', value).then((_) => refresh()),
+                );
               },
               onUpdateLists: _updateLists,
               onOptimize: _optimizePresets,
@@ -2848,6 +2977,7 @@ class _ProfilesDialog extends StatefulWidget {
     required this.onUpload,
     required this.onDelete,
     required this.onTogglePin,
+    this.onCheckServices,
     this.activeFile,
     this.autoTesting = false,
     this.autoCurrent,
@@ -2870,6 +3000,7 @@ class _ProfilesDialog extends StatefulWidget {
   final Future<void> Function() onUpload;
   final Future<void> Function(_Profile profile) onDelete;
   final Future<void> Function(_Profile profile) onTogglePin;
+  final Future<void> Function(_Profile profile)? onCheckServices;
 
   final bool autoTesting;
   final String? autoCurrent;
@@ -2998,6 +3129,13 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                               onTap: widget.autoTesting
                                   ? () {}
                                   : () => widget.onSelect(profile.file),
+                              onCheckServices: widget.onCheckServices == null
+                                  ? null
+                                  : () {
+                                      unawaited(
+                                        widget.onCheckServices!(profile),
+                                      );
+                                    },
                               onTogglePin: () {
                                 unawaited(widget.onTogglePin(profile));
                               },
@@ -3152,6 +3290,7 @@ class _ProfileRow extends StatelessWidget {
     this.onEdit,
     this.onDelete,
     this.onTogglePin,
+    this.onCheckServices,
     this.pinned = false,
     this.isActive = false,
     this.isBest = false,
@@ -3170,6 +3309,7 @@ class _ProfileRow extends StatelessWidget {
   final VoidCallback? onEdit;
   final VoidCallback? onDelete;
   final VoidCallback? onTogglePin;
+  final VoidCallback? onCheckServices;
 
   @override
   Widget build(BuildContext context) {
@@ -3233,6 +3373,26 @@ class _ProfileRow extends StatelessWidget {
               ],
             ),
           ),
+          if (onCheckServices != null) ...[
+            const SizedBox(width: 8),
+            SpringButton(
+              iconBuilder: (color) =>
+                  AppSvgIcon('shield_check', size: 15, color: color),
+              onTap: onCheckServices,
+              width: 26,
+              height: 26,
+              radius: 8,
+              hoverRadius: 9,
+              background: Colors.transparent,
+              hoverBackground: _line,
+              borderColor: Colors.transparent,
+              hoverBorderColor: Colors.transparent,
+              hoverScale: 1.1,
+              tapScale: 0.9,
+              textStyle: const TextStyle(color: _muted),
+              hoverTextColor: _white,
+            ),
+          ],
           if (onTogglePin != null) ...[
             const SizedBox(width: 8),
             SpringButton(
@@ -3540,10 +3700,12 @@ class _SettingsDialog extends StatefulWidget {
     required this.runOnOpen,
     required this.minimizeToTray,
     required this.dnsProtection,
+    required this.autoRestartNetwork,
     required this.onAutoStartChanged,
     required this.onRunOnOpenChanged,
     required this.onMinimizeToTrayChanged,
     required this.onDnsProtectionChanged,
+    required this.onAutoRestartNetworkChanged,
     required this.onUpdateLists,
     required this.onOptimize,
     this.note,
@@ -3553,10 +3715,12 @@ class _SettingsDialog extends StatefulWidget {
   final bool runOnOpen;
   final bool minimizeToTray;
   final bool dnsProtection;
+  final bool autoRestartNetwork;
   final ValueChanged<bool> onAutoStartChanged;
   final ValueChanged<bool> onRunOnOpenChanged;
   final ValueChanged<bool> onMinimizeToTrayChanged;
   final ValueChanged<bool> onDnsProtectionChanged;
+  final ValueChanged<bool> onAutoRestartNetworkChanged;
   final Future<String> Function() onUpdateLists;
   final Future<String> Function() onOptimize;
   final String? note;
@@ -3690,6 +3854,12 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   label: 'Защита DNS (1.1.1.1 + DoH)',
                   value: widget.dnsProtection,
                   onChanged: widget.onDnsProtectionChanged,
+                ),
+                Container(height: 1, color: _line),
+                _SettingsToggle(
+                  label: 'Перезапуск при смене сети / выходе из сна',
+                  value: widget.autoRestartNetwork,
+                  onChanged: widget.onAutoRestartNetworkChanged,
                 ),
                 const SizedBox(height: 14),
                 SpringButton(
@@ -3908,7 +4078,9 @@ class ServiceBrandIcon extends StatelessWidget {
 
   Widget _fallback() {
     final trimmed = fallbackLetter.trim();
-    final letter = trimmed.isEmpty ? '?' : trimmed.substring(0, 1).toUpperCase();
+    final letter = trimmed.isEmpty
+        ? '?'
+        : trimmed.substring(0, 1).toUpperCase();
     return Container(
       width: size,
       height: size,
@@ -3959,21 +4131,9 @@ class ServiceStatusBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (Color color, Color background, String symbol) = switch (status) {
-      'working' => (
-        const Color(0xFF22C55E),
-        const Color(0x2622C55E),
-        '✓',
-      ),
-      'partial' => (
-        const Color(0xFFEAB308),
-        const Color(0x26EAB308),
-        '?',
-      ),
-      _ => (
-        const Color(0xFFEF4444),
-        const Color(0x26EF4444),
-        '×',
-      ),
+      'working' => (const Color(0xFF22C55E), const Color(0x2622C55E), '✓'),
+      'partial' => (const Color(0xFFEAB308), const Color(0x26EAB308), '?'),
+      _ => (const Color(0xFFEF4444), const Color(0x26EF4444), '×'),
     };
 
     return Container(
@@ -4035,7 +4195,12 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     slug: 'youtube',
     status: 'working',
     group: 0,
-    domains: <String>['youtube.com', 'googlevideo.com', 'ytimg.com', 'youtu.be'],
+    domains: <String>[
+      'youtube.com',
+      'googlevideo.com',
+      'ytimg.com',
+      'youtu.be',
+    ],
     checks: <String>[
       'https://www.youtube.com/',
       'https://i.ytimg.com/',
@@ -4089,7 +4254,10 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'working',
     group: 0,
     domains: <String>['roblox.com', 'rbxcdn.com', 'rbxinfra.net'],
-    checks: <String>['https://www.roblox.com/', 'https://thumbnails.roblox.com/'],
+    checks: <String>[
+      'https://www.roblox.com/',
+      'https://thumbnails.roblox.com/',
+    ],
     ports: 'UDP 49152-65535',
   ),
   _ServiceEntry(
@@ -4104,10 +4272,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
       'easyanticheat.net',
       'eac-cdn.com',
     ],
-    checks: <String>[
-      'https://www.fortnite.com/',
-      'https://www.epicgames.com/',
-    ],
+    checks: <String>['https://www.fortnite.com/', 'https://www.epicgames.com/'],
   ),
   _ServiceEntry(
     name: 'Rust (Серверы и EAC)',
@@ -4219,10 +4384,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     status: 'working',
     group: 2,
     domains: <String>['deepseek.com', 'chat.deepseek.com', 'api.deepseek.com'],
-    checks: <String>[
-      'https://chat.deepseek.com/',
-      'https://api.deepseek.com/',
-    ],
+    checks: <String>['https://chat.deepseek.com/', 'https://api.deepseek.com/'],
   ),
   _ServiceEntry(
     name: 'OpenCode',
@@ -4247,17 +4409,27 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
   _ServiceEntry(
     name: 'ChatGPT',
     slug: 'openai',
-    status: 'broken',
+    status: 'partial',
     group: 2,
-    domains: <String>['chatgpt.com', 'openai.com'],
+    domains: <String>[
+      'chatgpt.com',
+      'openai.com',
+      'oaistatic.com',
+      'oaiusercontent.com',
+      'auth.openai.com',
+    ],
     checks: <String>['https://chatgpt.com/', 'https://api.openai.com/'],
   ),
   _ServiceEntry(
     name: 'Gemini',
     slug: 'googlegemini',
-    status: 'broken',
+    status: 'partial',
     group: 2,
-    domains: <String>['gemini.google.com', 'aistudio.google.com'],
+    domains: <String>[
+      'gemini.google.com',
+      'aistudio.google.com',
+      'generativelanguage.googleapis.com',
+    ],
     checks: <String>[
       'https://gemini.google.com/',
       'https://aistudio.google.com/',
@@ -4266,10 +4438,26 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
   _ServiceEntry(
     name: 'Claude',
     slug: 'anthropic',
-    status: 'broken',
+    status: 'partial',
     group: 2,
-    domains: <String>['claude.ai', 'anthropic.com'],
+    domains: <String>['claude.ai', 'anthropic.com', 'claudeusercontent.com'],
     checks: <String>['https://claude.ai/', 'https://api.anthropic.com/'],
+  ),
+  _ServiceEntry(
+    name: 'Perplexity',
+    slug: 'perplexity',
+    status: 'partial',
+    group: 2,
+    domains: <String>['perplexity.ai', 'www.perplexity.ai'],
+    checks: <String>['https://www.perplexity.ai/'],
+  ),
+  _ServiceEntry(
+    name: 'Grok / xAI',
+    slug: 'grok',
+    status: 'partial',
+    group: 2,
+    domains: <String>['grok.com', 'x.ai', 'api.x.ai'],
+    checks: <String>['https://grok.com/', 'https://x.ai/'],
   ),
 ];
 
@@ -4354,9 +4542,7 @@ class _ServiceChecker {
     }
 
     try {
-      await Future.wait(<Future<void>>[
-        for (var i = 0; i < 8; i++) worker(),
-      ]);
+      await Future.wait(<Future<void>>[for (var i = 0; i < 8; i++) worker()]);
     } finally {
       client.close(force: true);
     }
@@ -4387,9 +4573,9 @@ class _ServiceChecker {
       final response = await request.close().timeout(_timeout);
       final code = response.statusCode;
       try {
-        final socket = await response
-            .detachSocket()
-            .timeout(const Duration(seconds: 1));
+        final socket = await response.detachSocket().timeout(
+          const Duration(seconds: 1),
+        );
         socket.destroy();
       } catch (_) {
         // Тело ответа не нужно — достаточно заголовков.
@@ -4423,9 +4609,7 @@ class _ServiceChecker {
     return 'broken';
   }
 
-  static _ServiceCheckResult _aggregate(
-    List<_ServiceProbe> probes,
-  ) {
+  static _ServiceCheckResult _aggregate(List<_ServiceProbe> probes) {
     final sorted = <_ServiceProbe>[...probes]
       ..sort((a, b) => a.url.compareTo(b.url));
     if (sorted.isEmpty) {
@@ -4642,9 +4826,8 @@ class _CreateDialogState extends State<_CreateDialog> {
     }
     FocusManager.instance.primaryFocus?.unfocus();
     final services = _selectedServices;
-    final domains = <String>{
-      for (final service in services) ...service.domains,
-    }.join(', ');
+    final domains = <String>{for (final service in services) ...service.domains}
+        .join(', ');
     final fallbackName = services.isNotEmpty ? services.first.name : 'custom';
     final name = _nameController.text.trim().isEmpty
         ? fallbackName
@@ -4763,7 +4946,9 @@ class _CreateDialogState extends State<_CreateDialog> {
                               ? const Color(0xFFEDEDED)
                               : const Color(0xFF1C1C1C),
                           borderColor: _aiGamesPreset ? _white : _line,
-                          hoverBorderColor: _aiGamesPreset ? _white : _lineHover,
+                          hoverBorderColor: _aiGamesPreset
+                              ? _white
+                              : _lineHover,
                           onTap: _saving ? null : _toggleAiGamesPreset,
                           textStyle: TextStyle(
                             color: _aiGamesPreset ? _bg : _white,
@@ -6325,8 +6510,7 @@ class _UpdateInfo {
 
 class _UpdateChecker {
   static const Duration _timeout = Duration(seconds: 8);
-  static const String _releasesUrl =
-      'https://github.com/$_appRepo/releases';
+  static const String _releasesUrl = 'https://github.com/$_appRepo/releases';
 
   static Future<_UpdateInfo> check() async {
     final client = HttpClient()
@@ -6335,9 +6519,7 @@ class _UpdateChecker {
     try {
       final request = await client
           .getUrl(
-            Uri.parse(
-              'https://api.github.com/repos/$_appRepo/releases/latest',
-            ),
+            Uri.parse('https://api.github.com/repos/$_appRepo/releases/latest'),
           )
           .timeout(_timeout);
       request.headers.set(HttpHeaders.userAgentHeader, 'obhodfot/$_appVersion');
@@ -6351,10 +6533,7 @@ class _UpdateChecker {
           .join()
           .timeout(_timeout);
       if (response.statusCode == 404) {
-        return const _UpdateInfo(
-          current: _appVersion,
-          url: _releasesUrl,
-        );
+        return const _UpdateInfo(current: _appVersion, url: _releasesUrl);
       }
       if (response.statusCode != 200) {
         return _UpdateInfo(
@@ -6445,7 +6624,8 @@ class _UpdateChecker {
     if (url == null || url.isEmpty) {
       throw const FormatException('в релизе нет установщика');
     }
-    final base = Platform.environment['LOCALAPPDATA'] ??
+    final base =
+        Platform.environment['LOCALAPPDATA'] ??
         Platform.environment['TEMP'] ??
         Directory.systemTemp.path;
     final separator = Platform.pathSeparator;
@@ -6474,10 +6654,7 @@ class _UpdateChecker {
       final request = await client.getUrl(Uri.parse(url)).timeout(_timeout);
       request.followRedirects = true;
       request.maxRedirects = 8;
-      request.headers.set(
-        HttpHeaders.userAgentHeader,
-        'obhodfot/$_appVersion',
-      );
+      request.headers.set(HttpHeaders.userAgentHeader, 'obhodfot/$_appVersion');
       final response = await request.close().timeout(_timeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw HttpException(
@@ -6644,8 +6821,7 @@ class _InfoDialogState extends State<_InfoDialog> {
     }
     await _showSpringDialogOn<void>(
       context,
-      (dialogContext) =>
-          _ServiceDetailsDialog(entry: entry, result: result),
+      (dialogContext) => _ServiceDetailsDialog(entry: entry, result: result),
     );
   }
 
@@ -6917,6 +7093,236 @@ class _InfoDialogState extends State<_InfoDialog> {
   }
 }
 
+class _ProfileServiceCheckDialog extends StatefulWidget {
+  const _ProfileServiceCheckDialog({required this.profile});
+
+  final String profile;
+
+  @override
+  State<_ProfileServiceCheckDialog> createState() =>
+      _ProfileServiceCheckDialogState();
+}
+
+class _ProfileServiceCheckDialogState
+    extends State<_ProfileServiceCheckDialog> {
+  final Map<String, _ServiceCheckResult> _results =
+      <String, _ServiceCheckResult>{};
+  bool _checking = false;
+  int _done = 0;
+  int _total = 0;
+  String? _note;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_run());
+  }
+
+  Future<void> _run() async {
+    if (_checking) {
+      return;
+    }
+    setState(() {
+      _checking = true;
+      _note = null;
+      _done = 0;
+      _total = 0;
+    });
+    try {
+      final results = await _ServiceChecker.checkAll(
+        _serviceCatalog,
+        onProgress: (done, total) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _done = done;
+            _total = total;
+          });
+        },
+      );
+      if (!mounted) {
+        return;
+      }
+      var working = 0;
+      var partial = 0;
+      var broken = 0;
+      for (final entry in _serviceCatalog) {
+        final status = results[entry.slug]?.status ?? 'broken';
+        if (status == 'working') {
+          working++;
+        } else if (status == 'partial') {
+          partial++;
+        } else {
+          broken++;
+        }
+      }
+      setState(() {
+        _checking = false;
+        _results
+          ..clear()
+          ..addAll(results);
+        _note = 'Работает: $working • частично: $partial • недоступно: $broken';
+      });
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _checking = false;
+        _note = 'Не удалось выполнить проверку: $error';
+      });
+    }
+  }
+
+  Future<void> _openDetails(_ServiceEntry entry) async {
+    final result = _results[entry.slug];
+    if (result == null) {
+      return;
+    }
+    await _showSpringDialogOn<void>(
+      context,
+      (dialogContext) => _ServiceDetailsDialog(entry: entry, result: result),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 470, maxHeight: 500),
+        child: SpringScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.shield_outlined, size: 24, color: _white),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Проверка профиля',
+                          style: TextStyle(
+                            color: _white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          widget.profile,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: _muted,
+                            fontSize: 11,
+                            fontFamily: _monoFamily,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SpringButton(
+                label: _checking
+                    ? (_total > 0
+                          ? 'Проверка $_done/$_total...'
+                          : 'Проверка...')
+                    : 'Проверить ещё раз',
+                iconBuilder: (color) =>
+                    AppSvgIcon('shield_check', size: 16, color: color),
+                iconGap: 8,
+                height: 44,
+                radius: 14,
+                hoverRadius: 18,
+                background: _white,
+                hoverBackground: const Color(0xFFEDEDED),
+                borderColor: _white,
+                hoverBorderColor: _white,
+                onTap: _checking ? null : () => unawaited(_run()),
+                textStyle: const TextStyle(
+                  color: _bg,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.5,
+                ),
+              ),
+              if (_note != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _note!,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: _muted,
+                    fontSize: 10.5,
+                    height: 1.3,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final tileWidth = (constraints.maxWidth - 8) / 2;
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final entry in _serviceCatalog)
+                        SizedBox(
+                          width: tileWidth,
+                          child: _InfoServiceTile(
+                            entry: entry,
+                            status:
+                                _results[entry.slug]?.status ?? entry.status,
+                            onTap: _results[entry.slug] == null
+                                ? null
+                                : () => unawaited(_openDetails(entry)),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+              const SizedBox(height: 14),
+              SpringButton(
+                label: 'Закрыть',
+                height: 44,
+                radius: 14,
+                hoverRadius: 18,
+                background: Colors.transparent,
+                hoverBackground: const Color(0xFF1C1C1C),
+                onTap: () => Navigator.of(context).pop(),
+                textStyle: const TextStyle(
+                  color: _muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.3,
+                ),
+                hoverTextColor: _white,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _InfoServiceTile extends StatelessWidget {
   const _InfoServiceTile({
     required this.entry,
@@ -7019,10 +7425,7 @@ class _ServiceDetailsDialog extends StatelessWidget {
                         const SizedBox(height: 2),
                         Text(
                           'Проверено узлов: ${result.probes.length}',
-                          style: const TextStyle(
-                            color: _muted,
-                            fontSize: 11,
-                          ),
+                          style: const TextStyle(color: _muted, fontSize: 11),
                         ),
                       ],
                     ),
@@ -7272,11 +7675,7 @@ class _LogParser {
       );
     }
     if (lower.startsWith('stop requested')) {
-      return _entry(
-        time,
-        'Остановка обхода',
-        level: _LogLevel.warning,
-      );
+      return _entry(time, 'Остановка обхода', level: _LogLevel.warning);
     }
     if (lower.startsWith('engine process finished')) {
       final failed = lower.contains('error') || lower.contains('exit');
@@ -7377,11 +7776,7 @@ class _LogParser {
       );
     }
     if (lower.startsWith('server stopped')) {
-      return _entry(
-        time,
-        'Локальный API остановлен',
-        level: _LogLevel.warning,
-      );
+      return _entry(time, 'Локальный API остановлен', level: _LogLevel.warning);
     }
     if (lower.startsWith('startup autostart repair skipped')) {
       return _entry(
@@ -7401,13 +7796,15 @@ class _LogParser {
       );
     }
 
-    final bad = lower.contains('failed') ||
+    final bad =
+        lower.contains('failed') ||
         lower.contains('error') ||
         lower.contains('ошиб') ||
         lower.contains('не удалось') ||
         lower.contains('denied') ||
         lower.contains('некоррект');
-    final warning = lower.contains('skipped') ||
+    final warning =
+        lower.contains('skipped') ||
         lower.contains('warning') ||
         lower.contains('restore');
     return _entry(
@@ -7509,7 +7906,8 @@ class _LogsDialogState extends State<_LogsDialog> {
   DateTime? _updatedAt;
 
   String get _logDir {
-    final base = Platform.environment['LOCALAPPDATA'] ??
+    final base =
+        Platform.environment['LOCALAPPDATA'] ??
         Platform.environment['TEMP'] ??
         Directory.systemTemp.path;
     return '$base${Platform.pathSeparator}obhodfot';
@@ -7575,11 +7973,11 @@ class _LogsDialogState extends State<_LogsDialog> {
     final report = StringBuffer()
       ..writeln('obhodfot v$_appVersion')
       ..writeln('Обход: ${widget.active ? 'включён' : 'выключен'}')
-      ..writeln('Профиль: ${widget.profile.isEmpty ? 'не выбран' : widget.profile}')
-      ..writeln('Права: ${widget.isAdmin ? 'администратор' : 'пользователь'}')
       ..writeln(
-        'Ядро: ${widget.backendReady ? 'на связи' : 'не отвечает'}',
+        'Профиль: ${widget.profile.isEmpty ? 'не выбран' : widget.profile}',
       )
+      ..writeln('Права: ${widget.isAdmin ? 'администратор' : 'пользователь'}')
+      ..writeln('Ядро: ${widget.backendReady ? 'на связи' : 'не отвечает'}')
       ..writeln('Журнал: $_logDir')
       ..writeln()
       ..writeln('=== core.log ===')
@@ -7613,9 +8011,8 @@ class _LogsDialogState extends State<_LogsDialog> {
     }
     String two(int value) => value.toString().padLeft(2, '0');
     final now = DateTime.now();
-    final sameDay = time.year == now.year &&
-        time.month == now.month &&
-        time.day == now.day;
+    final sameDay =
+        time.year == now.year && time.month == now.month && time.day == now.day;
     if (sameDay) {
       return '${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
     }
@@ -7749,9 +8146,7 @@ class _LogsDialogState extends State<_LogsDialog> {
       );
     }
     if (_engineRaw.trim().isEmpty) {
-      return _empty(
-        'Журнал движка пуст. Он заполняется после запуска обхода.',
-      );
+      return _empty('Журнал движка пуст. Он заполняется после запуска обхода.');
     }
     return Container(
       width: double.infinity,
@@ -7806,11 +8201,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(color: _line),
                       ),
-                      child: const AppSvgIcon(
-                        'logs',
-                        size: 16,
-                        color: _white,
-                      ),
+                      child: const AppSvgIcon('logs', size: 16, color: _white),
                     ),
                     const SizedBox(width: 10),
                     const Expanded(
@@ -7829,10 +8220,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                           SizedBox(height: 2),
                           Text(
                             'Понятные события и технические детали',
-                            style: TextStyle(
-                              color: _muted,
-                              fontSize: 10.5,
-                            ),
+                            style: TextStyle(color: _muted, fontSize: 10.5),
                           ),
                         ],
                       ),
@@ -7868,9 +8256,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                     ),
                     _pill(
                       'Обновлено',
-                      _updatedAt == null
-                          ? '—'
-                          : _timeLabel(_updatedAt),
+                      _updatedAt == null ? '—' : _timeLabel(_updatedAt),
                       _muted,
                     ),
                   ],
@@ -7894,9 +8280,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                   ],
                 ),
                 const SizedBox(height: 8),
-                Expanded(
-                  child: _tab == 0 ? _eventsView() : _engineView(),
-                ),
+                Expanded(child: _tab == 0 ? _eventsView() : _engineView()),
                 const SizedBox(height: 8),
                 Row(
                   children: [
@@ -8029,7 +8413,8 @@ class _LogRow extends StatelessWidget {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    color: entry.level == _LogLevel.error ||
+                    color:
+                        entry.level == _LogLevel.error ||
                             entry.level == _LogLevel.warning
                         ? color
                         : _white,
@@ -8038,7 +8423,8 @@ class _LogRow extends StatelessWidget {
                     height: 1.35,
                   ),
                 ),
-                if (entry.detail != null && entry.detail!.trim().isNotEmpty) ...[
+                if (entry.detail != null &&
+                    entry.detail!.trim().isNotEmpty) ...[
                   const SizedBox(height: 2),
                   Text(
                     entry.detail!,

@@ -31,15 +31,16 @@ import (
 const (
 	defaultListenAddress = "127.0.0.1:17890"
 
-	engineDirName      = "troll_obhodfot"
-	fallbackEngineRoot = `C:\Users\hlepnik\Downloads\obhodfot\troll_obhodfot`
+	engineDirName = "troll_obhodfot"
+	coreVersion   = "1.3.0"
 
 	winwsImage    = "winws2.exe"
 	legacyImage   = "winws.exe"
 	systemProfile = "maintroll.bat"
 
-	createNoWindow = 0x08000000
-	maxBodyBytes   = 4 << 20 // 4 MiB
+	createNoWindow  = 0x08000000
+	maxBodyBytes    = 4 << 20 // 4 MiB
+	maxCheckTargets = 64
 
 	runRegistryKey   = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 	runRegistryValue = "obhodfot"
@@ -81,7 +82,7 @@ var (
 
 	// settingsMu защищает appSettings.
 	settingsMu  sync.Mutex
-	appSettings = Settings{MinimizeToTray: true}
+	appSettings = Settings{MinimizeToTray: true, AutoRestartNetwork: true}
 
 	// autoMu защищает состояние автоподбора.
 	autoMu     sync.Mutex
@@ -140,14 +141,19 @@ func canOpenPhysicalDrive() bool {
 // ---------------------------------------------------------------------------
 
 func resolveEngineRoot() string {
+	if custom := strings.TrimSpace(os.Getenv("OBHODFOT_ENGINE_ROOT")); custom != "" {
+		return filepath.Clean(custom)
+	}
+	fallback := ""
 	if exe, err := os.Executable(); err == nil {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
 		}
 		base := filepath.Dir(exe)
+		fallback = filepath.Join(base, engineDirName)
 
 		candidates := []string{
-			filepath.Join(base, engineDirName),
+			fallback,
 		}
 		// Ищем troll_obhodfot рядом с exe и на несколько уровней выше
 		// (build\windows\x64\runner\Debug → корень проекта).
@@ -172,7 +178,10 @@ func resolveEngineRoot() string {
 			}
 		}
 	}
-	return fallbackEngineRoot
+	if wd, err := os.Getwd(); err == nil {
+		return filepath.Join(wd, engineDirName)
+	}
+	return fallback
 }
 
 func engineFound() bool {
@@ -217,6 +226,33 @@ func loadState() string {
 	return strings.TrimSpace(state.ActiveProfile)
 }
 
+// writeFileAtomic пишет файл через уникальный временный файл и rename.
+func writeFileAtomic(path string, payload []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	if _, err := temp.Write(payload); err != nil {
+		_ = temp.Close()
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return nil
+}
+
 func saveState(profile string) {
 	payload, err := json.Marshal(struct {
 		ActiveProfile string `json:"active_profile"`
@@ -224,7 +260,27 @@ func saveState(profile string) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(stateFile, payload, 0o644)
+	dir := filepath.Dir(stateFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	temp, err := os.CreateTemp(dir, "core_state-*.tmp")
+	if err != nil {
+		return
+	}
+	tempPath := temp.Name()
+	if _, err := temp.Write(payload); err != nil {
+		_ = temp.Close()
+		_ = os.Remove(tempPath)
+		return
+	}
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return
+	}
+	if err := os.Rename(tempPath, stateFile); err != nil {
+		_ = os.Remove(tempPath)
+	}
 }
 
 func clearState() {
@@ -237,12 +293,13 @@ func clearState() {
 
 // Settings — то, что переключается в окне «НАСТРОЙКИ».
 type Settings struct {
-	AutostartWindows bool     `json:"autostart_windows"`
-	AutostartBypass  bool     `json:"autostart_bypass"`
-	MinimizeToTray   bool     `json:"minimize_to_tray"`
-	DNSProtection    bool     `json:"dns_protection"`
-	LastProfile      string   `json:"last_profile"`
-	PinnedProfiles   []string `json:"pinned_profiles"`
+	AutostartWindows   bool     `json:"autostart_windows"`
+	AutostartBypass    bool     `json:"autostart_bypass"`
+	MinimizeToTray     bool     `json:"minimize_to_tray"`
+	DNSProtection      bool     `json:"dns_protection"`
+	AutoRestartNetwork bool     `json:"auto_restart_network"`
+	LastProfile        string   `json:"last_profile"`
+	PinnedProfiles     []string `json:"pinned_profiles"`
 }
 
 // normalizePinnedProfiles оставляет только валидные имена .bat без дублей.
@@ -265,7 +322,11 @@ func normalizePinnedProfiles(raw []string) []string {
 }
 
 func loadSettings() Settings {
-	defaults := Settings{MinimizeToTray: true, PinnedProfiles: []string{}}
+	defaults := Settings{
+		MinimizeToTray:     true,
+		AutoRestartNetwork: true,
+		PinnedProfiles:     []string{},
+	}
 	data, err := os.ReadFile(settingsFile)
 	if err != nil {
 		return defaults
@@ -273,6 +334,14 @@ func loadSettings() Settings {
 	var parsed Settings
 	if json.Unmarshal(data, &parsed) != nil {
 		return defaults
+	}
+	// В старых settings.json поля auto_restart_network ещё нет — включаем
+	// авто-перезапуск по умолчанию, но уважаем явное false.
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(data, &raw) == nil {
+		if _, ok := raw["auto_restart_network"]; !ok {
+			parsed.AutoRestartNetwork = true
+		}
 	}
 	parsed.LastProfile = strings.TrimSpace(parsed.LastProfile)
 	if parsed.LastProfile != "" {
@@ -292,40 +361,64 @@ func currentSettings() Settings {
 	return appSettings
 }
 
-func storeSettings(next Settings) error {
+// writeSettingsLocked атомарно пишет настройки в settings.json.
+// Вызывать только с захваченным settingsMu.
+func writeSettingsLocked(next Settings) error {
+	if !engineFound() {
+		return errors.New("движок troll_obhodfot не найден")
+	}
 	if next.PinnedProfiles == nil {
 		next.PinnedProfiles = []string{}
 	}
-	settingsMu.Lock()
-	appSettings = next
-	settingsMu.Unlock()
-
 	payload, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(settingsFile), 0o755); err != nil {
+	dir := filepath.Dir(settingsFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	temp := settingsFile + ".tmp"
-	if err := os.WriteFile(temp, payload, 0o644); err != nil {
-		_ = os.Remove(temp)
+	temp, err := os.CreateTemp(dir, "settings-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(temp, settingsFile); err != nil {
-		_ = os.Remove(temp)
+	tempPath := temp.Name()
+	if _, err := temp.Write(payload); err != nil {
+		_ = temp.Close()
+		_ = os.Remove(tempPath)
 		return err
 	}
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, settingsFile); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	appSettings = next
 	return nil
 }
 
+func storeSettings(next Settings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	// Закрепления меняются только через /profiles/toggle-pin, поэтому не
+	// затираем их значением из устаревшего снимка.
+	next.PinnedProfiles = append([]string{}, appSettings.PinnedProfiles...)
+	return writeSettingsLocked(next)
+}
+
 func setLastProfile(profile string) {
-	next := currentSettings()
-	if next.LastProfile == profile {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	if appSettings.LastProfile == profile {
 		return
 	}
+	next := appSettings
+	next.PinnedProfiles = append([]string{}, appSettings.PinnedProfiles...)
 	next.LastProfile = profile
-	if err := storeSettings(next); err != nil {
+	if err := writeSettingsLocked(next); err != nil {
 		logLine("save last profile failed: %v", err)
 	}
 }
@@ -346,8 +439,11 @@ func setPinnedProfile(name string, pinned bool) error {
 	if err != nil {
 		return err
 	}
-	next := currentSettings()
-	list := append([]string{}, next.PinnedProfiles...)
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	next := appSettings
+	next.PinnedProfiles = append([]string{}, appSettings.PinnedProfiles...)
+	list := next.PinnedProfiles
 	found := -1
 	for index, item := range list {
 		if strings.EqualFold(item, target) {
@@ -363,7 +459,7 @@ func setPinnedProfile(name string, pinned bool) error {
 		list = append(list[:found], list[found+1:]...)
 	}
 	next.PinnedProfiles = list
-	return storeSettings(next)
+	return writeSettingsLocked(next)
 }
 
 // ---------------------------------------------------------------------------
@@ -825,6 +921,7 @@ var aiDomains = []string{
 	"notebooklm.google.com",
 	// Claude / Anthropic
 	"claude.ai", "api.anthropic.com", "anthropic.com", "console.anthropic.com",
+	"claudeusercontent.com",
 	// OpenCode
 	"opencode.ai", "api.opencode.ai", "models.dev",
 	// DeepSeek
@@ -943,11 +1040,12 @@ func ensureListDomains(name string, add []string, removeKeys map[string]bool) (l
 	kept := make([]string, 0, len(lines)+len(add))
 	for _, line := range lines {
 		key := normalizeListKey(line)
-		if key != "" && removeKeys[key] {
+		isComment := strings.HasPrefix(strings.TrimSpace(line), "#")
+		if key != "" && !isComment && removeKeys[key] {
 			result.removed++
 			continue
 		}
-		if key != "" {
+		if key != "" && !isComment {
 			existing[key] = true
 		}
 		kept = append(kept, line)
@@ -1017,6 +1115,11 @@ func updateDomainLists() (listsReport, error) {
 	}
 	report.Added = general.added
 	report.Total = general.total
+
+	// Отдельный список для ИИ-сервисов: используется правилом AI TLS.
+	if _, aiErr := ensureListDomains("list-ai.txt", aiDomains, nil); aiErr != nil {
+		logLine("list-ai update failed: %v", aiErr)
+	}
 
 	excludeAdd := make([]string, 0, len(ruExcludeDomains)+len(gameExcludeDomains))
 	excludeAdd = append(excludeAdd, ruExcludeDomains...)
@@ -1153,6 +1256,8 @@ func optimizePresets() (optimizeReport, error) {
 	report.UpdatedAt = lists.UpdatedAt
 
 	names := listProfileNames()
+	opMu.Lock()
+	defer opMu.Unlock()
 	for _, name := range names {
 		path := filepath.Join(profilesDir, name)
 		content := readProfileContent(path)
@@ -1168,7 +1273,7 @@ func optimizePresets() (optimizeReport, error) {
 		if !fileExists(backup) {
 			_ = os.WriteFile(backup, []byte(content), 0o644)
 		}
-		if err := os.WriteFile(path, []byte(normalizeProfileContent(patched)), 0o644); err != nil {
+		if err := writeFileAtomic(path, []byte(normalizeProfileContent(patched))); err != nil {
 			logLine("preset patch failed: %s: %v", name, err)
 			continue
 		}
@@ -1250,6 +1355,10 @@ func beginAutotest() error {
 	if !isAdmin() {
 		return errors.New("требуются права администратора")
 	}
+	// opMu сериализует переход: ни start/stop, ни автоподбор не могут
+	// провалидировать состояние и вклиниться друг в друга.
+	opMu.Lock()
+	defer opMu.Unlock()
 	autoMu.Lock()
 	if autoState.Running {
 		autoMu.Unlock()
@@ -1283,10 +1392,8 @@ func finishAutotest(best string, latency int, message string, failure error) {
 			state.Error = ""
 		}
 		state.FinishedAt = time.Now().Format(time.RFC3339)
+		autoCancel = nil
 	})
-	autoMu.Lock()
-	autoCancel = nil
-	autoMu.Unlock()
 	logLine("autotest finished: best=%q latency=%d err=%v", best, latency, failure)
 }
 
@@ -1375,7 +1482,12 @@ func testProfileOnce(name string) autotestResult {
 	batPath := filepath.Join(profilesDir, name)
 
 	opMu.Lock()
-	killEngineLocked()
+	if !killEngineLocked() {
+		opMu.Unlock()
+		result.Error = "не удалось остановить " + winwsImage
+		result.Total = len(autotestURLs)
+		return result
+	}
 	time.Sleep(120 * time.Millisecond)
 	_, startErr := launchProfile(batPath)
 	opMu.Unlock()
@@ -1488,7 +1600,9 @@ func applyProfileNow(name string) error {
 	}
 	opMu.Lock()
 	defer opMu.Unlock()
-	killEngineLocked()
+	if !killEngineLocked() {
+		return errors.New("не удалось остановить предыдущий " + winwsImage)
+	}
 	time.Sleep(150 * time.Millisecond)
 	pid, err := startProfileLocked(name)
 	if err != nil {
@@ -1581,8 +1695,10 @@ func killImage(image string) {
 }
 
 // killEngineLocked убивает фильтр и дожидается выгрузки WinDivert.
+// Возвращает true, только если процесс движка действительно завершился;
+// при неудаче активный профиль и core_state.json сохраняются.
 // Вызывать только с захваченным opMu.
-func killEngineLocked() {
+func killEngineLocked() bool {
 	mu.Lock()
 	cmd := engineCmd
 	engineCmd = nil
@@ -1601,11 +1717,16 @@ func killEngineLocked() {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	if isEngineRunning() {
+		logLine("killEngine: %s still running after kill", winwsImage)
+		return false
+	}
 
 	mu.Lock()
 	activeProfile = ""
 	mu.Unlock()
 	clearState()
+	return true
 }
 
 func killEngine() {
@@ -1672,7 +1793,9 @@ func launchProfile(batPath string) (*exec.Cmd, error) {
 func startProfileLocked(name string) (int, error) {
 	batPath := filepath.Join(profilesDir, name)
 
-	killEngineLocked()
+	if !killEngineLocked() {
+		return 0, fmt.Errorf("не удалось остановить предыдущий %s", winwsImage)
+	}
 	time.Sleep(150 * time.Millisecond)
 
 	cmd, err := launchProfile(batPath)
@@ -1735,6 +1858,11 @@ func validateProfileName(raw string) (string, error) {
 		return "", errors.New("недопустимое имя профиля")
 	}
 	if strings.ContainsAny(name, `:*?"<>|`) {
+		return "", errors.New("недопустимое имя профиля")
+	}
+	// cmd.exe воспринимает эти символы как служебные даже внутри аргумента
+	// без кавычек — запрещаем их в именах .bat.
+	if strings.ContainsAny(name, "&^%()!`\r\n\t") {
 		return "", errors.New("недопустимое имя профиля")
 	}
 	if !strings.EqualFold(filepath.Ext(name), ".bat") {
@@ -1929,15 +2057,23 @@ var serviceCatalog = map[string]customServiceTemplate{
 	},
 	"openai": {
 		Name:    "ChatGPT",
-		Domains: []string{"chatgpt.com", "openai.com"},
+		Domains: []string{"chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "auth.openai.com"},
 	},
 	"googlegemini": {
 		Name:    "Gemini",
-		Domains: []string{"gemini.google.com", "aistudio.google.com"},
+		Domains: []string{"gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com"},
 	},
 	"anthropic": {
 		Name:    "Claude",
-		Domains: []string{"claude.ai", "anthropic.com"},
+		Domains: []string{"claude.ai", "anthropic.com", "claudeusercontent.com"},
+	},
+	"perplexity": {
+		Name:    "Perplexity",
+		Domains: []string{"perplexity.ai", "www.perplexity.ai"},
+	},
+	"grok": {
+		Name:    "Grok / xAI",
+		Domains: []string{"grok.com", "x.ai", "api.x.ai"},
 	},
 }
 
@@ -2189,9 +2325,14 @@ func collectPorts(raw string, tcpExtra, udpExtra *[]string) {
 }
 
 func commentSafe(value string) string {
-	value = strings.ReplaceAll(value, "\r", " ")
-	value = strings.ReplaceAll(value, "\n", " ")
-	return strings.TrimSpace(value)
+	// В rem-строке .bat символы & | < > ^ % ( ) ! тоже опасны: cmd может
+	// выполнить часть комментария как команду. Заменяем их на пробелы.
+	replacer := strings.NewReplacer(
+		"\r", " ", "\n", " ",
+		"&", " ", "|", " ", "<", " ", ">", " ",
+		"^", " ", "%", " ", "(", " ", ")", " ", "!", " ",
+	)
+	return strings.Join(strings.Fields(replacer.Replace(value)), " ")
 }
 
 // buildCustomProfile создаёт custom_<slug>.bat и list-custom-<slug>.txt.
@@ -2272,6 +2413,9 @@ func buildCustomProfile(request customProfileRequest) (string, string, []string,
 	}
 
 	text = strings.ReplaceAll(text, "list-general.txt", listName)
+	// В custom-профиле отдельный список ИИ не нужен: правило AI TLS должно
+	// работать только с доменами выбранных пользователем сервисов.
+	text = strings.ReplaceAll(text, "list-ai.txt", listName)
 
 	lines := strings.Split(text, "\n")
 	for index, line := range lines {
@@ -2328,14 +2472,7 @@ func buildCustomProfile(request customProfileRequest) (string, string, []string,
 
 	content := normalizeProfileContent(text)
 	batPath := filepath.Join(profilesDir, batName)
-	tempPath := batPath + ".tmp"
-	if err := os.WriteFile(tempPath, []byte(content), 0o644); err != nil {
-		_ = os.Remove(tempPath)
-		_ = os.Remove(filepath.Join(listsDir, listName))
-		return "", "", nil, err
-	}
-	if err := os.Rename(tempPath, batPath); err != nil {
-		_ = os.Remove(tempPath)
+	if err := writeFileAtomic(batPath, []byte(content)); err != nil {
 		_ = os.Remove(filepath.Join(listsDir, listName))
 		return "", "", nil, err
 	}
@@ -2380,6 +2517,19 @@ func normalizeCheckURL(raw string) (string, error) {
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", errors.New("поддерживаются только http/https: " + raw)
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "", errors.New("локальные адреса проверять нельзя: " + raw)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return "", errors.New("внутренние адреса проверять нельзя: " + raw)
+		}
+	}
+	if parsed.User != nil {
+		return "", errors.New("URL с логином/паролем не поддерживается: " + raw)
 	}
 	parsed.Fragment = ""
 	return parsed.String(), nil
@@ -2542,6 +2692,7 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	running := isEngineRunning()
+	auto := snapshotAutotest()
 
 	mu.Lock()
 	profile := activeProfile
@@ -2549,6 +2700,10 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	if !running {
 		profile = ""
+	} else if auto.Running {
+		// Во время автоподбора реально работает тестируемый профиль,
+		// а не предыдущий активный.
+		profile = auto.Current
 	}
 
 	writeJSON(w, http.StatusOK, statusResponse{
@@ -2642,6 +2797,11 @@ func handleCreateCustom(w http.ResponseWriter, r *http.Request) {
 			message = "профиль создан, но bin\\" + winwsImage + " не найден"
 		default:
 			opMu.Lock()
+			if autotestRunning() {
+				opMu.Unlock()
+				message = "профиль создан, но идёт автоподбор профилей"
+				break
+			}
 			logLine("start requested (custom): %s", batName)
 			pid, startErr := startProfileLocked(batName)
 			opMu.Unlock()
@@ -2717,6 +2877,10 @@ func handleCheckServices(w http.ResponseWriter, r *http.Request) {
 	targets = append(targets, request.Domains...)
 	if len(targets) == 0 {
 		targets = append(targets, defaultCheckURLs...)
+	}
+	if len(targets) > maxCheckTargets {
+		writeError(w, http.StatusBadRequest, "слишком много адресов для проверки (максимум 64)")
+		return
 	}
 
 	type checkJob struct {
@@ -2814,6 +2978,11 @@ func handleStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	opMu.Lock()
+	if autotestRunning() {
+		opMu.Unlock()
+		writeError(w, http.StatusConflict, "идёт автоподбор профилей — дождитесь завершения")
+		return
+	}
 	logLine("start requested: %s", name)
 	pid, err := startProfileLocked(name)
 	opMu.Unlock()
@@ -2842,11 +3011,16 @@ func handleStop(w http.ResponseWriter, r *http.Request) {
 	}
 
 	opMu.Lock()
+	if autotestRunning() {
+		opMu.Unlock()
+		writeError(w, http.StatusConflict, "идёт автоподбор профилей — сначала остановите тест")
+		return
+	}
 	logLine("stop requested")
-	killEngineLocked()
+	stopped := killEngineLocked()
 	opMu.Unlock()
 
-	if isEngineRunning() {
+	if !stopped || isEngineRunning() {
 		writeError(w, http.StatusInternalServerError, winwsImage+" всё ещё работает")
 		return
 	}
@@ -2870,6 +3044,10 @@ func handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if strings.EqualFold(name, systemProfile) {
+		writeError(w, http.StatusForbidden, "системный профиль maintroll.bat изменять нельзя")
+		return
+	}
 	if strings.TrimSpace(request.Content) == "" {
 		writeError(w, http.StatusBadRequest, "содержимое профиля пустое")
 		return
@@ -2884,8 +3062,25 @@ func handleSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := filepath.Join(profilesDir, name)
-	tempPath := path + ".tmp"
-	if err := os.WriteFile(tempPath, []byte(content), 0o644); err != nil {
+	if existing, readErr := os.ReadFile(path); readErr == nil {
+		backupPath := path + ".bak"
+		if _, statErr := os.Stat(backupPath); os.IsNotExist(statErr) {
+			_ = os.WriteFile(backupPath, existing, 0o644)
+		}
+	}
+	temp, err := os.CreateTemp(profilesDir, name+".*.tmp")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось сохранить профиль: "+err.Error())
+		return
+	}
+	tempPath := temp.Name()
+	if _, err := temp.Write([]byte(content)); err != nil {
+		_ = temp.Close()
+		_ = os.Remove(tempPath)
+		writeError(w, http.StatusInternalServerError, "не удалось сохранить профиль: "+err.Error())
+		return
+	}
+	if err := temp.Close(); err != nil {
 		_ = os.Remove(tempPath)
 		writeError(w, http.StatusInternalServerError, "не удалось сохранить профиль: "+err.Error())
 		return
@@ -2933,14 +3128,17 @@ func handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 
 	opMu.Lock()
 	defer opMu.Unlock()
+	if autotestRunning() {
+		writeError(w, http.StatusConflict, "идёт автоподбор профилей — дождитесь завершения")
+		return
+	}
 
 	mu.Lock()
 	isActive := strings.EqualFold(activeProfile, name)
 	mu.Unlock()
 
 	if isActive {
-		killEngineLocked()
-		if isEngineRunning() {
+		if !killEngineLocked() || isEngineRunning() {
 			writeError(w, http.StatusInternalServerError, "не удалось остановить активный профиль перед удалением")
 			return
 		}
@@ -2951,6 +3149,14 @@ func handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = os.Remove(path + ".bak")
+	// Удаляем список, созданный вместе с custom-профилем (list-custom-<slug>.txt).
+	lowerName := strings.ToLower(name)
+	if strings.HasPrefix(lowerName, "custom_") && strings.HasSuffix(lowerName, ".bat") {
+		slug := strings.TrimSuffix(strings.TrimPrefix(lowerName, "custom_"), ".bat")
+		if slug != "" {
+			_ = os.Remove(filepath.Join(listsDir, "list-custom-"+slug+".txt"))
+		}
+	}
 	if err := setPinnedProfile(name, false); err != nil {
 		logLine("unpin deleted profile failed: %v", err)
 	}
@@ -3014,6 +3220,10 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
 		return
 	}
+	if !engineFound() {
+		writeError(w, http.StatusInternalServerError, "движок troll_obhodfot не найден")
+		return
+	}
 
 	current := currentSettings()
 	next := request.Settings
@@ -3037,6 +3247,10 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		target := strings.TrimSpace(request.AppPath)
 		if target == "" {
 			target = detectAppExe()
+		}
+		if strings.EqualFold(filepath.Base(target), "core.exe") {
+			writeError(w, http.StatusBadRequest, "для автозапуска нужен obhodfot.exe, а не core.exe")
+			return
 		}
 		if err := setAutostart(target); err != nil {
 			writeError(w, http.StatusInternalServerError, "автозапуск: "+err.Error())
@@ -3075,8 +3289,8 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v",
-		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection)
+	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v net_restart=%v",
+		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.AutoRestartNetwork)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
@@ -3202,6 +3416,155 @@ func handleAutotestCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---------------------------------------------------------------------------
+// Защита локального API и авто-перезапуск при смене сети
+// ---------------------------------------------------------------------------
+
+// localGuard не пускает в loopback-API браузерные страницы (CSRF/DNS
+// rebinding) и требует JSON для POST-запросов.
+func localGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		host := r.Host
+		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+			host = parsedHost
+		}
+		host = strings.Trim(strings.ToLower(host), "[]")
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			writeError(w, http.StatusForbidden, "forbidden host")
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			parsed, err := url.Parse(origin)
+			originHost := ""
+			if err == nil {
+				originHost = strings.ToLower(parsed.Hostname())
+			}
+			if originHost != "127.0.0.1" && originHost != "localhost" && originHost != "::1" {
+				writeError(w, http.StatusForbidden, "forbidden origin")
+				return
+			}
+		}
+		if r.Method == http.MethodPost &&
+			!strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+			writeError(w, http.StatusUnsupportedMediaType, "ожидается Content-Type: application/json")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func handleVersion(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "требуется GET")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"version":      coreVersion,
+		"engine_found": engineFound(),
+		"is_admin":     isAdmin(),
+	})
+}
+
+// networkSignature описывает активные (не loopback) интерфейсы: индекс,
+// MAC, флаги и адреса. Смена подписи = смена сети или пробуждение из сна.
+func networkSignature() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	parts := make([]string, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := iface.Addrs()
+		addrText := make([]string, 0, len(addrs))
+		for _, addr := range addrs {
+			addrText = append(addrText, addr.String())
+		}
+		sort.Strings(addrText)
+		parts = append(parts, fmt.Sprintf("%d|%s|%s|%s",
+			iface.Index, iface.HardwareAddr.String(), iface.Flags.String(),
+			strings.Join(addrText, ",")))
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ";")
+}
+
+func restartActiveForNetworkChange(reason string) {
+	if autotestRunning() || !isEngineRunning() {
+		// Перезапускаем только реально работающий обход.
+		return
+	}
+	opMu.Lock()
+	defer opMu.Unlock()
+	if autotestRunning() {
+		return
+	}
+	mu.Lock()
+	profile := activeProfile
+	mu.Unlock()
+	if profile == "" {
+		return
+	}
+	name, err := validateProfileName(profile)
+	if err != nil || !fileExists(filepath.Join(profilesDir, name)) {
+		return
+	}
+	logLine("network change (%s): restarting profile %s", reason, name)
+	pid, err := startProfileLocked(name)
+	if err != nil {
+		logLine("network restart failed: %v", err)
+		return
+	}
+	logLine("network restart: %s started (cmd pid %d)", name, pid)
+}
+
+// watchNetworkChanges следит за сменой сети и выходом из сна. Если обход был
+// активен и настройка auto_restart_network включена — перезапускает профиль.
+func watchNetworkChanges() {
+	lastSig := networkSignature()
+	lastWallMs := time.Now().UnixMilli()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for now := range ticker.C {
+		sig := networkSignature()
+		wallDelta := now.UnixMilli() - lastWallMs
+		resumed := wallDelta > 15_000
+		lastWallMs = now.UnixMilli()
+		changed := sig != lastSig
+		networkReturned := lastSig == "" && sig != ""
+		if !changed && !resumed {
+			continue
+		}
+		prevSig := lastSig
+		lastSig = sig
+		if sig == "" || (networkReturned && !resumed) {
+			// Сеть пропала — дождёмся появления адресов.
+			continue
+		}
+		reason := "network changed"
+		if resumed && !changed {
+			reason = "resume from sleep"
+		} else if resumed && changed {
+			reason = "network changed / resume"
+		}
+		if prevSig == sig && sig == "" {
+			continue
+		}
+		if !currentSettings().AutoRestartNetwork {
+			continue
+		}
+		if !isAdmin() {
+			continue
+		}
+		go restartActiveForNetworkChange(reason)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -3259,6 +3622,7 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/version", handleVersion)
 	mux.HandleFunc("/status", handleStatus)
 	mux.HandleFunc("/profiles", handleProfiles)
 	mux.HandleFunc("/profiles/save", handleSaveProfile)
@@ -3283,12 +3647,15 @@ func main() {
 	}
 
 	server := &http.Server{
-		Handler:           mux,
+		Handler:           localGuard(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+
+	// Авто-перезапуск обхода после смены сети или выхода из сна.
+	go watchNetworkChanges()
 
 	signalChannel := make(chan os.Signal, 1)
 	signal.Notify(signalChannel, os.Interrupt, syscall.SIGTERM)
