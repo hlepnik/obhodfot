@@ -876,7 +876,7 @@ class _HomeScreenState extends State<_HomeScreen>
   }
 
   void _maybeShowLanguageConfirm() {
-    if (!mounted || languageConfirmed) {
+    if (!mounted) {
       return;
     }
     unawaited(_showLanguageConfirmDialog());
