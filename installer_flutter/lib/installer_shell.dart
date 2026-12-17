@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'l10n.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -10,6 +11,8 @@ import 'widgets.dart';
 class InstallerShell extends StatelessWidget {
   const InstallerShell({
     super.key,
+    required this.language,
+    required this.onLanguageChanged,
     required this.versionLabel,
     required this.showProgress,
     required this.installDir,
@@ -31,12 +34,14 @@ class InstallerShell extends StatelessWidget {
     this.failed = false,
     this.error,
     this.warning,
-    this.launchLabel = 'ЗАПУСТИТЬ OBHODFOT',
+    this.launchLabel,
     this.onLaunch,
     this.onRetry,
     this.onOpenFolder,
   });
 
+  final InstallerLanguage language;
+  final ValueChanged<InstallerLanguage> onLanguageChanged;
   final String versionLabel;
   final bool showProgress;
 
@@ -60,7 +65,7 @@ class InstallerShell extends StatelessWidget {
   final bool failed;
   final String? error;
   final String? warning;
-  final String launchLabel;
+  final String? launchLabel;
   final VoidCallback? onLaunch;
   final VoidCallback? onRetry;
   final VoidCallback? onOpenFolder;
@@ -76,7 +81,12 @@ class InstallerShell extends StatelessWidget {
             color: kBg,
             child: Column(
               children: [
-                _TitleBar(onMinimize: onMinimize, onClose: onClose),
+                _TitleBar(
+                  language: language,
+                  onLanguageChanged: onLanguageChanged,
+                  onMinimize: onMinimize,
+                  onClose: onClose,
+                ),
                 Expanded(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -132,7 +142,12 @@ class InstallerShell extends StatelessWidget {
                                         failed: failed,
                                         error: error,
                                         warning: warning,
-                                        launchLabel: launchLabel,
+                                        launchLabel:
+                                            launchLabel ??
+                                            tr(
+                                              'ЗАПУСТИТЬ OBHODFOT',
+                                              'LAUNCH OBHODFOT',
+                                            ),
                                         onLaunch: onLaunch,
                                         onRetry: onRetry,
                                         onOpenFolder: onOpenFolder,
@@ -182,8 +197,15 @@ class InstallerShell extends StatelessWidget {
 // Заголовок окна
 // ---------------------------------------------------------------------------
 class _TitleBar extends StatelessWidget {
-  const _TitleBar({required this.onMinimize, required this.onClose});
+  const _TitleBar({
+    required this.language,
+    required this.onLanguageChanged,
+    required this.onMinimize,
+    required this.onClose,
+  });
 
+  final InstallerLanguage language;
+  final ValueChanged<InstallerLanguage> onLanguageChanged;
   final VoidCallback onMinimize;
   final VoidCallback onClose;
 
@@ -220,15 +242,20 @@ class _TitleBar extends StatelessWidget {
                   ),
                 ),
                 const Spacer(),
+                _LanguageSwitch(
+                  language: language,
+                  onChanged: onLanguageChanged,
+                ),
+                const SizedBox(width: 8),
                 WindowButton(
                   icon: 'minus',
-                  tooltip: 'Свернуть',
+                  tooltip: tr('Свернуть', 'Minimize'),
                   onTap: onMinimize,
                 ),
                 const SizedBox(width: 2),
                 WindowButton(
                   icon: 'close',
-                  tooltip: 'Закрыть',
+                  tooltip: tr('Закрыть', 'Close'),
                   onTap: onClose,
                   isClose: true,
                 ),
@@ -236,6 +263,86 @@ class _TitleBar extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _LanguageSwitch extends StatelessWidget {
+  const _LanguageSwitch({required this.language, required this.onChanged});
+
+  final InstallerLanguage language;
+  final ValueChanged<InstallerLanguage> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 28,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: kLine),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _LanguageOption(
+            label: 'EN',
+            selected: language == InstallerLanguage.en,
+            onTap: () => onChanged(InstallerLanguage.en),
+          ),
+          const SizedBox(width: 2),
+          _LanguageOption(
+            label: 'RU',
+            selected: language == InstallerLanguage.ru,
+            onTap: () => onChanged(InstallerLanguage.ru),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LanguageOption extends StatelessWidget {
+  const _LanguageOption({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          width: 34,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? kWhite : Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: selected ? kBg : kMutedDim,
+              fontFamily: kFontFamily,
+              fontSize: 9.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.5,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -317,7 +424,7 @@ class _SettingsView extends StatelessWidget {
                   iconBuilder: (color) =>
                       AppSvgIcon('folder', size: 14, color: color),
                   iconGap: 7,
-                  label: 'Обзор',
+                  label: tr('Обзор', 'Browse'),
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   textStyle: const TextStyle(
                     color: Color(0xFFE5E5E5),
@@ -340,14 +447,17 @@ class _SettingsView extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   ToggleRow(
-                    label: 'Ярлык на рабочем столе',
+                    label: tr('Ярлык на рабочем столе', 'Desktop shortcut'),
                     value: desktopShortcut,
                     onChanged: onDesktopChanged,
                     enabled: !busy,
                   ),
                   const SizedBox(width: 24),
                   ToggleRow(
-                    label: 'Исключение Windows Defender',
+                    label: tr(
+                      'Исключение Windows Defender',
+                      'Windows Defender exclusion',
+                    ),
                     value: defenderExclusion,
                     onChanged: onDefenderChanged,
                     enabled: !busy,
@@ -406,7 +516,7 @@ class _SettingsView extends StatelessWidget {
             tapScale: 0.94,
             iconBuilder: (color) => AppSvgIcon('play', size: 15, color: color),
             iconGap: 9,
-            label: 'УСТАНОВИТЬ',
+            label: tr('УСТАНОВИТЬ', 'INSTALL'),
             textStyle: const TextStyle(
               color: kBg,
               fontFamily: kFontFamily,
@@ -576,9 +686,9 @@ class _DoneView extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        const Text(
-          'Установка завершена',
-          style: TextStyle(
+        Text(
+          tr('Установка завершена', 'Installation complete'),
+          style: const TextStyle(
             color: Color(0xFFE8E8E8),
             fontFamily: kFontFamily,
             fontSize: 12.5,
@@ -650,9 +760,9 @@ class _ErrorView extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        const Text(
-          'Ошибка установки',
-          style: TextStyle(
+        Text(
+          tr('Ошибка установки', 'Installation failed'),
+          style: const TextStyle(
             color: kWhite,
             fontFamily: kFontFamily,
             fontSize: 13,
@@ -664,7 +774,11 @@ class _ErrorView extends StatelessWidget {
         SizedBox(
           width: 420,
           child: Text(
-            error ?? 'Не удалось установить obhodfot',
+            error ??
+                tr(
+                  'Не удалось установить obhodfot',
+                  'Could not install obhodfot',
+                ),
             textAlign: TextAlign.center,
             maxLines: 4,
             overflow: TextOverflow.ellipsis,
@@ -692,7 +806,7 @@ class _ErrorView extends StatelessWidget {
               hoverBorderColor: kWhite,
               hoverScale: 1.035,
               tapScale: 0.94,
-              label: 'ПОВТОРИТЬ',
+              label: tr('ПОВТОРИТЬ', 'RETRY'),
               textStyle: const TextStyle(
                 color: kBg,
                 fontFamily: kFontFamily,
@@ -715,7 +829,7 @@ class _ErrorView extends StatelessWidget {
                 hoverBorderColor: kLineHover,
                 hoverScale: 1.02,
                 tapScale: 0.95,
-                label: 'ОТКРЫТЬ ПАПКУ',
+                label: tr('ОТКРЫТЬ ПАПКУ', 'OPEN FOLDER'),
                 textStyle: const TextStyle(
                   color: kMuted,
                   fontFamily: kFontFamily,

@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:window_manager/window_manager.dart';
 
 import 'installer_engine.dart';
+import 'l10n.dart';
 import 'installer_shell.dart';
 import 'theme.dart';
 
@@ -72,7 +73,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
   late final Future<bool> _adminFuture;
   AppRelease? _release;
 
-  String _versionLabel = 'Проверка версии...';
+  String? _versionLabel;
   String _installDir = kDefaultInstallDir;
   bool _desktopShortcut = true;
   bool _defenderExclusion = true;
@@ -94,6 +95,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
 
   String? _formError;
   String? _formNote;
+  InstallerLanguage _language = InstallerLanguage.en;
 
   @override
   void initState() {
@@ -133,8 +135,8 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
       return release;
     } catch (e) {
       _engine.log('release load failed: $e');
-      const fallback = AppRelease(
-        version: 'Актуальная сборка',
+      final fallback = AppRelease(
+        version: tr('Актуальная сборка', 'Latest build'),
         source: 'main',
         url: kMainArchive,
       );
@@ -173,7 +175,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
           _busy = true;
           _showProgress = true;
           _progress = 0.01;
-          _status = 'Подготовка...';
+          _status = tr('Подготовка...', 'Preparing...');
           _formError = null;
           _formNote = null;
         });
@@ -191,13 +193,20 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
   bool _validateOptions() {
     final dir = _installDir.trim().replaceAll(RegExp(r'[\\/]+$'), '');
     if (dir.isEmpty) {
-      setState(() => _formError = 'Укажите папку установки');
+      setState(
+        () => _formError = tr(
+          'Укажите папку установки',
+          'Choose an install folder',
+        ),
+      );
       return false;
     }
     if (!p.isAbsolute(dir) || RegExp(r'^[a-zA-Z]:$').hasMatch(dir)) {
       setState(
-        () => _formError =
-            'Нужен абсолютный путь, например C:\\Program Files\\obhodfot',
+        () => _formError = tr(
+          'Нужен абсолютный путь, например C:\\Program Files\\obhodfot',
+          'Enter an absolute path, e.g. C:\\Program Files\\obhodfot',
+        ),
       );
       return false;
     }
@@ -227,7 +236,10 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
     setState(() {
       _busy = true;
       _waitingForElevated = true;
-      _formNote = 'Подтвердите запрос UAC в Windows';
+      _formNote = tr(
+        'Подтвердите запрос UAC в Windows',
+        'Confirm the UAC prompt in Windows',
+      );
     });
 
     ElevationResult result;
@@ -235,8 +247,11 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
       result = await _engine.launchElevated(options);
     } catch (e) {
       _engine.log('launchElevated failed: $e');
-      result = const ElevationResult(
-        error: 'Не удалось запросить права администратора',
+      result = ElevationResult(
+        error: tr(
+          'Не удалось запросить права администратора',
+          'Could not request administrator rights',
+        ),
       );
     }
     if (!mounted) return;
@@ -246,13 +261,21 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
         _busy = false;
         _waitingForElevated = false;
         _formNote = null;
-        _formError = result.error ?? 'Не удалось получить права администратора';
+        _formError =
+            result.error ??
+            tr(
+              'Не удалось получить права администратора',
+              'Administrator rights were not granted',
+            );
       });
       return;
     }
 
     setState(() {
-      _formNote = 'Установщик запущен с правами администратора';
+      _formNote = tr(
+        'Установщик запущен с правами администратора',
+        'Installer restarted as administrator',
+      );
     });
 
     try {
@@ -270,7 +293,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
       _busy = true;
       _showProgress = true;
       _progress = 0.01;
-      _status = 'Подготовка...';
+      _status = tr('Подготовка...', 'Preparing...');
       _done = false;
       _failed = false;
       _error = null;
@@ -298,7 +321,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
       if (!mounted) return;
       setState(() {
         _progress = 1;
-        _status = 'Установка завершена';
+        _status = tr('Установка завершена', 'Installation complete');
         _done = true;
         _failed = false;
         _busy = false;
@@ -317,7 +340,10 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
         _installedDir = options.installDir;
         _error = e is InstallerException
             ? e.message
-            : 'Не удалось установить obhodfot: $e';
+            : tr(
+                'Не удалось установить obhodfot: $e',
+                'Could not install obhodfot: $e',
+              );
       });
     }
   }
@@ -339,7 +365,10 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _error = 'Не удалось запустить obhodfot: $e';
+        _error = tr(
+          'Не удалось запустить obhodfot: $e',
+          'Could not launch obhodfot: $e',
+        );
         _failed = true;
         _done = false;
       });
@@ -362,7 +391,10 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
       setState(() {
         _formError = e is InstallerException
             ? e.message
-            : 'Не удалось открыть выбор папки';
+            : tr(
+                'Не удалось открыть выбор папки',
+                'Could not open the folder picker',
+              );
       });
     }
   }
@@ -389,6 +421,12 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
     await windowManager.destroy();
   }
 
+  void _setLanguage(InstallerLanguage language) {
+    if (_language == language) return;
+    installerLanguage = language;
+    setState(() => _language = language);
+  }
+
   @override
   Widget build(BuildContext context) {
     final canOpenFolder =
@@ -397,7 +435,10 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
     return Material(
       color: Colors.transparent,
       child: InstallerShell(
-        versionLabel: _versionLabel,
+        language: _language,
+        onLanguageChanged: _setLanguage,
+        versionLabel:
+            _versionLabel ?? tr('Проверка версии...', 'Checking version...'),
         showProgress: _showProgress,
         installDir: _installDir,
         desktopShortcut: _desktopShortcut,

@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'installer_shell.dart';
+import 'l10n.dart';
 import 'theme.dart';
 
 // Этот файл нужен только для дизайн-проверки: он рисует состояние окна
@@ -76,6 +77,8 @@ class _PreviewAppState extends State<_PreviewApp> {
   Widget _buildState() {
     final progress = widget.state != 'settings';
     return InstallerShell(
+      language: InstallerLanguage.en,
+      onLanguageChanged: (_) {},
       versionLabel: 'v1.0',
       showProgress: progress,
       installDir: r'C:\Program Files\obhodfot',

@@ -28,9 +28,27 @@ const (
 )
 
 var (
-	user32          = syscall.NewLazyDLL("user32.dll")
-	procMessageBoxW = user32.NewProc("MessageBoxW")
+	user32                       = syscall.NewLazyDLL("user32.dll")
+	procMessageBoxW              = user32.NewProc("MessageBoxW")
+	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
+	procGetUserDefaultUILanguage = kernel32.NewProc("GetUserDefaultUILanguage")
 )
+
+// isRussianUI определяет язык интерфейса Windows. Установщик сам по себе
+// всегда стартует на английском, но системные ошибки лаунчера показываем
+// на языке системы.
+func isRussianUI() bool {
+	lang, _, _ := procGetUserDefaultUILanguage.Call()
+	// LANG_RUSSIAN = 0x19; младшие 10 бит — primary language id.
+	return uint32(lang)&0x3ff == 0x19
+}
+
+func msg(ru, en string) string {
+	if isRussianUI() {
+		return ru
+	}
+	return en
+}
 
 func messageBox(text, title string, flags uintptr) {
 	t, _ := syscall.UTF16PtrFromString(text)
@@ -52,12 +70,20 @@ func main() {
 
 	dest, err := os.MkdirTemp("", tempPrefix)
 	if err != nil {
-		messageBox("Не удалось создать временную папку: "+err.Error(), "obhodfot setup", 0x10)
+		messageBox(
+			msg("Не удалось создать временную папку: ", "Could not create a temporary folder: ")+err.Error(),
+			"obhodfot setup",
+			0x10,
+		)
 		return
 	}
 
 	if err := extractZip(payload, dest); err != nil {
-		messageBox("Не удалось распаковать установщик: "+err.Error(), "obhodfot setup", 0x10)
+		messageBox(
+			msg("Не удалось распаковать установщик: ", "Could not extract the installer: ")+err.Error(),
+			"obhodfot setup",
+			0x10,
+		)
 		if !keepTemp {
 			_ = os.RemoveAll(dest)
 		}
@@ -66,7 +92,11 @@ func main() {
 
 	exe := filepath.Join(dest, appExeName)
 	if _, err := os.Stat(exe); err != nil {
-		messageBox("В пакете установщика нет "+appExeName, "obhodfot setup", 0x10)
+		messageBox(
+			msg("В пакете установщика нет ", "The installer package does not contain ")+appExeName,
+			"obhodfot setup",
+			0x10,
+		)
 		if !keepTemp {
 			_ = os.RemoveAll(dest)
 		}
@@ -76,7 +106,11 @@ func main() {
 	cmd := exec.Command(exe, os.Args[1:]...)
 	cmd.Dir = dest
 	if err := cmd.Start(); err != nil {
-		messageBox("Не удалось запустить установщик: "+err.Error(), "obhodfot setup", 0x10)
+		messageBox(
+			msg("Не удалось запустить установщик: ", "Could not start the installer: ")+err.Error(),
+			"obhodfot setup",
+			0x10,
+		)
 		if !keepTemp {
 			_ = os.RemoveAll(dest)
 		}

@@ -7,6 +7,8 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import 'l10n.dart';
+
 // ---------------------------------------------------------------------------
 // Константы проекта
 // ---------------------------------------------------------------------------
@@ -302,7 +304,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     if (local != null) {
       log('local payload: ${local.path}');
       return AppRelease(
-        version: 'Актуальная сборка',
+        version: tr('Актуальная сборка', 'Latest build'),
         source: 'local',
         url: local.uri.toString(),
         size: local.lengthSync(),
@@ -310,8 +312,8 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     }
 
     log('fallback archive: $kMainArchive');
-    return const AppRelease(
-      version: 'Актуальная сборка',
+    return AppRelease(
+      version: tr('Актуальная сборка', 'Latest build'),
       source: 'main',
       url: kMainArchive,
     );
@@ -338,7 +340,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 
   static String _versionLabel(String tag) {
     final value = tag.trim();
-    if (value.isEmpty) return 'Актуальная сборка';
+    if (value.isEmpty) return tr('Актуальная сборка', 'Latest build');
     return value.toLowerCase().startsWith('v') ? value : 'v$value';
   }
 
@@ -369,7 +371,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 Add-Type -AssemblyName System.Windows.Forms
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Выберите папку для установки obhodfot'
+$dialog.Description = __DESCRIPTION__
 $dialog.ShowNewFolderButton = $true
 $initial = __INITIAL__
 if ($initial -and (Test-Path -LiteralPath $initial)) {
@@ -379,7 +381,16 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   [Console]::Out.Write($dialog.SelectedPath)
 }
 '''
-            .replaceAll('__INITIAL__', escaped);
+            .replaceAll('__INITIAL__', escaped)
+            .replaceAll(
+              '__DESCRIPTION__',
+              _psQuote(
+                tr(
+                  'Выберите папку для установки obhodfot',
+                  'Select the obhodfot installation folder',
+                ),
+              ),
+            );
 
     try {
       final result = await _powershell(
@@ -390,7 +401,12 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       return value.isEmpty ? null : value;
     } catch (e) {
       log('folder picker failed: $e');
-      throw const InstallerException('Не удалось открыть выбор папки');
+      throw InstallerException(
+        tr(
+          'Не удалось открыть выбор папки',
+          'Could not open the folder picker',
+        ),
+      );
     }
   }
 
@@ -405,20 +421,32 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }) async {
     final installDir = _normalizeInstallDir(options.installDir);
     if (installDir == null) {
-      throw const InstallerException(
-        'Укажите корректный абсолютный путь для установки',
+      throw InstallerException(
+        tr(
+          'Укажите корректный абсолютный путь для установки',
+          'Enter a valid absolute installation path',
+        ),
       );
     }
 
     if (checkAdmin && !await isAdmin()) {
-      throw const InstallerException(
-        'Для установки нужны права администратора',
+      throw InstallerException(
+        tr(
+          'Для установки нужны права администратора',
+          'Administrator rights are required for installation',
+        ),
       );
     }
 
-    onProgress(0.02, 'Завершение старых процессов...');
+    onProgress(
+      0.02,
+      tr('Завершение старых процессов...', 'Stopping running processes...'),
+    );
     await _killOldProcesses();
-    onProgress(0.05, 'Проверка обновлений GitHub...');
+    onProgress(
+      0.05,
+      tr('Проверка обновлений GitHub...', 'Checking GitHub releases...'),
+    );
 
     final rel = release ?? await resolveRelease();
     final tempDir = await Directory.systemTemp.createTemp('obhodfot-setup-dl-');
@@ -430,15 +458,25 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (rel.source == 'local') {
         final uri = Uri.tryParse(rel.url ?? '');
         if (uri == null) {
-          throw const InstallerException('Локальная сборка не найдена');
+          throw InstallerException(
+            tr('Локальная сборка не найдена', 'Local build not found'),
+          );
         }
         archiveFile = File(uri.toFilePath());
         if (!await archiveFile.exists()) {
-          throw const InstallerException('Локальная сборка не найдена');
+          throw InstallerException(
+            tr('Локальная сборка не найдена', 'Local build not found'),
+          );
         }
-        onProgress(0.16, 'Подготовка локальной сборки...');
+        onProgress(
+          0.16,
+          tr('Подготовка локальной сборки...', 'Preparing local build...'),
+        );
       } else {
-        onProgress(0.08, 'Скачивание с GitHub...');
+        onProgress(
+          0.08,
+          tr('Скачивание с GitHub...', 'Downloading from GitHub...'),
+        );
         archiveFile = await _download(
           Uri.parse(rel.url!),
           tempDir,
@@ -457,12 +495,17 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         );
       }
 
-      onProgress(0.74, 'Распаковка файлов...');
+      onProgress(0.74, tr('Распаковка файлов...', 'Extracting files...'));
       final directory = Directory(installDir);
       try {
         await directory.create(recursive: true);
       } catch (e) {
-        throw InstallerException('Не удалось создать папку установки: $e');
+        throw InstallerException(
+          tr(
+            'Не удалось создать папку установки: $e',
+            'Could not create the install folder: $e',
+          ),
+        );
       }
 
       final extracted = await extractZip(
@@ -472,7 +515,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           final fraction = total > 0 ? done / total : 1.0;
           onProgress(
             0.74 + 0.12 * fraction.clamp(0.0, 1.0),
-            'Распаковка файлов...',
+            tr('Распаковка файлов...', 'Extracting files...'),
           );
         },
       );
@@ -486,19 +529,31 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       if (exeRelative == null) {
         if (rel.source == 'main') {
-          throw const InstallerException(
-            'В архиве ветки main пока нет obhodfot.exe. '
-            'Опубликуйте релиз со сборкой приложения.',
+          throw InstallerException(
+            tr(
+              'В архиве ветки main пока нет obhodfot.exe. '
+                  'Опубликуйте релиз со сборкой приложения.',
+              'The main branch archive does not contain obhodfot.exe yet. '
+                  'Publish a release with the app build.',
+            ),
           );
         }
-        throw const InstallerException(
-          'В загруженном архиве не найден obhodfot.exe',
+        throw InstallerException(
+          tr(
+            'В загруженном архиве не найден obhodfot.exe',
+            'obhodfot.exe was not found in the downloaded archive',
+          ),
         );
       }
 
       final exePath = p.joinAll([installDir, ...exeRelative.split('/')]);
       if (!await File(exePath).exists()) {
-        throw const InstallerException('Не удалось распаковать obhodfot.exe');
+        throw InstallerException(
+          tr(
+            'Не удалось распаковать obhodfot.exe',
+            'Could not extract obhodfot.exe',
+          ),
+        );
       }
 
       final warnings = <String>[];
@@ -510,43 +565,70 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         log('marker write failed: $e');
       }
 
-      onProgress(0.86, 'Установка деинсталлятора...');
+      await _saveUiLanguage();
+      onProgress(
+        0.86,
+        tr('Установка деинсталлятора...', 'Installing uninstaller...'),
+      );
       final uninstallerOk = await _installUninstaller(installDir);
       if (!uninstallerOk) {
-        warnings.add('Деинсталлятор не установлен');
+        warnings.add(
+          tr('Деинсталлятор не установлен', 'Uninstaller was not installed'),
+        );
       }
 
       if (options.defenderExclusion) {
-        onProgress(0.88, 'Исключение Windows Defender...');
+        onProgress(
+          0.88,
+          tr(
+            'Исключение Windows Defender...',
+            'Adding Windows Defender exclusion...',
+          ),
+        );
         final ok = await _addDefenderExclusion(installDir);
         if (!ok) {
-          warnings.add('Windows Defender: исключение не добавлено');
+          warnings.add(
+            tr(
+              'Windows Defender: исключение не добавлено',
+              'Windows Defender: exclusion was not added',
+            ),
+          );
         }
       } else {
-        onProgress(0.90, 'Подготовка...');
+        onProgress(0.90, tr('Подготовка...', 'Preparing...'));
       }
 
       if (options.desktopShortcut) {
-        onProgress(0.93, 'Настройка ярлыков...');
+        onProgress(0.93, tr('Настройка ярлыков...', 'Creating shortcuts...'));
         final ok = await _createDesktopShortcut(exePath, installDir);
         if (!ok) {
-          warnings.add('Ярлык на рабочем столе не создан');
+          warnings.add(
+            tr(
+              'Ярлык на рабочем столе не создан',
+              'Desktop shortcut was not created',
+            ),
+          );
         }
       } else {
-        onProgress(0.94, 'Подготовка...');
+        onProgress(0.94, tr('Подготовка...', 'Preparing...'));
       }
 
-      onProgress(0.97, 'Регистрация приложения...');
+      onProgress(
+        0.97,
+        tr('Регистрация приложения...', 'Registering the app...'),
+      );
       final registered = await _registerUninstall(
         installDir,
         exePath,
         rel.version,
       );
       if (!registered) {
-        warnings.add('Запись в реестр не добавлена');
+        warnings.add(
+          tr('Запись в реестр не добавлена', 'Registry entry was not added'),
+        );
       }
 
-      onProgress(1.0, 'Установка завершена');
+      onProgress(1.0, tr('Установка завершена', 'Installation complete'));
       log('installed: $exePath');
 
       return InstallOutcome(
@@ -689,7 +771,12 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
         if (expectedSha256 != null && expectedSha256.isNotEmpty) {
           final actual = await sha256File(file);
           if (actual.toLowerCase() != expectedSha256.toLowerCase()) {
-            throw InstallerException('Контрольная сумма архива не совпала');
+            throw InstallerException(
+              tr(
+                'Контрольная сумма архива не совпала',
+                'Archive checksum mismatch',
+              ),
+            );
           }
           log('sha256 ok: $actual');
         }
@@ -704,7 +791,12 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       }
     }
     if (lastError is InstallerException) throw lastError;
-    throw InstallerException('Не удалось скачать сборку: $lastError');
+    throw InstallerException(
+      tr(
+        'Не удалось скачать сборку: $lastError',
+        'Could not download the build: $lastError',
+      ),
+    );
   }
 
   static Future<String> sha256File(File file) async {
@@ -739,7 +831,10 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       );
       if (response.statusCode != HttpStatus.ok) {
         throw InstallerException(
-          'Сервер загрузки ответил ${response.statusCode}',
+          tr(
+            'Сервер загрузки ответил ${response.statusCode}',
+            'Download server returned ${response.statusCode}',
+          ),
         );
       }
 
@@ -765,10 +860,14 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       sink = null;
 
       if (received == 0) {
-        throw const InstallerException('GitHub вернул пустой архив');
+        throw InstallerException(
+          tr('GitHub вернул пустой архив', 'GitHub returned an empty archive'),
+        );
       }
       if (reportedLength > 0 && received < reportedLength) {
-        throw const InstallerException('Загрузка архива прервалась');
+        throw InstallerException(
+          tr('Загрузка архива прервалась', 'Archive download was interrupted'),
+        );
       }
 
       onProgress(received, total);
@@ -781,21 +880,34 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
         if (await file.exists()) await file.delete();
       } catch (_) {}
       if (e is InstallerException) rethrow;
-      throw InstallerException('Не удалось скачать сборку: $e');
+      throw InstallerException(
+        tr('Не удалось скачать сборку: $e', 'Could not download the build: $e'),
+      );
     } finally {
       client.close(force: true);
     }
   }
 
-  static String formatMegabytes(int bytes) =>
-      (bytes / (1024 * 1024)).toStringAsFixed(1).replaceAll('.', ',');
+  static String formatMegabytes(int bytes) {
+    final text = (bytes / (1024 * 1024)).toStringAsFixed(1);
+    return installerLanguage == InstallerLanguage.ru
+        ? text.replaceAll('.', ',')
+        : text;
+  }
 
   static String _downloadStatus(int received, int? total) {
     if (total != null && total > 0) {
-      return 'Скачивание с GitHub '
-          '(${formatMegabytes(received)} / ${formatMegabytes(total)} МБ)...';
+      return tr(
+        'Скачивание с GitHub '
+            '(${formatMegabytes(received)} / ${formatMegabytes(total)} МБ)...',
+        'Downloading from GitHub '
+            '(${formatMegabytes(received)} / ${formatMegabytes(total)} MB)...',
+      );
     }
-    return 'Скачивание с GitHub (${formatMegabytes(received)} МБ)...';
+    return tr(
+      'Скачивание с GitHub (${formatMegabytes(received)} МБ)...',
+      'Downloading from GitHub (${formatMegabytes(received)} MB)...',
+    );
   }
 
   static String? _normalizeInstallDir(String input) {
@@ -873,8 +985,12 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       } on FileSystemException catch (e) {
         log('extract failed $relative: $e');
         throw InstallerException(
-          'Файл занят другим процессом: $relative. '
-          'Закройте obhodfot и повторите установку.',
+          tr(
+            'Файл занят другим процессом: $relative. '
+                'Закройте obhodfot и повторите установку.',
+            'The file is in use by another process: $relative. '
+                'Close obhodfot and retry the installation.',
+          ),
         );
       }
       entry.clear();
@@ -948,7 +1064,10 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       if (await temp.exists()) await temp.delete();
     } catch (_) {}
     throw lastError ??
-        FileSystemException('Не удалось записать файл', target.path);
+        FileSystemException(
+          tr('Не удалось записать файл', 'Could not write the file'),
+          target.path,
+        );
   }
 
   static bool _sameBytes(Uint8List a, Uint8List b) {
@@ -1297,8 +1416,11 @@ try {
         final error = result.stderr.toString().trim();
         return ElevationResult(
           error: error.isEmpty
-              ? 'Запрос UAC отклонён'
-              : 'Не удалось запустить установщик с правами администратора',
+              ? tr('Запрос UAC отклонён', 'UAC prompt was declined')
+              : tr(
+                  'Не удалось запустить установщик с правами администратора',
+                  'Could not start the installer as administrator',
+                ),
         );
       }
 
@@ -1313,22 +1435,66 @@ try {
       try {
         await File(requestPath).delete();
       } catch (_) {}
-      return const ElevationResult(
-        error: 'Не удалось получить PID установщика',
+      return ElevationResult(
+        error: tr(
+          'Не удалось получить PID установщика',
+          'Could not get the installer PID',
+        ),
       );
     } on TimeoutException {
       try {
         await File(requestPath).delete();
       } catch (_) {}
-      return const ElevationResult(error: 'Время ожидания UAC истекло');
+      return ElevationResult(
+        error: tr('Время ожидания UAC истекло', 'UAC prompt timed out'),
+      );
     } catch (e) {
       log('elevation error: $e');
       try {
         await File(requestPath).delete();
       } catch (_) {}
-      return const ElevationResult(
-        error: 'Не удалось запросить права администратора',
+      return ElevationResult(
+        error: tr(
+          'Не удалось запросить права администратора',
+          'Could not request administrator rights',
+        ),
       );
+    }
+  }
+
+  Future<void> _saveUiLanguage() async {
+    try {
+      final base =
+          Platform.environment['LOCALAPPDATA'] ??
+          Platform.environment['APPDATA'];
+      if (base == null || base.isEmpty) {
+        return;
+      }
+      final dir = Directory(p.join(base, 'obhodfot'));
+      final file = File(p.join(dir.path, 'ui.json'));
+      final code = installerLanguage == InstallerLanguage.ru ? 'ru' : 'en';
+      var confirmed = false;
+      if (await file.exists()) {
+        try {
+          final decoded = jsonDecode(await file.readAsString());
+          if (decoded is Map && decoded['language'] == code) {
+            confirmed = decoded['language_confirmed'] == true;
+          }
+        } catch (_) {}
+      }
+      await dir.create(recursive: true);
+      final temp = File('${file.path}.tmp');
+      await temp.writeAsString(
+        jsonEncode({'language': code, 'language_confirmed': confirmed}),
+        flush: true,
+      );
+      if (await file.exists()) {
+        await file.delete();
+      }
+      await temp.rename(file.path);
+      log('ui language saved: $code confirmed=$confirmed');
+    } catch (e) {
+      log('ui language save failed: $e');
     }
   }
 

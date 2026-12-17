@@ -10,6 +10,8 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:tray_manager/legacy.dart' as tray;
 import 'package:window_manager/window_manager.dart';
 
+import 'l10n.dart';
+
 // ---------------------------------------------------------------------------
 // Палитра
 // ---------------------------------------------------------------------------
@@ -36,6 +38,7 @@ const String _appRepo = 'hlepnik/obhodfot';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await loadUiPrefs();
   await windowManager.ensureInitialized();
 
   const windowOptions = WindowOptions(
@@ -69,18 +72,23 @@ class ObhodApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'obhodfot',
-      debugShowCheckedModeBanner: false,
-      themeMode: ThemeMode.dark,
-      theme: _buildTheme(),
-      scrollBehavior: const SpringScrollBehavior(),
-      builder: (context, child) => MediaQuery.withClampedTextScaling(
-        minScaleFactor: 1,
-        maxScaleFactor: 1,
-        child: _WindowFrame(child: child ?? const SizedBox.shrink()),
-      ),
-      home: const _HomeScreen(),
+    return ValueListenableBuilder<AppLanguage>(
+      valueListenable: appLanguage,
+      builder: (context, language, child) {
+        return MaterialApp(
+          title: 'obhodfot',
+          debugShowCheckedModeBanner: false,
+          themeMode: ThemeMode.dark,
+          theme: _buildTheme(),
+          scrollBehavior: const SpringScrollBehavior(),
+          builder: (context, child) => MediaQuery.withClampedTextScaling(
+            minScaleFactor: 1,
+            maxScaleFactor: 1,
+            child: _WindowFrame(child: child ?? const SizedBox.shrink()),
+          ),
+          home: const _HomeScreen(),
+        );
+      },
     );
   }
 }
@@ -480,7 +488,10 @@ class _CoreApi {
       '/start',
       body: <String, dynamic>{'profile': profile},
     );
-    return _errorOf(response, 'core.exe не отвечает');
+    return _errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
   }
 
   Future<String?> stop({Duration timeout = _timeout}) async {
@@ -490,7 +501,10 @@ class _CoreApi {
       body: const <String, dynamic>{},
       timeout: timeout,
     );
-    return _errorOf(response, 'core.exe не отвечает');
+    return _errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
   }
 
   Future<void> shutdown() async {
@@ -512,7 +526,10 @@ class _CoreApi {
       '/profiles/save',
       body: <String, dynamic>{'name': name, 'content': content},
     );
-    return _errorOf(response, 'core.exe не отвечает');
+    return _errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
   }
 
   Future<String?> deleteProfile(String name) async {
@@ -521,7 +538,10 @@ class _CoreApi {
       '/profiles/delete',
       body: <String, dynamic>{'name': name},
     );
-    return _errorOf(response, 'core.exe не отвечает');
+    return _errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
   }
 
   Future<Map<String, dynamic>?> createCustomProfile({
@@ -555,7 +575,10 @@ class _CoreApi {
       '/profiles/toggle-pin',
       body: <String, dynamic>{'name': name},
     );
-    return _errorOf(response, 'core.exe не отвечает');
+    return _errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
   }
 
   Future<Map<String, dynamic>?> settings() {
@@ -672,6 +695,7 @@ class _HomeScreenState extends State<_HomeScreen>
 
   // Защита от спама модальных окон и повторных запусков процессов.
   bool _isDialogOpen = false;
+  bool _languageDialogOpen = false;
   bool _isEditorOpen = false;
   bool _importing = false;
   bool _settingsSaving = false;
@@ -700,7 +724,10 @@ class _HomeScreenState extends State<_HomeScreen>
   bool _booting = true;
   bool _diagFailed = false;
   double _progress = 0.08;
-  String _status = 'Проверка системы: Windows...';
+  String _status = t(
+    'Проверка системы: Windows...',
+    'Checking system: Windows...',
+  );
   int? _ping;
   bool _networkOk = true;
   bool _pingBusy = false;
@@ -733,6 +760,12 @@ class _HomeScreenState extends State<_HomeScreen>
     super.initState();
     _osVersion = Platform.operatingSystemVersion;
     windowManager.addListener(this);
+    appLanguage.addListener(_onLanguageChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _maybeShowLanguageConfirm();
+      }
+    });
     _runDiagnostics();
     unawaited(_bootstrapBackend());
     unawaited(_initTray());
@@ -747,6 +780,7 @@ class _HomeScreenState extends State<_HomeScreen>
   void dispose() {
     _statusTimer?.cancel();
     _autoTestTimer?.cancel();
+    appLanguage.removeListener(_onLanguageChanged);
     windowManager.removeListener(this);
     if (_trayReady) {
       tray.trayManager.removeListener(this);
@@ -754,6 +788,117 @@ class _HomeScreenState extends State<_HomeScreen>
     }
     _closeApi();
     super.dispose();
+  }
+
+  void _onLanguageChanged() {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _operationStatus = null;
+      _settingsNote = null;
+      _autoTestMessage = null;
+      _autoTestError = null;
+      _updateError = null;
+      _status = _relocalizeStatus(_status);
+      _backendError = _relocalizeKnownError(_backendError);
+    });
+    _profilesDialogSetState?.call(() {});
+    unawaited(_updateTrayMenu());
+  }
+
+  String _relocalizeStatus(String value) {
+    final sysRu = 'Проверка системы: $_osLabel...';
+    final sysEn = 'Checking system: $_osLabel...';
+    if (value.startsWith('Проверка системы:') ||
+        value.startsWith('Checking system:')) {
+      return t(sysRu, sysEn);
+    }
+    const netRu = 'Проверка сети...';
+    const netEn = 'Checking network...';
+    if (matchesTr(value, netRu, netEn)) {
+      return t(netRu, netEn);
+    }
+    final ping = _ping;
+    final pingRu = 'Сеть доступна • Пинг: $ping мс';
+    final pingEn = 'Network available • Ping: $ping ms';
+    if (ping != null &&
+        (value == 'Сеть доступна • Пинг: $ping мс' ||
+            value == 'Network available • Ping: $ping ms')) {
+      return t(pingRu, pingEn);
+    }
+    const offRu = 'Нет подключения к сети';
+    const offEn = 'No network connection';
+    if (matchesTr(value, offRu, offEn)) {
+      return t(offRu, offEn);
+    }
+    return value;
+  }
+
+  String? _relocalizeKnownError(String? value) {
+    if (value == null) {
+      return null;
+    }
+    const engineRu = 'Движок troll_obhodfot не найден';
+    const engineEn = 'troll_obhodfot engine not found';
+    if (matchesTr(value, engineRu, engineEn)) {
+      return t(engineRu, engineEn);
+    }
+    const missingRu =
+        'core.exe не найден. Запустите core.exe от имени администратора';
+    const missingEn = 'core.exe not found. Run core.exe as administrator';
+    if (matchesTr(value, missingRu, missingEn)) {
+      return t(missingRu, missingEn);
+    }
+    const noReplyRu =
+        'core.exe не отвечает. Запустите core.exe от имени администратора';
+    const noReplyEn =
+        'core.exe is not responding. Run core.exe as administrator';
+    if (matchesTr(value, noReplyRu, noReplyEn)) {
+      return t(noReplyRu, noReplyEn);
+    }
+    const adminRu = 'Запустите core.exe от имени администратора';
+    const adminEn = 'Run core.exe as administrator';
+    if (matchesTr(value, adminRu, adminEn)) {
+      return t(adminRu, adminEn);
+    }
+    const noProfileRu = 'Профиль не выбран';
+    const noProfileEn = 'No profile selected';
+    if (matchesTr(value, noProfileRu, noProfileEn)) {
+      return t(noProfileRu, noProfileEn);
+    }
+    const readBatRu = 'Не удалось прочитать выбранный .bat';
+    const readBatEn = 'Could not read the selected .bat';
+    if (matchesTr(value, readBatRu, readBatEn)) {
+      return t(readBatRu, readBatEn);
+    }
+    return value;
+  }
+
+  void _maybeShowLanguageConfirm() {
+    if (!mounted || languageConfirmed) {
+      return;
+    }
+    unawaited(_showLanguageConfirmDialog());
+  }
+
+  Future<void> _showLanguageConfirmDialog() async {
+    if (_languageDialogOpen) {
+      return;
+    }
+    _languageDialogOpen = true;
+    _isDialogOpen = true;
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) =>
+            const PopScope(canPop: false, child: _LanguageConfirmDialog()),
+      );
+    } finally {
+      _languageDialogOpen = false;
+      _isDialogOpen = false;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -773,27 +918,40 @@ class _HomeScreenState extends State<_HomeScreen>
   String get _statusLine {
     if (_isAutoTesting) {
       if (_autoTestCurrent != null) {
-        return 'Тест: $_autoTestCurrent ($_autoTestDone/$_autoTestTotal)...';
+        return t(
+          'Тест: $_autoTestCurrent ($_autoTestDone/$_autoTestTotal)...',
+          'Testing: $_autoTestCurrent ($_autoTestDone/$_autoTestTotal)...',
+        );
       }
-      return _autoTestMessage ?? 'Автоподбор профилей...';
+      return _autoTestMessage ??
+          t('Автоподбор профилей...', 'Auto-selecting profiles...');
     }
     if (_operationStatus != null) {
       return _operationStatus!;
     }
     if (_busy) {
-      return 'Подключение к core.exe...';
+      return t('Подключение к core.exe...', 'Connecting to core.exe...');
     }
     if (_backendError != null) {
       return _backendError!;
     }
     if (!_backendReady) {
-      return 'Запустите core.exe от имени администратора';
+      return t(
+        'Запустите core.exe от имени администратора',
+        'Run core.exe as administrator',
+      );
     }
     if (!_isAdmin) {
-      return 'Запустите core.exe от имени администратора';
+      return t(
+        'Запустите core.exe от имени администратора',
+        'Run core.exe as administrator',
+      );
     }
-    return '${_active ? 'Включено' : 'Отключено'} • '
-        '${_active ? (_activeProfile ?? _selectedFile) : _selectedFile}';
+    return t(
+      '${_active ? 'Включено' : 'Отключено'} • '
+          '${_active ? (_activeProfile ?? _selectedFile) : _selectedFile}',
+      '${_active ? 'Enabled' : 'Disabled'} • ${_active ? (_activeProfile ?? _selectedFile) : _selectedFile}',
+    );
   }
 
   String _friendlyError(String error) {
@@ -802,7 +960,10 @@ class _HomeScreenState extends State<_HomeScreen>
         lower.contains('access is denied') ||
         lower.contains('отказано в доступе') ||
         lower.contains('elevat')) {
-      return 'Запустите core.exe от имени администратора';
+      return t(
+        'Запустите core.exe от имени администратора',
+        'Run core.exe as administrator',
+      );
     }
     return error;
   }
@@ -833,8 +994,15 @@ class _HomeScreenState extends State<_HomeScreen>
     }
 
     if (!engine) {
-      _backendError = 'Движок troll_obhodfot не найден';
-    } else if (_backendError == 'Движок troll_obhodfot не найден') {
+      _backendError = t(
+        'Движок troll_obhodfot не найден',
+        'troll_obhodfot engine not found',
+      );
+    } else if (matchesTr(
+      _backendError,
+      'Движок troll_obhodfot не найден',
+      'troll_obhodfot engine not found',
+    )) {
       _backendError = null;
     }
 
@@ -895,7 +1063,7 @@ class _HomeScreenState extends State<_HomeScreen>
     if (!_busy && mounted) {
       setState(() {
         _backendError = null;
-        _operationStatus = 'Запуск core.exe...';
+        _operationStatus = t('Запуск core.exe...', 'Starting core.exe...');
       });
     }
 
@@ -905,7 +1073,10 @@ class _HomeScreenState extends State<_HomeScreen>
         if (mounted) {
           setState(() {
             _backendReady = false;
-            _backendError = 'core.exe не найден. Запустите core.exe от имени администратора';
+            _backendError = t(
+              'core.exe не найден. Запустите core.exe от имени администратора',
+              'core.exe not found. Run core.exe as administrator',
+            );
           });
         }
         return false;
@@ -916,7 +1087,10 @@ class _HomeScreenState extends State<_HomeScreen>
         if (mounted) {
           setState(() {
             _backendReady = false;
-            _backendError = 'Запустите core.exe от имени администратора';
+            _backendError = t(
+              'Запустите core.exe от имени администратора',
+              'Run core.exe as administrator',
+            );
           });
         }
         return false;
@@ -941,7 +1115,10 @@ class _HomeScreenState extends State<_HomeScreen>
       if (mounted) {
         setState(() {
           _backendReady = false;
-          _backendError = 'Запустите core.exe от имени администратора';
+          _backendError = t(
+            'Запустите core.exe от имени администратора',
+            'Run core.exe as administrator',
+          );
         });
       }
       return false;
@@ -1050,7 +1227,10 @@ class _HomeScreenState extends State<_HomeScreen>
             _backendReady = false;
             _active = false;
             _activeProfile = null;
-            _backendError = 'core.exe не отвечает. Запустите core.exe от имени администратора';
+            _backendError = t(
+              'core.exe не отвечает. Запустите core.exe от имени администратора',
+              'core.exe is not responding. Run core.exe as administrator',
+            );
           });
         }
         return;
@@ -1058,8 +1238,11 @@ class _HomeScreenState extends State<_HomeScreen>
       setState(() {
         _backendReady = true;
         _applyStatus(status);
-        if (_backendError ==
-            'core.exe не отвечает. Запустите core.exe от имени администратора') {
+        if (matchesTr(
+          _backendError,
+          'core.exe не отвечает. Запустите core.exe от имени администратора',
+          'core.exe is not responding. Run core.exe as administrator',
+        )) {
           _backendError = null;
         }
       });
@@ -1129,7 +1312,10 @@ class _HomeScreenState extends State<_HomeScreen>
     if (!mounted) {
       return false;
     }
-    final error = _api.errorOf(response, 'core.exe не отвечает');
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
     if (error != null) {
       setState(() => _settingsNote = _friendlyError(error));
       return false;
@@ -1149,7 +1335,7 @@ class _HomeScreenState extends State<_HomeScreen>
     setState(() {
       _settingsNote = warningText.isNotEmpty
           ? warningText
-          : (okNote ?? 'Настройки сохранены');
+          : (okNote ?? t('Настройки сохранены', 'Settings saved'));
     });
     unawaited(_updateTrayMenu());
     return true;
@@ -1185,7 +1371,10 @@ class _HomeScreenState extends State<_HomeScreen>
         revert();
         if (mounted) {
           setState(() {
-            _settingsNote = 'core.exe не отвечает — настройка не сохранена';
+            _settingsNote = t(
+              'core.exe не отвечает — настройка не сохранена',
+              'core.exe is not responding — setting was not saved',
+            );
           });
         }
         _profilesDialogSetState?.call(() {});
@@ -1193,15 +1382,24 @@ class _HomeScreenState extends State<_HomeScreen>
       }
 
       final labels = <String, String>{
-        'autostart': 'Автозапуск с Windows',
-        'bypass': 'Запуск обхода при входе',
-        'tray': 'Сворачивание в трей',
-        'dns': 'Защита DNS (1.1.1.1 / DoH)',
-        'network': 'Перезапуск обхода при смене сети',
+        'autostart': t('Автозапуск с Windows', 'Launch with Windows'),
+        'bypass': t('Запуск обхода при входе', 'Start bypass on sign-in'),
+        'tray': t('Сворачивание в трей', 'Minimize to tray'),
+        'dns': t(
+          'Защита DNS (1.1.1.1 / DoH)',
+          'DNS protection (1.1.1.1 / DoH)',
+        ),
+        'network': t(
+          'Перезапуск обхода при смене сети',
+          'Restart bypass on network change',
+        ),
       };
-      final label = labels[key] ?? 'Настройка';
+      final label = labels[key] ?? t('Настройка', 'Setting');
       final ok = await _pushSettings(
-        okNote: '$label: ${value ? 'включено' : 'выключено'}',
+        okNote: t(
+          '$label: ${value ? 'включено' : 'выключено'}',
+          '$label: ${value ? 'enabled' : 'disabled'}',
+        ),
       );
       if (!ok) {
         revert();
@@ -1253,7 +1451,7 @@ class _HomeScreenState extends State<_HomeScreen>
     if (mounted) {
       setState(() {
         _busy = true;
-        _operationStatus = 'Автозапуск обхода...';
+        _operationStatus = t('Автозапуск обхода...', 'Auto-starting bypass...');
       });
     }
     try {
@@ -1307,7 +1505,7 @@ class _HomeScreenState extends State<_HomeScreen>
         profileItems.add(
           tray.MenuItem(
             key: 'profile:none',
-            label: 'Профили не найдены',
+            label: t('Профили не найдены', 'No profiles found'),
             disabled: true,
           ),
         );
@@ -1317,24 +1515,26 @@ class _HomeScreenState extends State<_HomeScreen>
           items: <tray.MenuItem>[
             tray.MenuItem(
               key: 'open',
-              label: 'Открыть obhodfot',
+              label: t('Открыть obhodfot', 'Open obhodfot'),
               onClick: (_) => unawaited(_showFromTray()),
             ),
             tray.MenuItem.separator(),
             tray.MenuItem.submenu(
               key: 'profiles',
-              label: 'Профиль',
+              label: t('Профиль', 'Profile'),
               submenu: tray.Menu(items: profileItems),
             ),
             tray.MenuItem(
               key: 'toggle',
-              label: _active ? 'Выключить обход' : 'Включить обход',
+              label: _active
+                  ? t('Выключить обход', 'Disable bypass')
+                  : t('Включить обход', 'Enable bypass'),
               onClick: (_) => unawaited(_toggleRunning()),
             ),
             tray.MenuItem.separator(),
             tray.MenuItem(
               key: 'exit',
-              label: 'Выход',
+              label: t('Выход', 'Exit'),
               onClick: (_) => unawaited(_exitApp()),
             ),
           ],
@@ -1363,15 +1563,18 @@ class _HomeScreenState extends State<_HomeScreen>
     }
     setState(() {
       _busy = true;
-      _operationStatus = 'Переключение на $file...';
+      _operationStatus = t('Переключение на $file...', 'Switching to $file...');
     });
     try {
       final ok = await _startProfile(file);
       if (ok && mounted) {
-        setState(() => _operationStatus = 'Профиль: $file');
+        setState(
+          () => _operationStatus = t('Профиль: $file', 'Profile: $file'),
+        );
         unawaited(
           Future<void>.delayed(const Duration(seconds: 2), () {
-            if (mounted && _operationStatus == 'Профиль: $file') {
+            if (mounted &&
+                _operationStatus == t('Профиль: $file', 'Profile: $file')) {
               setState(() => _operationStatus = null);
             }
           }),
@@ -1433,7 +1636,9 @@ class _HomeScreenState extends State<_HomeScreen>
   Future<bool> _startProfile(String file) async {
     if (file.isEmpty) {
       if (mounted) {
-        setState(() => _backendError = 'Профиль не выбран');
+        setState(
+          () => _backendError = t('Профиль не выбран', 'No profile selected'),
+        );
       }
       return false;
     }
@@ -1442,7 +1647,10 @@ class _HomeScreenState extends State<_HomeScreen>
     if (!ready) {
       if (mounted) {
         setState(() {
-          _backendError ??= 'Запустите core.exe от имени администратора';
+          _backendError ??= t(
+            'Запустите core.exe от имени администратора',
+            'Run core.exe as administrator',
+          );
         });
       }
       return false;
@@ -1527,7 +1735,7 @@ class _HomeScreenState extends State<_HomeScreen>
 
     setState(() {
       _busy = true;
-      _operationStatus = 'Переключение профиля...';
+      _operationStatus = t('Переключение профиля...', 'Switching profile...');
     });
     try {
       await _startProfile(file);
@@ -1554,7 +1762,10 @@ class _HomeScreenState extends State<_HomeScreen>
     if (!ready) {
       if (mounted) {
         setState(() {
-          _backendError ??= 'Запустите core.exe от имени администратора';
+          _backendError ??= t(
+            'Запустите core.exe от имени администратора',
+            'Run core.exe as administrator',
+          );
         });
       }
       return;
@@ -1563,7 +1774,7 @@ class _HomeScreenState extends State<_HomeScreen>
     if (!_active || _activeProfile != file) {
       setState(() {
         _busy = true;
-        _operationStatus = 'Запуск $file...';
+        _operationStatus = t('Запуск $file...', 'Starting $file...');
       });
       bool ok = false;
       try {
@@ -1604,7 +1815,10 @@ class _HomeScreenState extends State<_HomeScreen>
       if (!ready) {
         if (mounted) {
           setState(() {
-            _backendError ??= 'Запустите core.exe от имени администратора';
+            _backendError ??= t(
+              'Запустите core.exe от имени администратора',
+              'Run core.exe as administrator',
+            );
           });
         }
         return;
@@ -1619,13 +1833,19 @@ class _HomeScreenState extends State<_HomeScreen>
         _autoTestBest = null;
         _autoTestBestLatency = null;
         _autoTestApplied = false;
-        _autoTestMessage = 'Запуск автоподбора...';
+        _autoTestMessage = t(
+          'Запуск автоподбора...',
+          'Starting auto-selection...',
+        );
         _autoTestError = null;
       });
       _profilesDialogSetState?.call(() {});
 
       final response = await _api.autotestStart();
-      final error = _api.errorOf(response, 'core.exe не отвечает');
+      final error = _api.errorOf(
+        response,
+        t('core.exe не отвечает', 'core.exe is not responding'),
+      );
       if (error != null) {
         if (!mounted) {
           return;
@@ -1665,7 +1885,10 @@ class _HomeScreenState extends State<_HomeScreen>
         _autoTestTimer = null;
         setState(() {
           _isAutoTesting = false;
-          _autoTestError = 'core.exe не отвечает';
+          _autoTestError = t(
+            'core.exe не отвечает',
+            'core.exe is not responding',
+          );
           _autoTestMessage = null;
         });
         _profilesDialogSetState?.call(() {});
@@ -1740,10 +1963,15 @@ class _HomeScreenState extends State<_HomeScreen>
     final note =
         _autoTestMessage ??
         (_autoTestBest != null
-            ? 'Лучший: $_autoTestBest'
-                  '${_autoTestBestLatency != null ? ' ($_autoTestBestLatency мс)' : ''}'
-            : 'Автоподбор завершён');
-    final appliedNote = _autoTestApplied ? 'Автоприменён • $note' : note;
+            ? t(
+                'Лучший: $_autoTestBest'
+                    '${_autoTestBestLatency != null ? ' ($_autoTestBestLatency мс)' : ''}',
+                'Best: $_autoTestBest${_autoTestBestLatency != null ? ' ($_autoTestBestLatency ms)' : ''}',
+              )
+            : t('Автоподбор завершён', 'Auto-selection complete'));
+    final appliedNote = _autoTestApplied
+        ? t('Автоприменён • $note', 'Auto-applied • $note')
+        : note;
     setState(() => _operationStatus = appliedNote);
     _profilesDialogSetState?.call(() {});
     unawaited(
@@ -1759,7 +1987,12 @@ class _HomeScreenState extends State<_HomeScreen>
     if (!_isAutoTesting) {
       return;
     }
-    setState(() => _autoTestMessage = 'Остановка автоподбора...');
+    setState(
+      () => _autoTestMessage = t(
+        'Остановка автоподбора...',
+        'Stopping auto-selection...',
+      ),
+    );
     _profilesDialogSetState?.call(() {});
     await _api.autotestCancel();
   }
@@ -1771,12 +2004,18 @@ class _HomeScreenState extends State<_HomeScreen>
   Future<String> _updateLists() async {
     final ready = await _ensureBackend();
     if (!ready) {
-      return 'core.exe не отвечает';
+      return t('core.exe не отвечает', 'core.exe is not responding');
     }
     final response = await _api.updateLists();
-    final error = _api.errorOf(response, 'core.exe не отвечает');
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
     if (error != null) {
-      final text = 'Ошибка: ${_friendlyError(error)}';
+      final text = t(
+        'Ошибка: ${_friendlyError(error)}',
+        'Error: ${_friendlyError(error)}',
+      );
       if (mounted) {
         setState(() => _settingsNote = text);
       }
@@ -1786,8 +2025,10 @@ class _HomeScreenState extends State<_HomeScreen>
     final added = (response?['added'] as num?)?.toInt() ?? 0;
     final total = (response?['total'] as num?)?.toInt() ?? 0;
     final excluded = (response?['excluded_added'] as num?)?.toInt() ?? 0;
-    final text =
-        'Проверено $checked • добавлено $added • всего $total • исключений +$excluded';
+    final text = t(
+      'Проверено $checked • добавлено $added • всего $total • исключений +$excluded',
+      'Checked $checked • added $added • total $total • exclusions +$excluded',
+    );
     if (mounted) {
       setState(() => _settingsNote = text);
     }
@@ -1797,12 +2038,18 @@ class _HomeScreenState extends State<_HomeScreen>
   Future<String> _optimizePresets() async {
     final ready = await _ensureBackend();
     if (!ready) {
-      return 'core.exe не отвечает';
+      return t('core.exe не отвечает', 'core.exe is not responding');
     }
     final response = await _api.optimizePresets();
-    final error = _api.errorOf(response, 'core.exe не отвечает');
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
     if (error != null) {
-      final text = 'Ошибка: ${_friendlyError(error)}';
+      final text = t(
+        'Ошибка: ${_friendlyError(error)}',
+        'Error: ${_friendlyError(error)}',
+      );
       if (mounted) {
         setState(() => _settingsNote = text);
       }
@@ -1812,8 +2059,10 @@ class _HomeScreenState extends State<_HomeScreen>
     final patchedRaw = response?['patched_profiles'];
     final patched = patchedRaw is List ? patchedRaw.length : 0;
     final added = (response?['general_added'] as num?)?.toInt() ?? 0;
-    final text =
-        'Пресеты: ИИ-домены +$added • проверено $profiles .bat • исправлено $patched';
+    final text = t(
+      'Пресеты: ИИ-домены +$added • проверено $profiles .bat • исправлено $patched',
+      'Presets: AI domains +$added • checked $profiles .bat • patched $patched',
+    );
     if (mounted) {
       setState(() => _settingsNote = text);
     }
@@ -1903,7 +2152,12 @@ class _HomeScreenState extends State<_HomeScreen>
         content = utf8.decode(bytes, allowMalformed: true);
       } catch (_) {
         if (mounted) {
-          setState(() => _backendError = 'Не удалось прочитать выбранный .bat');
+          setState(
+            () => _backendError = t(
+              'Не удалось прочитать выбранный .bat',
+              'Could not read the selected .bat',
+            ),
+          );
         }
         return;
       }
@@ -2026,7 +2280,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       _booting = true;
       _diagFailed = false;
       _progress = 0.08;
-      _status = 'Проверка системы: $_osLabel...';
+      _status = t(
+        'Проверка системы: $_osLabel...',
+        'Checking system: $_osLabel...',
+      );
     });
 
     // Шаг 1 — совместимость ОС.
@@ -2038,7 +2295,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     // Шаг 2 — реальный тест сети и замер пинга.
     setState(() {
       _progress = 0.45;
-      _status = 'Проверка сети...';
+      _status = t('Проверка сети...', 'Checking network...');
     });
     final ping = await _probeSocket();
     if (!mounted) {
@@ -2050,7 +2307,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         _ping = ping;
         _networkOk = true;
         _progress = 1;
-        _status = 'Сеть доступна • Пинг: $ping мс';
+        _status = t(
+          'Сеть доступна • Пинг: $ping мс',
+          'Network available • Ping: $ping ms',
+        );
       });
       await Future<void>.delayed(const Duration(milliseconds: 300));
       if (!mounted) {
@@ -2067,7 +2327,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         _networkOk = false;
         _progress = 0.7;
         _diagFailed = true;
-        _status = 'Нет подключения к сети';
+        _status = t('Нет подключения к сети', 'No network connection');
       });
     }
   }
@@ -2169,8 +2429,14 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       setState(() {
         _updateDownloading = false;
         _updateError = error is FormatException
-            ? 'В релизе нет установщика — скачайте вручную'
-            : 'Не удалось скачать обновление';
+            ? t(
+                'В релизе нет установщика — скачайте вручную',
+                'This release has no installer — download it manually',
+              )
+            : t(
+                'Не удалось скачать обновление',
+                'Could not download the update',
+              );
       });
     }
   }
@@ -2180,7 +2446,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (file == null || !await file.exists()) {
       if (mounted) {
         setState(() {
-          _updateError = 'Установщик не найден — скачайте заново';
+          _updateError = t(
+            'Установщик не найден — скачайте заново',
+            'Installer not found — download it again',
+          );
         });
       }
       return;
@@ -2210,7 +2479,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
       setState(() {
         _updateInstalling = false;
-        _updateError = 'Не удалось запустить установщик';
+        _updateError = t(
+          'Не удалось запустить установщик',
+          'Could not launch the installer',
+        );
       });
     }
   }
@@ -2221,7 +2493,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   String _formatMegabytes(int bytes) {
     final mb = bytes / (1024 * 1024);
-    return '${mb.toStringAsFixed(1).replaceAll('.', ',')} МБ';
+    return t(
+      '${mb.toStringAsFixed(1).replaceAll('.', ',')} МБ',
+      '${mb.toStringAsFixed(1)} MB',
+    );
   }
 
   Widget _buildUpdateStrip() {
@@ -2241,19 +2516,34 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       final percent = total != null && total > 0
           ? (_updateReceived * 100 / total).clamp(0, 100).toDouble()
           : null;
-      title = 'Скачивается обновление ${info.latest}…';
+      title = t(
+        'Скачивается обновление ${info.latest}…',
+        'Downloading update ${info.latest}…',
+      );
       subtitle = total != null && total > 0
-          ? '${_formatMegabytes(_updateReceived)} из ${_formatMegabytes(total)}'
-                '${percent != null ? ' • ${percent.toStringAsFixed(0)}%' : ''}'
+          ? t(
+              '${_formatMegabytes(_updateReceived)} из ${_formatMegabytes(total)}'
+                  '${percent != null ? ' • ${percent.toStringAsFixed(0)}%' : ''}',
+              '${_formatMegabytes(_updateReceived)} of ${_formatMegabytes(total)}${percent != null ? ' • ${percent.toStringAsFixed(0)}%' : ''}',
+            )
           : _formatMegabytes(_updateReceived);
       accent = const Color(0xFF60A5FA);
     } else if (ready) {
-      title = 'Обновление ${info.latest} готово';
-      subtitle = 'Установите сейчас — приложение закроется автоматически';
+      title = t(
+        'Обновление ${info.latest} готово',
+        'Update ${info.latest} is ready',
+      );
+      subtitle = t(
+        'Установите сейчас — приложение закроется автоматически',
+        'Install now — the app will close automatically',
+      );
       accent = const Color(0xFF22C55E);
     } else if (failed) {
       title = _updateError!;
-      subtitle = 'Можно повторить или скачать вручную с GitHub';
+      subtitle = t(
+        'Можно повторить или скачать вручную с GitHub',
+        'Retry or download manually from GitHub',
+      );
       accent = const Color(0xFFEAB308);
     } else {
       return const SizedBox.shrink();
@@ -2336,7 +2626,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               const SizedBox(width: 8),
               if (ready) ...[
                 SpringButton(
-                  label: _updateInstalling ? 'Запуск...' : 'Установить',
+                  label: _updateInstalling
+                      ? t('Запуск...', 'Starting...')
+                      : t('Установить', 'Install'),
                   height: 30,
                   width: 102,
                   radius: 9,
@@ -2357,7 +2649,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 const SizedBox(width: 6),
               ] else if (failed) ...[
                 SpringButton(
-                  label: 'Повторить',
+                  label: t('Повторить', 'Retry'),
                   height: 30,
                   width: 96,
                   radius: 9,
@@ -2376,7 +2668,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 const SizedBox(width: 6),
               ],
               SpringButton(
-                label: 'Позже',
+                label: t('Позже', 'Later'),
                 height: 30,
                 width: 68,
                 radius: 9,
@@ -2420,7 +2712,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     setState(() {
       _busy = true;
       _backendError = null;
-      _operationStatus = _active ? 'Остановка обхода...' : 'Запуск обхода...';
+      _operationStatus = _active
+          ? t('Остановка обхода...', 'Stopping bypass...')
+          : t('Запуск обхода...', 'Starting bypass...');
     });
 
     try {
@@ -2485,7 +2779,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (!ready) {
         if (mounted) {
           setState(() {
-            _backendError ??= 'Запустите core.exe от имени администратора';
+            _backendError ??= t(
+              'Запустите core.exe от имени администратора',
+              'Run core.exe as administrator',
+            );
           });
         }
         return;
@@ -2607,7 +2904,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (!ready) {
         if (mounted) {
           setState(() {
-            _backendError ??= 'Запустите core.exe от имени администратора';
+            _backendError ??= t(
+              'Запустите core.exe от имени администратора',
+              'Run core.exe as administrator',
+            );
           });
         }
         return;
@@ -2689,7 +2989,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   Future<String?> _createCustomProfile(_CreateRequest request) async {
     final ready = await _ensureBackend();
     if (!ready) {
-      return 'core.exe не отвечает';
+      return t('core.exe не отвечает', 'core.exe is not responding');
     }
 
     final response = await _api.createCustomProfile(
@@ -2701,7 +3001,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       pin: request.pin,
       startNow: request.startNow,
     );
-    final error = _api.errorOf(response, 'core.exe не отвечает');
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
     if (error != null) {
       final text = _friendlyError(error);
       if (mounted) {
@@ -2759,7 +3062,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                           crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
                             SpringButton(
-                              label: 'ПРОФИЛИ',
+                              label: t('ПРОФИЛИ', 'PROFILES'),
                               iconBuilder: (color) =>
                                   AppSvgIcon('folder', size: 19, color: color),
                               iconGap: 9,
@@ -2777,7 +3080,9 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                             ),
                             const SizedBox(width: 20),
                             SpringButton(
-                              label: _active ? 'ОСТАНОВИТЬ' : 'ЗАПУСТИТЬ',
+                              label: _active
+                                  ? t('ОСТАНОВИТЬ', 'STOP')
+                                  : t('ЗАПУСТИТЬ', 'START'),
                               iconBuilder: (color) => AppSvgIcon(
                                 _active ? 'stop' : 'play',
                                 size: 22,
@@ -2809,7 +3114,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                             ),
                             const SizedBox(width: 20),
                             SpringButton(
-                              label: 'СОЗДАТЬ',
+                              label: t('СОЗДАТЬ', 'CREATE'),
                               iconBuilder: (color) =>
                                   AppSvgIcon('add', size: 19, color: color),
                               iconGap: 9,
@@ -2917,7 +3222,7 @@ Future<T?> _showSpringDialogOn<T>(
     return await showGeneralDialog<T>(
       context: context,
       barrierDismissible: true,
-      barrierLabel: 'Закрыть',
+      barrierLabel: t('Закрыть', 'Close'),
       barrierColor: Colors.transparent,
       transitionDuration: const Duration(milliseconds: 260),
       pageBuilder: (dialogContext, animation, secondaryAnimation) {
@@ -3037,12 +3342,15 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
     final latency = (result['latency_ms'] as num?)?.toInt() ?? 0;
     final error = result['error'];
     if (error is String && error.trim().isNotEmpty) {
-      return '✕ нет связи';
+      return t('✕ нет связи', '✕ no connection');
     }
     if (passed == 0) {
       return '✕ 0/$total';
     }
-    return '✓ $passed/$total • $latency мс';
+    return t(
+      '✓ $passed/$total • $latency мс',
+      '✓ $passed/$total • $latency ms',
+    );
   }
 
   @override
@@ -3071,9 +3379,9 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
             children: [
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'ПРОФИЛИ',
+                      t('ПРОФИЛИ', 'PROFILES'),
                       style: TextStyle(
                         color: _muted,
                         fontSize: 11,
@@ -3098,10 +3406,10 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxHeight: 210),
                   child: profiles.isEmpty
-                      ? const Padding(
+                      ? Padding(
                           padding: EdgeInsets.symmetric(vertical: 24),
                           child: Text(
-                            'Профили не найдены',
+                            t('Профили не найдены', 'No profiles found'),
                             textAlign: TextAlign.center,
                             style: TextStyle(color: _muted, fontSize: 12),
                           ),
@@ -3166,12 +3474,21 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                     children: [
                       Text(
                         widget.autoError != null
-                            ? 'Ошибка: ${widget.autoError}'
+                            ? t(
+                                'Ошибка: ${widget.autoError}',
+                                'Error: ${widget.autoError}',
+                              )
                             : (widget.autoMessage ??
                                   (widget.autoBest != null
-                                      ? 'Лучший: ${widget.autoBest}'
-                                            '${widget.autoBestLatency != null ? ' (${widget.autoBestLatency} мс)' : ''}'
-                                      : 'Автоподбор...')),
+                                      ? t(
+                                          'Лучший: ${widget.autoBest}'
+                                              '${widget.autoBestLatency != null ? ' (${widget.autoBestLatency} мс)' : ''}',
+                                          'Best: ${widget.autoBest}${widget.autoBestLatency != null ? ' (${widget.autoBestLatency} ms)' : ''}',
+                                        )
+                                      : t(
+                                          'Автоподбор...',
+                                          'Auto-selecting...',
+                                        ))),
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
@@ -3214,8 +3531,8 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                   Expanded(
                     child: SpringButton(
                       label: widget.autoTesting
-                          ? 'Остановить тест'
-                          : 'Автоподбор',
+                          ? t('Остановить тест', 'Stop test')
+                          : t('Автоподбор', 'Auto-select'),
                       iconBuilder: (color) => AppSvgIcon(
                         widget.autoTesting ? 'stop' : 'refresh',
                         size: 16,
@@ -3239,7 +3556,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: SpringButton(
-                      label: 'Загрузить .bat',
+                      label: t('Загрузить .bat', 'Upload .bat'),
                       iconBuilder: (color) =>
                           AppSvgIcon('folder', size: 16, color: color),
                       iconGap: 8,
@@ -3259,7 +3576,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
               ),
               const SizedBox(height: 8),
               SpringButton(
-                label: 'Закрыть',
+                label: t('Закрыть', 'Close'),
                 height: 44,
                 radius: 14,
                 hoverRadius: 18,
@@ -3349,7 +3666,9 @@ class _ProfileRow extends StatelessWidget {
                 if (isTesting || resultLine != null) ...[
                   const SizedBox(height: 2),
                   Text(
-                    isTesting ? 'Тест: $file...' : (resultLine ?? ''),
+                    isTesting
+                        ? t('Тест: $file...', 'Testing: $file...')
+                        : (resultLine ?? ''),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -3361,7 +3680,7 @@ class _ProfileRow extends StatelessWidget {
                 ] else if (isActive || isBest) ...[
                   const SizedBox(height: 2),
                   Text(
-                    isBest ? 'ЛУЧШИЙ' : 'АКТИВЕН',
+                    isBest ? t('ЛУЧШИЙ', 'BEST') : t('АКТИВЕН', 'ACTIVE'),
                     style: TextStyle(
                       color: isBest ? _white : _muted,
                       fontSize: 9,
@@ -3419,7 +3738,7 @@ class _ProfileRow extends StatelessWidget {
           if (onEdit != null) ...[
             const SizedBox(width: 8),
             SpringButton(
-              label: 'Код',
+              label: t('Код', 'Code'),
               onTap: onEdit,
               width: 44,
               height: 26,
@@ -3642,7 +3961,7 @@ class _CodeDialogState extends State<_CodeDialog> {
                   children: [
                     Expanded(
                       child: SpringButton(
-                        label: 'Отмена',
+                        label: t('Отмена', 'Cancel'),
                         height: 44,
                         radius: 14,
                         hoverRadius: 18,
@@ -3663,7 +3982,9 @@ class _CodeDialogState extends State<_CodeDialog> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: SpringButton(
-                        label: _saving ? 'Сохранение...' : 'Сохранить',
+                        label: _saving
+                            ? t('Сохранение...', 'Saving...')
+                            : t('Сохранить', 'Save'),
                         height: 44,
                         radius: 14,
                         hoverRadius: 18,
@@ -3732,7 +4053,7 @@ class _SettingsDialog extends StatefulWidget {
 class _SettingsDialogState extends State<_SettingsDialog> {
   final SpringScrollController _scrollController = SpringScrollController();
   String? _note;
-  String _basesLabel = 'Обновить базы';
+  bool _basesUpdated = false;
   bool _listsBusy = false;
   bool _optimizeBusy = false;
 
@@ -3765,16 +4086,15 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     }
     setState(() {
       _listsBusy = true;
-      _basesLabel = 'Обновление...';
     });
     final text = await widget.onUpdateLists();
     if (!mounted) {
       return;
     }
-    final failed = text.toLowerCase().startsWith('ошибка');
+    final failed = isErrorText(text);
     setState(() {
       _listsBusy = false;
-      _basesLabel = failed ? 'Обновить базы' : 'Базы обновлены';
+      _basesUpdated = !failed;
       _note = text;
     });
   }
@@ -3785,25 +4105,36 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     }
     setState(() {
       _optimizeBusy = true;
-      _note = 'Оптимизация пресетов...';
+      _note = t('Оптимизация пресетов...', 'Optimizing presets...');
     });
     final text = await widget.onOptimize();
     if (!mounted) {
       return;
     }
-    final failed = text.toLowerCase().startsWith('ошибка');
+    final failed = isErrorText(text);
     setState(() {
       _optimizeBusy = false;
       _note = text;
       if (failed) {
-        _basesLabel = 'Обновить базы';
+        _basesUpdated = false;
       }
     });
   }
 
+  Future<void> _setLanguage(AppLanguage language) async {
+    if (appLanguage.value == language) {
+      return;
+    }
+    setState(() => _note = null);
+    await setAppLanguage(language);
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final note = _note ?? widget.note;
+    final note = _note;
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -3822,8 +4153,8 @@ class _SettingsDialogState extends State<_SettingsDialog> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  'НАСТРОЙКИ',
+                Text(
+                  t('НАСТРОЙКИ', 'SETTINGS'),
                   style: TextStyle(
                     color: _muted,
                     fontSize: 11,
@@ -3832,42 +4163,81 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   ),
                 ),
                 const SizedBox(height: 8),
+                SizedBox(
+                  height: 50,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          t('Язык интерфейса', 'Interface language'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFFEDEDED),
+                            fontSize: 12.5,
+                            letterSpacing: 0.2,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      _LanguageSwitch(
+                        language: appLanguage.value,
+                        onChanged: (value) => unawaited(_setLanguage(value)),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(height: 1, color: _line),
                 _SettingsToggle(
-                  label: 'Автозапуск с Windows',
+                  label: t('Автозапуск с Windows', 'Launch with Windows'),
                   value: widget.autoStart,
                   onChanged: widget.onAutoStartChanged,
                 ),
                 Container(height: 1, color: _line),
                 _SettingsToggle(
-                  label: 'Сразу запускать обход при открытии',
+                  label: t(
+                    'Сразу запускать обход при открытии',
+                    'Start bypass immediately on launch',
+                  ),
                   value: widget.runOnOpen,
                   onChanged: widget.onRunOnOpenChanged,
                 ),
                 Container(height: 1, color: _line),
                 _SettingsToggle(
-                  label: 'Сворачивать в трей вместо закрытия',
+                  label: t(
+                    'Сворачивать в трей вместо закрытия',
+                    'Minimize to tray instead of closing',
+                  ),
                   value: widget.minimizeToTray,
                   onChanged: widget.onMinimizeToTrayChanged,
                 ),
                 Container(height: 1, color: _line),
                 _SettingsToggle(
-                  label: 'Защита DNS (1.1.1.1 + DoH)',
+                  label: t(
+                    'Защита DNS (1.1.1.1 + DoH)',
+                    'DNS protection (1.1.1.1 + DoH)',
+                  ),
                   value: widget.dnsProtection,
                   onChanged: widget.onDnsProtectionChanged,
                 ),
                 Container(height: 1, color: _line),
                 _SettingsToggle(
-                  label: 'Перезапуск при смене сети / выходе из сна',
+                  label: t(
+                    'Перезапуск при смене сети / выходе из сна',
+                    'Restart on network change / wake from sleep',
+                  ),
                   value: widget.autoRestartNetwork,
                   onChanged: widget.onAutoRestartNetworkChanged,
                 ),
                 const SizedBox(height: 14),
                 SpringButton(
-                  label: _basesLabel,
+                  label: _listsBusy
+                      ? t('Обновление...', 'Updating...')
+                      : (_basesUpdated
+                            ? t('Базы обновлены', 'Lists updated')
+                            : t('Обновить базы', 'Update lists')),
                   iconBuilder: (color) => AppSvgIcon(
-                    _basesLabel == 'Базы обновлены'
-                        ? 'shield_check'
-                        : 'refresh',
+                    _basesUpdated ? 'shield_check' : 'refresh',
                     size: 16,
                     color: color,
                   ),
@@ -3888,8 +4258,8 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 const SizedBox(height: 8),
                 SpringButton(
                   label: _optimizeBusy
-                      ? 'Оптимизация...'
-                      : 'Оптимизировать ИИ и игры',
+                      ? t('Оптимизация...', 'Optimizing...')
+                      : t('Оптимизировать ИИ и игры', 'Optimize AI and games'),
                   iconBuilder: (color) =>
                       AppSvgIcon('shield_check', size: 16, color: color),
                   iconGap: 8,
@@ -3929,7 +4299,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 ],
                 const SizedBox(height: 8),
                 SpringButton(
-                  label: 'Закрыть',
+                  label: t('Закрыть', 'Close'),
                   height: 44,
                   radius: 14,
                   hoverRadius: 18,
@@ -3946,6 +4316,193 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LanguageSwitch extends StatelessWidget {
+  const _LanguageSwitch({required this.language, required this.onChanged});
+
+  final AppLanguage language;
+  final ValueChanged<AppLanguage> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 28,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _line),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _LanguageOption(
+            label: 'EN',
+            selected: language == AppLanguage.en,
+            onTap: () => onChanged(AppLanguage.en),
+          ),
+          const SizedBox(width: 2),
+          _LanguageOption(
+            label: 'RU',
+            selected: language == AppLanguage.ru,
+            onTap: () => onChanged(AppLanguage.ru),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LanguageOption extends StatelessWidget {
+  const _LanguageOption({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOutCubic,
+          width: 34,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: selected ? _white : Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: selected ? _bg : _mutedDim,
+              fontSize: 9.5,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.5,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LanguageConfirmDialog extends StatefulWidget {
+  const _LanguageConfirmDialog();
+
+  @override
+  State<_LanguageConfirmDialog> createState() => _LanguageConfirmDialogState();
+}
+
+class _LanguageConfirmDialogState extends State<_LanguageConfirmDialog> {
+  AppLanguage _selected = appLanguage.value;
+  bool _saving = false;
+
+  String _l(String ru, String en) => _selected == AppLanguage.ru ? ru : en;
+
+  Future<void> _confirm() async {
+    if (_saving) {
+      return;
+    }
+    setState(() => _saving = true);
+    await confirmAppLanguage(_selected);
+    if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Padding(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                _l('Подтвердите язык', 'Confirm language'),
+                style: const TextStyle(
+                  color: _white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _l(
+                  'Выберите язык интерфейса. Его можно изменить позже в настройках.',
+                  'Choose the interface language. You can change it later in Settings.',
+                ),
+                style: const TextStyle(
+                  color: _muted,
+                  fontSize: 11.5,
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: _OverviewFilterButton(
+                      label: 'English',
+                      selected: _selected == AppLanguage.en,
+                      onTap: () => setState(() => _selected = AppLanguage.en),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _OverviewFilterButton(
+                      label: 'Русский',
+                      selected: _selected == AppLanguage.ru,
+                      onTap: () => setState(() => _selected = AppLanguage.ru),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              SpringButton(
+                label: _l('Продолжить', 'Continue'),
+                height: 44,
+                radius: 14,
+                hoverRadius: 18,
+                background: _white,
+                hoverBackground: const Color(0xFFEDEDED),
+                borderColor: _white,
+                hoverBorderColor: _white,
+                onTap: _saving ? null : () => unawaited(_confirm()),
+                textStyle: const TextStyle(
+                  color: _bg,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.5,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -4178,6 +4735,20 @@ class _ServiceEntry {
   /// Конкретные адреса для проверки. Если пусто — используются [domains].
   final List<String> checks;
   final String ports;
+
+  /// Отображаемое имя с учётом выбранного языка интерфейса.
+  String get displayName {
+    switch (slug) {
+      case 'roblox':
+        return t(name, 'Roblox (Voice)');
+      case 'fortnite':
+        return t(name, 'Fortnite (EOS and EAC)');
+      case 'rust':
+        return t(name, 'Rust (Servers and EAC)');
+      default:
+        return name;
+    }
+  }
 
   /// Проверяем все ключевые узлы сервиса, а не только главную страницу:
   /// так сразу видно, что, например, сайт открывается, а CDN или API — нет.
@@ -4633,7 +5204,7 @@ class _ServiceChecker {
 
   static String _shortError(Object error) {
     if (error is TimeoutException) {
-      return 'таймаут';
+      return t('таймаут', 'timeout');
     }
     if (error is SocketException) {
       final detailed = error.osError?.message ?? error.message;
@@ -4891,9 +5462,9 @@ class _CreateDialogState extends State<_CreateDialog> {
             children: [
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'СОЗДАТЬ ПРОФИЛЬ',
+                      t('СОЗДАТЬ ПРОФИЛЬ', 'CREATE PROFILE'),
                       style: TextStyle(
                         color: _muted,
                         fontSize: 11,
@@ -4906,7 +5477,10 @@ class _CreateDialogState extends State<_CreateDialog> {
                     Padding(
                       padding: const EdgeInsets.only(right: 8),
                       child: Text(
-                        '${_selected.length} выбрано',
+                        t(
+                          '${_selected.length} выбрано',
+                          '${_selected.length} selected',
+                        ),
                         style: const TextStyle(
                           color: _mutedDim,
                           fontSize: 10,
@@ -4925,13 +5499,13 @@ class _CreateDialogState extends State<_CreateDialog> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const _DialogLabel('Быстрый пресет'),
+                      _DialogLabel(t('Быстрый пресет', 'Quick preset')),
                       Align(
                         alignment: Alignment.centerLeft,
                         child: SpringButton(
                           label: _aiGamesPreset
-                              ? '✓ ИИ + Игры (РФ)'
-                              : 'ИИ + Игры (РФ)',
+                              ? t('✓ ИИ + Игры (РФ)', '✓ AI + Games (RU)')
+                              : t('ИИ + Игры (РФ)', 'AI + Games (RU)'),
                           iconBuilder: (color) => AppSvgIcon(
                             'shield_check',
                             size: 15,
@@ -4959,13 +5533,18 @@ class _CreateDialogState extends State<_CreateDialog> {
                         ),
                       ),
                       const SizedBox(height: 12),
-                      const _DialogLabel('Название'),
+                      _DialogLabel(t('Название', 'Name')),
                       _AppTextField(
                         controller: _nameController,
-                        hint: 'например, Rust + Discord',
+                        hint: t(
+                          'например, Rust + Discord',
+                          'e.g. Rust + Discord',
+                        ),
                       ),
                       const SizedBox(height: 10),
-                      const _DialogLabel('Приложение (.exe)'),
+                      _DialogLabel(
+                        t('Приложение (.exe)', 'Application (.exe)'),
+                      ),
                       Row(
                         children: [
                           Expanded(
@@ -4977,7 +5556,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                           ),
                           const SizedBox(width: 8),
                           SpringButton(
-                            label: 'Обзор',
+                            label: t('Обзор', 'Browse'),
                             iconBuilder: (color) =>
                                 AppSvgIcon('folder', size: 16, color: color),
                             iconGap: 6,
@@ -5000,8 +5579,8 @@ class _CreateDialogState extends State<_CreateDialog> {
                       const SizedBox(height: 10),
                       Row(
                         children: [
-                          const Text(
-                            'Режим:',
+                          Text(
+                            t('Режим:', 'Mode:'),
                             style: TextStyle(
                               color: _muted,
                               fontSize: 11,
@@ -5019,7 +5598,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                         ],
                       ),
                       const SizedBox(height: 10),
-                      const _DialogLabel('Порты / Домены'),
+                      _DialogLabel(t('Порты / Домены', 'Ports / Domains')),
                       _AppTextField(
                         controller: _portsController,
                         hint: _portsWeb,
@@ -5028,9 +5607,9 @@ class _CreateDialogState extends State<_CreateDialog> {
                       const SizedBox(height: 14),
                       Row(
                         children: [
-                          const Expanded(
+                          Expanded(
                             child: Text(
-                              'СЕРВИСЫ И ИГРЫ',
+                              t('СЕРВИСЫ И ИГРЫ', 'SERVICES AND GAMES'),
                               style: TextStyle(
                                 color: _muted,
                                 fontSize: 10.5,
@@ -5054,7 +5633,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                         children: [
                           Expanded(
                             child: _OverviewFilterButton(
-                              label: 'Популярное',
+                              label: t('Популярное', 'Popular'),
                               selected: _tab == 0,
                               onTap: () {
                                 if (_tab != 0) {
@@ -5066,7 +5645,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: _OverviewFilterButton(
-                              label: 'Игры',
+                              label: t('Игры', 'Games'),
                               selected: _tab == 1,
                               onTap: () {
                                 if (_tab != 1) {
@@ -5079,7 +5658,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                           Expanded(
                             flex: 2,
                             child: _OverviewFilterButton(
-                              label: 'Соцсети и ИИ',
+                              label: t('Соцсети и ИИ', 'Social & AI'),
                               selected: _tab == 2,
                               onTap: () {
                                 if (_tab != 2) {
@@ -5114,9 +5693,9 @@ class _CreateDialogState extends State<_CreateDialog> {
               const SizedBox(height: 10),
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'Закрепить вверху списка',
+                      t('Закрепить вверху списка', 'Pin to top of list'),
                       style: TextStyle(
                         color: Color(0xFFEDEDED),
                         fontSize: 12,
@@ -5151,7 +5730,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                 children: [
                   Expanded(
                     child: SpringButton(
-                      label: 'Сохранить',
+                      label: t('Сохранить', 'Save'),
                       height: 46,
                       radius: 14,
                       hoverRadius: 18,
@@ -5174,7 +5753,9 @@ class _CreateDialogState extends State<_CreateDialog> {
                   Expanded(
                     flex: 2,
                     child: SpringButton(
-                      label: _saving ? 'Создание...' : 'Создать и запустить',
+                      label: _saving
+                          ? t('Создание...', 'Creating...')
+                          : t('Создать и запустить', 'Create and start'),
                       height: 46,
                       radius: 14,
                       hoverRadius: 18,
@@ -5197,7 +5778,7 @@ class _CreateDialogState extends State<_CreateDialog> {
               ),
               const SizedBox(height: 8),
               SpringButton(
-                label: 'Закрыть',
+                label: t('Закрыть', 'Close'),
                 height: 44,
                 radius: 14,
                 hoverRadius: 18,
@@ -5248,7 +5829,7 @@ class _ServiceSelectCard extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 10),
       child: Row(
         children: [
-          ServiceBrandIcon(entry.slug, entry.name),
+          ServiceBrandIcon(entry.slug, entry.displayName),
           const SizedBox(width: 8),
           Expanded(
             child: Column(
@@ -5256,7 +5837,7 @@ class _ServiceSelectCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  entry.name,
+                  entry.displayName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -5469,9 +6050,9 @@ class _OverviewDialogState extends State<_OverviewDialog> {
             children: [
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'ВЫБОР ПРОГРАММЫ',
+                      t('ВЫБОР ПРОГРАММЫ', 'CHOOSE APPLICATION'),
                       style: TextStyle(
                         color: _muted,
                         fontSize: 11,
@@ -5491,7 +6072,10 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                     )
                   else
                     Text(
-                      '${_running.length} процессов',
+                      t(
+                        '${_running.length} процессов',
+                        '${_running.length} processes',
+                      ),
                       style: const TextStyle(
                         color: _mutedDim,
                         fontSize: 10,
@@ -5503,7 +6087,10 @@ class _OverviewDialogState extends State<_OverviewDialog> {
               const SizedBox(height: 12),
               _AppTextField(
                 controller: _searchController,
-                hint: 'Поиск по названию или .exe...',
+                hint: t(
+                  'Поиск по названию или .exe...',
+                  'Search by name or .exe...',
+                ),
                 autofocus: true,
               ),
               const SizedBox(height: 10),
@@ -5511,7 +6098,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                 children: [
                   Expanded(
                     child: _OverviewFilterButton(
-                      label: 'Все',
+                      label: t('Все', 'All'),
                       selected: !_gamesOnly,
                       onTap: () {
                         if (_gamesOnly) {
@@ -5524,7 +6111,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                   Expanded(
                     flex: 2,
                     child: _OverviewFilterButton(
-                      label: 'Популярные игры',
+                      label: t('Популярные игры', 'Popular games'),
                       selected: _gamesOnly,
                       onTap: () {
                         if (!_gamesOnly) {
@@ -5540,10 +6127,10 @@ class _OverviewDialogState extends State<_OverviewDialog> {
               const SizedBox(height: 8),
               Flexible(
                 child: total == 0
-                    ? const Padding(
+                    ? Padding(
                         padding: EdgeInsets.symmetric(vertical: 28),
                         child: Text(
-                          'Ничего не найдено',
+                          t('Ничего не найдено', 'Nothing found'),
                           textAlign: TextAlign.center,
                           style: TextStyle(color: _muted, fontSize: 12),
                         ),
@@ -5554,7 +6141,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                         padding: const EdgeInsets.only(right: 4),
                         children: [
                           if (popular.isNotEmpty) ...[
-                            const _OverviewSectionLabel('ПОПУЛЯРНЫЕ'),
+                            _OverviewSectionLabel(t('ПОПУЛЯРНЫЕ', 'POPULAR')),
                             const SizedBox(height: 6),
                             for (final app in popular)
                               Padding(
@@ -5571,7 +6158,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                           ],
                           if (running.isNotEmpty) ...[
                             if (popular.isNotEmpty) const SizedBox(height: 6),
-                            const _OverviewSectionLabel('ЗАПУЩЕННЫЕ'),
+                            _OverviewSectionLabel(t('ЗАПУЩЕННЫЕ', 'RUNNING')),
                             const SizedBox(height: 6),
                             for (final app in running)
                               Padding(
@@ -5589,7 +6176,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
               ),
               const SizedBox(height: 10),
               SpringButton(
-                label: 'Закрыть',
+                label: t('Закрыть', 'Close'),
                 height: 42,
                 radius: 14,
                 hoverRadius: 18,
@@ -5739,8 +6326,8 @@ class _OverviewRow extends StatelessWidget {
                 borderRadius: BorderRadius.circular(6),
                 border: Border.all(color: _line),
               ),
-              child: const Text(
-                'В ПРОЦЕССАХ',
+              child: Text(
+                t('В ПРОЦЕССАХ', 'RUNNING'),
                 style: TextStyle(
                   color: _muted,
                   fontSize: 8,
@@ -5800,7 +6387,7 @@ class _ModeSelector extends StatelessWidget {
                 Expanded(
                   child: _ModeButton(
                     icon: 'gamepad',
-                    label: 'Игры',
+                    label: t('Игры', 'Games'),
                     selected: mode == 0,
                     onTap: () => onChanged(0),
                   ),
@@ -5808,7 +6395,7 @@ class _ModeSelector extends StatelessWidget {
                 Expanded(
                   child: _ModeButton(
                     icon: 'globe',
-                    label: 'Сайты',
+                    label: t('Сайты', 'Websites'),
                     selected: mode == 1,
                     onTap: () => onChanged(1),
                   ),
@@ -5816,7 +6403,7 @@ class _ModeSelector extends StatelessWidget {
                 Expanded(
                   child: _ModeButton(
                     icon: 'shield',
-                    label: 'Всё сразу',
+                    label: t('Всё сразу', 'Everything'),
                     selected: mode == 2,
                     onTap: () => onChanged(2),
                   ),
@@ -6056,25 +6643,28 @@ class _TitleBarState extends State<_TitleBar> {
                         children: [
                           _WindowButton(
                             icon: 'logs',
-                            tooltip: 'Журнал и диагностика',
+                            tooltip: t(
+                              'Журнал и диагностика',
+                              'Logs & diagnostics',
+                            ),
                             onTap: widget.onLogs,
                           ),
                           const SizedBox(width: 2),
                           _WindowButton(
                             icon: 'settings',
-                            tooltip: 'Настройки',
+                            tooltip: t('Настройки', 'Settings'),
                             onTap: widget.onSettings,
                           ),
                           const SizedBox(width: 2),
                           _WindowButton(
                             icon: 'minus',
-                            tooltip: 'Свернуть',
+                            tooltip: t('Свернуть', 'Minimize'),
                             onTap: () => windowManager.minimize(),
                           ),
                           const SizedBox(width: 2),
                           _WindowButton(
                             icon: 'close',
-                            tooltip: 'Закрыть',
+                            tooltip: t('Закрыть', 'Close'),
                             isClose: true,
                             onTap: widget.onClose,
                           ),
@@ -6304,7 +6894,7 @@ class _DiagnosticsScreen extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   SpringButton(
-                    label: 'Повторить',
+                    label: t('Повторить', 'Retry'),
                     width: 120,
                     height: 38,
                     radius: 12,
@@ -6323,7 +6913,7 @@ class _DiagnosticsScreen extends StatelessWidget {
                   ),
                   const SizedBox(width: 10),
                   SpringButton(
-                    label: 'Войти офлайн',
+                    label: t('Войти офлайн', 'Continue offline'),
                     width: 132,
                     height: 38,
                     radius: 12,
@@ -6401,10 +6991,10 @@ class _PingIndicator extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final label = busy
-        ? 'Пинг: ...'
+        ? t('Пинг: ...', 'Ping: ...')
         : ping != null
-        ? 'Пинг: $ping мс'
-        : 'Пинг: нет сети';
+        ? t('Пинг: $ping мс', 'Ping: $ping ms')
+        : t('Пинг: нет сети', 'Ping: offline');
     return SpringButton(
       label: label,
       iconBuilder: (color) => AppSvgIcon('globe', size: 12, color: color),
@@ -6539,15 +7129,18 @@ class _UpdateChecker {
         return _UpdateInfo(
           current: _appVersion,
           url: _releasesUrl,
-          error: 'GitHub ответил HTTP ${response.statusCode}',
+          error: t(
+            'GitHub ответил HTTP ${response.statusCode}',
+            'GitHub responded with HTTP ${response.statusCode}',
+          ),
         );
       }
       final decoded = jsonDecode(body);
       if (decoded is! Map) {
-        return const _UpdateInfo(
+        return _UpdateInfo(
           current: _appVersion,
           url: _releasesUrl,
-          error: 'некорректный ответ GitHub',
+          error: t('некорректный ответ GitHub', 'invalid GitHub response'),
         );
       }
       final tag = decoded['tag_name'];
@@ -6607,8 +7200,8 @@ class _UpdateChecker {
         current: _appVersion,
         url: _releasesUrl,
         error: error is TimeoutException
-            ? 'таймаут соединения с GitHub'
-            : 'нет связи с GitHub',
+            ? t('таймаут соединения с GitHub', 'GitHub connection timed out')
+            : t('нет связи с GitHub', 'no connection to GitHub'),
       );
     } finally {
       client.close(force: true);
@@ -6622,7 +7215,9 @@ class _UpdateChecker {
   }) async {
     final url = info.setupUrl;
     if (url == null || url.isEmpty) {
-      throw const FormatException('в релизе нет установщика');
+      throw FormatException(
+        t('в релизе нет установщика', 'the release has no installer'),
+      );
     }
     final base =
         Platform.environment['LOCALAPPDATA'] ??
@@ -6658,7 +7253,10 @@ class _UpdateChecker {
       final response = await request.close().timeout(_timeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw HttpException(
-          'GitHub ответил HTTP ${response.statusCode}',
+          t(
+            'GitHub ответил HTTP ${response.statusCode}',
+            'GitHub responded with HTTP ${response.statusCode}',
+          ),
           uri: Uri.parse(url),
         );
       }
@@ -6801,7 +7399,10 @@ class _InfoDialogState extends State<_InfoDialog> {
         for (final entry in _serviceCatalog) {
           _statuses[entry.slug] = results[entry.slug]?.status ?? entry.status;
         }
-        _note = 'Проверено доменов: $_progressDone • $checkedAt';
+        _note = t(
+          'Проверено доменов: $_progressDone • $checkedAt',
+          'Domains checked: $_progressDone • $checkedAt',
+        );
       });
     } catch (error) {
       if (!mounted) {
@@ -6809,7 +7410,10 @@ class _InfoDialogState extends State<_InfoDialog> {
       }
       setState(() {
         _checking = false;
-        _note = 'Не удалось выполнить проверку: $error';
+        _note = t(
+          'Не удалось выполнить проверку: $error',
+          'Could not run the check: $error',
+        );
       });
     }
   }
@@ -6836,24 +7440,30 @@ class _InfoDialogState extends State<_InfoDialog> {
     final String? actionLabel;
     final VoidCallback? action;
     if (checking) {
-      text = 'Проверка обновлений...';
+      text = t('Проверка обновлений...', 'Checking for updates...');
       color = _muted;
       actionLabel = null;
       action = null;
     } else if (available) {
-      text = 'Доступна версия ${update!.latest}';
+      text = t(
+        'Доступна версия ${update!.latest}',
+        'Version ${update.latest} is available',
+      );
       color = const Color(0xFF22C55E);
-      actionLabel = 'Скачать';
+      actionLabel = t('Скачать', 'Download');
       action = () => unawaited(_openRelease());
     } else if (failed) {
-      text = 'Не удалось проверить обновления';
+      text = t(
+        'Не удалось проверить обновления',
+        'Could not check for updates',
+      );
       color = const Color(0xFFEAB308);
-      actionLabel = 'Повторить';
+      actionLabel = t('Повторить', 'Retry');
       action = () => unawaited(_checkUpdates());
     } else {
-      text = 'Установлена последняя версия';
+      text = t('Установлена последняя версия', 'You have the latest version');
       color = _muted;
-      actionLabel = 'Проверить';
+      actionLabel = t('Проверить', 'Check');
       action = () => unawaited(_checkUpdates());
     }
 
@@ -6936,7 +7546,7 @@ class _InfoDialogState extends State<_InfoDialog> {
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      children: const [
+                      children: [
                         Text(
                           'obhodfot v$_appVersion',
                           style: TextStyle(
@@ -6948,7 +7558,7 @@ class _InfoDialogState extends State<_InfoDialog> {
                         ),
                         SizedBox(height: 3),
                         Text(
-                          'автор hlepnik',
+                          t('автор hlepnik', 'by hlepnik'),
                           style: TextStyle(
                             color: _muted,
                             fontSize: 11.5,
@@ -6967,7 +7577,10 @@ class _InfoDialogState extends State<_InfoDialog> {
                 fit: BoxFit.scaleDown,
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  '[✓] Все узлы доступны  •  [?] Часть узлов  •  [×] Нет доступа',
+                  t(
+                    '[✓] Все узлы доступны  •  [?] Часть узлов  •  [×] Нет доступа',
+                    '[✓] All nodes available  •  [?] Some nodes  •  [×] No access',
+                  ),
                   maxLines: 1,
                   style: TextStyle(
                     color: _muted.withValues(alpha: 0.95),
@@ -6981,11 +7594,17 @@ class _InfoDialogState extends State<_InfoDialog> {
               SpringButton(
                 label: _checking
                     ? (_progressTotal > 0
-                          ? 'Проверка $_progressDone/$_progressTotal...'
-                          : 'Проверка...')
+                          ? t(
+                              'Проверка $_progressDone/$_progressTotal...',
+                              'Checking $_progressDone/$_progressTotal...',
+                            )
+                          : t('Проверка...', 'Checking...'))
                     : (_results.isEmpty
-                          ? 'Проверить доступность сейчас'
-                          : 'Проверить ещё раз'),
+                          ? t(
+                              'Проверить доступность сейчас',
+                              'Check availability now',
+                            )
+                          : t('Проверить ещё раз', 'Check again')),
                 iconBuilder: (color) =>
                     AppSvgIcon('shield_check', size: 16, color: color),
                 iconGap: 8,
@@ -7024,9 +7643,9 @@ class _InfoDialogState extends State<_InfoDialog> {
               const SizedBox(height: 12),
               Row(
                 children: [
-                  const Expanded(
+                  Expanded(
                     child: Text(
-                      'СЕРВИСЫ И ИГРЫ',
+                      t('СЕРВИСЫ И ИГРЫ', 'SERVICES AND GAMES'),
                       style: TextStyle(
                         color: _muted,
                         fontSize: 10.5,
@@ -7070,7 +7689,7 @@ class _InfoDialogState extends State<_InfoDialog> {
               ),
               const SizedBox(height: 14),
               SpringButton(
-                label: 'Закрыть',
+                label: t('Закрыть', 'Close'),
                 height: 44,
                 radius: 14,
                 hoverRadius: 18,
@@ -7162,7 +7781,10 @@ class _ProfileServiceCheckDialogState
         _results
           ..clear()
           ..addAll(results);
-        _note = 'Работает: $working • частично: $partial • недоступно: $broken';
+        _note = t(
+          'Работает: $working • частично: $partial • недоступно: $broken',
+          'Working: $working • partial: $partial • unavailable: $broken',
+        );
       });
     } catch (error) {
       if (!mounted) {
@@ -7170,7 +7792,10 @@ class _ProfileServiceCheckDialogState
       }
       setState(() {
         _checking = false;
-        _note = 'Не удалось выполнить проверку: $error';
+        _note = t(
+          'Не удалось выполнить проверку: $error',
+          'Could not run the check: $error',
+        );
       });
     }
   }
@@ -7212,8 +7837,8 @@ class _ProfileServiceCheckDialogState
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          'Проверка профиля',
+                        Text(
+                          t('Проверка профиля', 'Profile check'),
                           style: TextStyle(
                             color: _white,
                             fontSize: 15,
@@ -7240,9 +7865,12 @@ class _ProfileServiceCheckDialogState
               SpringButton(
                 label: _checking
                     ? (_total > 0
-                          ? 'Проверка $_done/$_total...'
-                          : 'Проверка...')
-                    : 'Проверить ещё раз',
+                          ? t(
+                              'Проверка $_done/$_total...',
+                              'Checking $_done/$_total...',
+                            )
+                          : t('Проверка...', 'Checking...'))
+                    : t('Проверить ещё раз', 'Check again'),
                 iconBuilder: (color) =>
                     AppSvgIcon('shield_check', size: 16, color: color),
                 iconGap: 8,
@@ -7300,7 +7928,7 @@ class _ProfileServiceCheckDialogState
               ),
               const SizedBox(height: 14),
               SpringButton(
-                label: 'Закрыть',
+                label: t('Закрыть', 'Close'),
                 height: 44,
                 radius: 14,
                 hoverRadius: 18,
@@ -7346,7 +7974,7 @@ class _InfoServiceTile extends StatelessWidget {
       ),
       child: Row(
         children: [
-          ServiceBrandIcon(entry.slug, entry.name),
+          ServiceBrandIcon(entry.slug, entry.displayName),
           const SizedBox(width: 7),
           Expanded(
             child: Text(
@@ -7406,14 +8034,14 @@ class _ServiceDetailsDialog extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  ServiceBrandIcon(entry.slug, entry.name, size: 24),
+                  ServiceBrandIcon(entry.slug, entry.displayName, size: 24),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          entry.name,
+                          entry.displayName,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -7424,7 +8052,10 @@ class _ServiceDetailsDialog extends StatelessWidget {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Проверено узлов: ${result.probes.length}',
+                          t(
+                            'Проверено узлов: ${result.probes.length}',
+                            'Nodes checked: ${result.probes.length}',
+                          ),
                           style: const TextStyle(color: _muted, fontSize: 11),
                         ),
                       ],
@@ -7448,7 +8079,7 @@ class _ServiceDetailsDialog extends StatelessWidget {
               ),
               const SizedBox(height: 12),
               SpringButton(
-                label: 'Закрыть',
+                label: t('Закрыть', 'Close'),
                 height: 42,
                 radius: 14,
                 hoverRadius: 18,
@@ -7478,13 +8109,13 @@ class _ServiceProbeRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (Color color, String label) = switch (probe.status) {
-      'working' => (const Color(0xFF22C55E), 'доступен'),
-      'partial' => (const Color(0xFFEAB308), 'с ограничениями'),
-      _ => (const Color(0xFFEF4444), 'недоступен'),
+      'working' => (const Color(0xFF22C55E), t('доступен', 'available')),
+      'partial' => (const Color(0xFFEAB308), t('с ограничениями', 'limited')),
+      _ => (const Color(0xFFEF4444), t('недоступен', 'unavailable')),
     };
     final details = <String>[
       if (probe.code != null) 'HTTP ${probe.code}',
-      '${probe.latencyMs} мс',
+      t('${probe.latencyMs} мс', '${probe.latencyMs} ms'),
       if (probe.error != null && probe.error!.trim().isNotEmpty) probe.error!,
     ].join(' • ');
 
@@ -7603,7 +8234,11 @@ class _LogParser {
     final lower = message.toLowerCase();
 
     if (lower.startsWith('core starting')) {
-      return _entry(time, 'Запуск сетевого ядра', level: _LogLevel.success);
+      return _entry(
+        time,
+        t('Запуск сетевого ядра', 'Starting network core'),
+        level: _LogLevel.success,
+      );
     }
     if (lower.startsWith('admin:')) {
       final raw = _after(message, 'admin:');
@@ -7612,17 +8247,19 @@ class _LogParser {
       final good = admin && engine;
       return _entry(
         time,
-        'Проверка окружения',
-        detail:
-            'Администратор: ${admin ? 'да' : 'нет'} • '
-            'движок: ${engine ? 'найден' : 'не найден'}',
+        t('Проверка окружения', 'Checking environment'),
+        detail: t(
+          'Администратор: ${admin ? 'да' : 'нет'} • '
+              'движок: ${engine ? 'найден' : 'не найден'}',
+          'Administrator: ${admin ? 'yes' : 'no'} • engine: ${engine ? 'found' : 'not found'}',
+        ),
         level: good ? _LogLevel.success : _LogLevel.warning,
       );
     }
     if (lower.startsWith('listening on')) {
       return _entry(
         time,
-        'Локальный API готов',
+        t('Локальный API готов', 'Local API ready'),
         detail: _after(message, 'listening on'),
         level: _LogLevel.success,
       );
@@ -7630,21 +8267,21 @@ class _LogParser {
     if (lower.startsWith('start requested (custom):')) {
       return _entry(
         time,
-        'Запуск пользовательского профиля',
+        t('Запуск пользовательского профиля', 'Starting custom profile'),
         detail: _after(message, 'start requested (custom):'),
       );
     }
     if (lower.startsWith('start requested:')) {
       return _entry(
         time,
-        'Запуск профиля',
+        t('Запуск профиля', 'Starting profile'),
         detail: _after(message, 'start requested:'),
       );
     }
     if (lower.startsWith('profile applied:')) {
       return _entry(
         time,
-        'Профиль применён',
+        t('Профиль применён', 'Profile applied'),
         detail: _after(message, 'profile applied:'),
         level: _LogLevel.success,
       );
@@ -7652,7 +8289,7 @@ class _LogParser {
     if (lower.startsWith('started custom:')) {
       return _entry(
         time,
-        'Пользовательский профиль запущен',
+        t('Пользовательский профиль запущен', 'Custom profile started'),
         detail: _after(message, 'started custom:'),
         level: _LogLevel.success,
       );
@@ -7660,7 +8297,7 @@ class _LogParser {
     if (lower.startsWith('started:')) {
       return _entry(
         time,
-        'Обход запущен',
+        t('Обход запущен', 'Bypass started'),
         detail: _after(message, 'started:'),
         level: _LogLevel.success,
       );
@@ -7669,19 +8306,23 @@ class _LogParser {
         lower.startsWith('custom start failed:')) {
       return _entry(
         time,
-        'Не удалось запустить профиль',
+        t('Не удалось запустить профиль', 'Could not start the profile'),
         detail: message,
         level: _LogLevel.error,
       );
     }
     if (lower.startsWith('stop requested')) {
-      return _entry(time, 'Остановка обхода', level: _LogLevel.warning);
+      return _entry(
+        time,
+        t('Остановка обхода', 'Stopping bypass'),
+        level: _LogLevel.warning,
+      );
     }
     if (lower.startsWith('engine process finished')) {
       final failed = lower.contains('error') || lower.contains('exit');
       return _entry(
         time,
-        'Движок остановлен',
+        t('Движок остановлен', 'Engine stopped'),
         detail: failed ? _after(message, 'engine process finished:') : null,
         level: failed ? _LogLevel.warning : _LogLevel.info,
       );
@@ -7689,7 +8330,7 @@ class _LogParser {
     if (lower.startsWith('settings saved:')) {
       return _entry(
         time,
-        'Настройки сохранены',
+        t('Настройки сохранены', 'Settings saved'),
         detail: _settingsDetail(_after(message, 'settings saved:')),
         level: _LogLevel.success,
       );
@@ -7697,7 +8338,7 @@ class _LogParser {
     if (lower.startsWith('settings:')) {
       return _entry(
         time,
-        'Текущие настройки',
+        t('Текущие настройки', 'Current settings'),
         detail: _settingsDetail(_after(message, 'settings:')),
       );
     }
@@ -7708,7 +8349,7 @@ class _LogParser {
           : 'startup lists:';
       return _entry(
         time,
-        'Списки доменов обновлены',
+        t('Списки доменов обновлены', 'Domain lists updated'),
         detail: _listsDetail(_after(message, prefix)),
         level: _LogLevel.success,
       );
@@ -7716,14 +8357,14 @@ class _LogParser {
     if (lower.startsWith('autotest: testing')) {
       return _entry(
         time,
-        'Автоподбор: проверка профиля',
+        t('Автоподбор: проверка профиля', 'Auto-select: checking profile'),
         detail: _after(message, 'autotest: testing'),
       );
     }
     if (lower.startsWith('autotest finished:')) {
       return _entry(
         time,
-        'Автоподбор завершён',
+        t('Автоподбор завершён', 'Auto-selection complete'),
         detail: _autotestDetail(_after(message, 'autotest finished:')),
         level: _LogLevel.success,
       );
@@ -7731,7 +8372,7 @@ class _LogParser {
     if (lower.startsWith('profile saved:')) {
       return _entry(
         time,
-        'Профиль сохранён',
+        t('Профиль сохранён', 'Profile saved'),
         detail: _after(message, 'profile saved:'),
         level: _LogLevel.success,
       );
@@ -7739,21 +8380,21 @@ class _LogParser {
     if (lower.startsWith('profile deleted:')) {
       return _entry(
         time,
-        'Профиль удалён',
+        t('Профиль удалён', 'Profile deleted'),
         detail: _after(message, 'profile deleted:'),
       );
     }
     if (lower.startsWith('profile pin toggled:')) {
       return _entry(
         time,
-        'Закрепление профиля изменено',
+        t('Закрепление профиля изменено', 'Profile pin changed'),
         detail: _after(message, 'profile pin toggled:'),
       );
     }
     if (lower.startsWith('custom profile created:')) {
       return _entry(
         time,
-        'Создан пользовательский профиль',
+        t('Создан пользовательский профиль', 'Custom profile created'),
         detail: _after(message, 'custom profile created:'),
         level: _LogLevel.success,
       );
@@ -7761,28 +8402,39 @@ class _LogParser {
     if (lower.startsWith('dns backup saved')) {
       return _entry(
         time,
-        'Резервная копия DNS сохранена',
+        t('Резервная копия DNS сохранена', 'DNS backup saved'),
         level: _LogLevel.success,
       );
     }
     if (lower.startsWith('shutdown requested')) {
-      return _entry(time, 'Завершение работы', level: _LogLevel.warning);
+      return _entry(
+        time,
+        t('Завершение работы', 'Shutting down'),
+        level: _LogLevel.warning,
+      );
     }
     if (lower.startsWith('termination signal')) {
       return _entry(
         time,
-        'Получен сигнал завершения',
+        t('Получен сигнал завершения', 'Shutdown signal received'),
         level: _LogLevel.warning,
       );
     }
     if (lower.startsWith('server stopped')) {
-      return _entry(time, 'Локальный API остановлен', level: _LogLevel.warning);
+      return _entry(
+        time,
+        t('Локальный API остановлен', 'Local API stopped'),
+        level: _LogLevel.warning,
+      );
     }
     if (lower.startsWith('startup autostart repair skipped')) {
       return _entry(
         time,
-        'Автозапуск не изменён',
-        detail: 'obhodfot.exe не найден — запись в реестре оставлена как есть',
+        t('Автозапуск не изменён', 'Autostart unchanged'),
+        detail: t(
+          'obhodfot.exe не найден — запись в реестре оставлена как есть',
+          'obhodfot.exe not found — registry entry left unchanged',
+        ),
         level: _LogLevel.warning,
       );
     }
@@ -7790,7 +8442,7 @@ class _LogParser {
         lower.startsWith('startup lists update failed')) {
       return _entry(
         time,
-        'Ошибка при запуске',
+        t('Ошибка при запуске', 'Startup error'),
         detail: message,
         level: _LogLevel.error,
       );
@@ -7824,7 +8476,7 @@ class _LogParser {
   }
 
   static String _onOff(String? value) {
-    return value?.toLowerCase() == 'true' ? 'вкл' : 'выкл';
+    return value?.toLowerCase() == 'true' ? t('вкл', 'on') : t('выкл', 'off');
   }
 
   static String _settingsDetail(String raw) {
@@ -7834,13 +8486,25 @@ class _LogParser {
     }
     final parts = <String>[];
     if (values.containsKey('autostart')) {
-      parts.add('автозапуск ${_onOff(values['autostart'])}');
+      parts.add(
+        t(
+          'автозапуск ${_onOff(values['autostart'])}',
+          'autostart ${_onOff(values['autostart'])}',
+        ),
+      );
     }
     if (values.containsKey('bypass')) {
-      parts.add('обход при входе ${_onOff(values['bypass'])}');
+      parts.add(
+        t(
+          'обход при входе ${_onOff(values['bypass'])}',
+          'bypass on sign-in ${_onOff(values['bypass'])}',
+        ),
+      );
     }
     if (values.containsKey('tray')) {
-      parts.add('трей ${_onOff(values['tray'])}');
+      parts.add(
+        t('трей ${_onOff(values['tray'])}', 'tray ${_onOff(values['tray'])}'),
+      );
     }
     if (values.containsKey('dns')) {
       parts.add('DNS ${_onOff(values['dns'])}');
@@ -7858,10 +8522,10 @@ class _LogParser {
     final total = value('total');
     final excluded = value('exclude_added');
     final parts = <String>[
-      if (checked != null) 'проверено $checked',
-      if (added != null) 'добавлено $added',
-      if (total != null) 'всего $total',
-      if (excluded != null) 'исключений +$excluded',
+      if (checked != null) t('проверено $checked', 'checked $checked'),
+      if (added != null) t('добавлено $added', 'added $added'),
+      if (total != null) t('всего $total', 'total $total'),
+      if (excluded != null) t('исключений +$excluded', 'exclusions +$excluded'),
     ];
     return parts.isEmpty ? raw : parts.join(' • ');
   }
@@ -7870,9 +8534,11 @@ class _LogParser {
     final best = RegExp('best="([^"]*)"').firstMatch(raw)?.group(1) ?? '';
     final latency = RegExp(r'latency=(\d+)').firstMatch(raw)?.group(1);
     if (best.isEmpty) {
-      return 'подходящий профиль не найден';
+      return t('подходящий профиль не найден', 'no suitable profile found');
     }
-    return latency == null ? best : '$best • $latency мс';
+    return latency == null
+        ? best
+        : t('$best • $latency мс', '$best • $latency ms');
   }
 }
 
@@ -7964,7 +8630,10 @@ class _LogsDialogState extends State<_LogsDialog> {
       }
       setState(() {
         _loading = false;
-        _error = 'Не удалось прочитать журнал: $error';
+        _error = t(
+          'Не удалось прочитать журнал: $error',
+          'Could not read the log: $error',
+        );
       });
     }
   }
@@ -7972,13 +8641,31 @@ class _LogsDialogState extends State<_LogsDialog> {
   Future<void> _copyReport() async {
     final report = StringBuffer()
       ..writeln('obhodfot v$_appVersion')
-      ..writeln('Обход: ${widget.active ? 'включён' : 'выключен'}')
       ..writeln(
-        'Профиль: ${widget.profile.isEmpty ? 'не выбран' : widget.profile}',
+        t(
+          'Обход: ${widget.active ? 'включён' : 'выключен'}',
+          'Bypass: ${widget.active ? 'enabled' : 'disabled'}',
+        ),
       )
-      ..writeln('Права: ${widget.isAdmin ? 'администратор' : 'пользователь'}')
-      ..writeln('Ядро: ${widget.backendReady ? 'на связи' : 'не отвечает'}')
-      ..writeln('Журнал: $_logDir')
+      ..writeln(
+        t(
+          'Профиль: ${widget.profile.isEmpty ? 'не выбран' : widget.profile}',
+          'Profile: ${widget.profile.isEmpty ? 'not selected' : widget.profile}',
+        ),
+      )
+      ..writeln(
+        t(
+          'Права: ${widget.isAdmin ? 'администратор' : 'пользователь'}',
+          'Privileges: ${widget.isAdmin ? 'administrator' : 'user'}',
+        ),
+      )
+      ..writeln(
+        t(
+          'Ядро: ${widget.backendReady ? 'на связи' : 'не отвечает'}',
+          'Core: ${widget.backendReady ? 'online' : 'not responding'}',
+        ),
+      )
+      ..writeln(t('Журнал: $_logDir', 'Logs: $_logDir'))
       ..writeln()
       ..writeln('=== core.log ===')
       ..writeln(_coreRaw)
@@ -8110,7 +8797,10 @@ class _LogsDialogState extends State<_LogsDialog> {
     }
     if (_entries.isEmpty) {
       return _empty(
-        'Пока нет событий. Запустите обход — здесь появятся понятные записи.',
+        t(
+          'Пока нет событий. Запустите обход — здесь появятся понятные записи.',
+          'No events yet. Start bypass and clear, readable entries will appear here.',
+        ),
       );
     }
     return Container(
@@ -8146,7 +8836,12 @@ class _LogsDialogState extends State<_LogsDialog> {
       );
     }
     if (_engineRaw.trim().isEmpty) {
-      return _empty('Журнал движка пуст. Он заполняется после запуска обхода.');
+      return _empty(
+        t(
+          'Журнал движка пуст. Он заполняется после запуска обхода.',
+          'The engine log is empty. It fills up after bypass starts.',
+        ),
+      );
     }
     return Container(
       width: double.infinity,
@@ -8204,12 +8899,12 @@ class _LogsDialogState extends State<_LogsDialog> {
                       child: const AppSvgIcon('logs', size: 16, color: _white),
                     ),
                     const SizedBox(width: 10),
-                    const Expanded(
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'ЖУРНАЛ И ДИАГНОСТИКА',
+                            t('ЖУРНАЛ И ДИАГНОСТИКА', 'LOGS AND DIAGNOSTICS'),
                             style: TextStyle(
                               color: _white,
                               fontSize: 12,
@@ -8219,7 +8914,10 @@ class _LogsDialogState extends State<_LogsDialog> {
                           ),
                           SizedBox(height: 2),
                           Text(
-                            'Понятные события и технические детали',
+                            t(
+                              'Понятные события и технические детали',
+                              'Readable events and technical details',
+                            ),
                             style: TextStyle(color: _muted, fontSize: 10.5),
                           ),
                         ],
@@ -8233,29 +8931,37 @@ class _LogsDialogState extends State<_LogsDialog> {
                   runSpacing: 6,
                   children: [
                     _pill(
-                      'Обход',
-                      widget.active ? 'включён' : 'выключен',
+                      t('Обход', 'Bypass'),
+                      widget.active
+                          ? t('включён', 'enabled')
+                          : t('выключен', 'disabled'),
                       widget.active ? const Color(0xFF22C55E) : _muted,
                     ),
                     _pill(
-                      'Профиль',
-                      widget.profile.isEmpty ? 'не выбран' : widget.profile,
+                      t('Профиль', 'Profile'),
+                      widget.profile.isEmpty
+                          ? t('не выбран', 'not selected')
+                          : widget.profile,
                       _white,
                     ),
                     _pill(
-                      'Права',
-                      widget.isAdmin ? 'админ' : 'пользователь',
+                      t('Права', 'Privileges'),
+                      widget.isAdmin
+                          ? t('админ', 'admin')
+                          : t('пользователь', 'user'),
                       widget.isAdmin ? const Color(0xFF22C55E) : _muted,
                     ),
                     _pill(
-                      'Ядро',
-                      widget.backendReady ? 'на связи' : 'не отвечает',
+                      t('Ядро', 'Core'),
+                      widget.backendReady
+                          ? t('на связи', 'online')
+                          : t('не отвечает', 'not responding'),
                       widget.backendReady
                           ? const Color(0xFF22C55E)
                           : const Color(0xFFEF4444),
                     ),
                     _pill(
-                      'Обновлено',
+                      t('Обновлено', 'Updated'),
                       _updatedAt == null ? '—' : _timeLabel(_updatedAt),
                       _muted,
                     ),
@@ -8264,13 +8970,13 @@ class _LogsDialogState extends State<_LogsDialog> {
                 const SizedBox(height: 10),
                 Row(
                   children: [
-                    _tabButton('События', 0),
+                    _tabButton(t('События', 'Events'), 0),
                     const SizedBox(width: 6),
-                    _tabButton('Движок', 1),
+                    _tabButton(t('Движок', 'Engine'), 1),
                     const Spacer(),
                     if (_copied)
-                      const Text(
-                        'Отчёт скопирован',
+                      Text(
+                        t('Отчёт скопирован', 'Report copied'),
                         style: TextStyle(
                           color: Color(0xFF22C55E),
                           fontSize: 9.5,
@@ -8285,7 +8991,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                 Row(
                   children: [
                     SpringButton(
-                      label: 'Обновить',
+                      label: t('Обновить', 'Refresh'),
                       iconBuilder: (color) =>
                           AppSvgIcon('refresh', size: 14, color: color),
                       iconGap: 6,
@@ -8302,7 +9008,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                     ),
                     const SizedBox(width: 6),
                     SpringButton(
-                      label: 'Копировать',
+                      label: t('Копировать', 'Copy'),
                       iconBuilder: (color) =>
                           AppSvgIcon('logs', size: 14, color: color),
                       iconGap: 6,
@@ -8319,7 +9025,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                     ),
                     const SizedBox(width: 6),
                     SpringButton(
-                      label: 'Папка',
+                      label: t('Папка', 'Folder'),
                       iconBuilder: (color) =>
                           AppSvgIcon('folder', size: 14, color: color),
                       iconGap: 6,
@@ -8339,7 +9045,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                 ),
                 const SizedBox(height: 8),
                 SpringButton(
-                  label: 'Закрыть',
+                  label: t('Закрыть', 'Close'),
                   height: 44,
                   radius: 14,
                   hoverRadius: 18,

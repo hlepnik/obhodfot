@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:obhodfot_setup/installer_engine.dart';
+import 'package:obhodfot_setup/l10n.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -18,9 +19,22 @@ void main() {
     expect(InstallerEngine.cleanZipName('a/../b'), '');
   });
 
-  test('formatMegabytes использует русскую запятую', () {
+  test('formatMegabytes зависит от языка установщика', () {
+    addTearDown(() => installerLanguage = InstallerLanguage.en);
+    installerLanguage = InstallerLanguage.en;
+    expect(InstallerEngine.formatMegabytes(21 * 1024 * 1024), '21.0');
+    expect(InstallerEngine.formatMegabytes(0), '0.0');
+    installerLanguage = InstallerLanguage.ru;
     expect(InstallerEngine.formatMegabytes(21 * 1024 * 1024), '21,0');
     expect(InstallerEngine.formatMegabytes(0), '0,0');
+  });
+
+  test('язык установщика по умолчанию английский', () {
+    expect(installerLanguage, InstallerLanguage.en);
+    expect(tr('Привет', 'Hello'), 'Hello');
+    installerLanguage = InstallerLanguage.ru;
+    addTearDown(() => installerLanguage = InstallerLanguage.en);
+    expect(tr('Привет', 'Hello'), 'Привет');
   });
 
   test('mirrorCandidates добавляет зеркала для GitHub', () {
