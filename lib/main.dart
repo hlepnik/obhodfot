@@ -4,6 +4,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -33,7 +36,7 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
-const String _appVersion = '1.3.0';
+const String _appVersion = '1.4.0';
 const String _appRepo = 'hlepnik/obhodfot';
 
 Future<void> main() async {
@@ -413,7 +416,8 @@ class _CoreApi {
 
   final HttpClient _client = HttpClient()
     ..connectionTimeout = _timeout
-    ..idleTimeout = const Duration(seconds: 2);
+    ..idleTimeout = const Duration(seconds: 15)
+    ..maxConnectionsPerHost = 4;
 
   Future<Map<String, dynamic>?> _request(
     String method,
@@ -754,6 +758,8 @@ class _HomeScreenState extends State<_HomeScreen>
   bool _shutdownStarted = false;
   bool _apiClosed = false;
   Timer? _statusTimer;
+  Timer? _pingTimer;
+  int _statusFailures = 0;
 
   @override
   void initState() {
@@ -774,11 +780,17 @@ class _HomeScreenState extends State<_HomeScreen>
       const Duration(seconds: 2),
       (_) => unawaited(_pollStatus()),
     );
+    _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+      if (!_booting && !_diagVisible) {
+        unawaited(_refreshPing(silent: true));
+      }
+    });
   }
 
   @override
   void dispose() {
     _statusTimer?.cancel();
+    _pingTimer?.cancel();
     _autoTestTimer?.cancel();
     appLanguage.removeListener(_onLanguageChanged);
     windowManager.removeListener(this);
@@ -1082,7 +1094,12 @@ class _HomeScreenState extends State<_HomeScreen>
         return false;
       }
 
-      final launched = await _launchCoreElevated(corePath);
+      // Сначала пробуем поднять core.exe фоновой задачей планировщика —
+      // это запуск с правами администратора без запроса UAC.
+      var launched = await _launchCoreViaTask();
+      if (!launched) {
+        launched = await _launchCoreElevated(corePath);
+      }
       if (!launched) {
         if (mounted) {
           setState(() {
@@ -1096,7 +1113,7 @@ class _HomeScreenState extends State<_HomeScreen>
         return false;
       }
 
-      await Future<void>.delayed(const Duration(milliseconds: 800));
+      await Future<void>.delayed(const Duration(milliseconds: 600));
       for (var i = 0; i < 12; i++) {
         final status = await _api.status();
         if (status != null) {
@@ -1110,6 +1127,26 @@ class _HomeScreenState extends State<_HomeScreen>
           return true;
         }
         await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
+
+      // Задача могла не сработать (например, её нет) — пробуем обычный
+      // запуск с UAC.
+      if (await _launchCoreElevated(corePath)) {
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+        for (var i = 0; i < 8; i++) {
+          final status = await _api.status();
+          if (status != null) {
+            if (mounted) {
+              setState(() {
+                _backendReady = true;
+                _backendError = null;
+                _applyStatus(status);
+              });
+            }
+            return true;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+        }
       }
 
       if (mounted) {
@@ -1135,23 +1172,21 @@ class _HomeScreenState extends State<_HomeScreen>
     final separator = Platform.pathSeparator;
 
     try {
-      var directory = File(Platform.resolvedExecutable).parent;
-      for (var i = 0; i < 5; i++) {
-        candidates.add('${directory.path}${separator}core.exe');
-        final parent = directory.parent;
-        if (parent.path == directory.path) {
-          break;
-        }
-        directory = parent;
+      final appDir = File(Platform.resolvedExecutable).parent;
+      candidates.add('${appDir.path}${separator}core.exe');
+      // В отладочной сборке core.exe лежит в backend_go проекта.
+      if (kDebugMode) {
+        candidates.add(
+          '${appDir.parent.parent.parent.parent.parent.path}'
+          '${separator}backend_go${separator}core.exe',
+        );
+        candidates.add(
+          '${Directory.current.path}${separator}backend_go${separator}core.exe',
+        );
       }
     } catch (_) {
       // ignore
     }
-
-    candidates.add('${Directory.current.path}${separator}core.exe');
-    candidates.add(
-      '${Directory.current.path}${separator}backend_go${separator}core.exe',
-    );
 
     for (final candidate in candidates) {
       try {
@@ -1163,6 +1198,26 @@ class _HomeScreenState extends State<_HomeScreen>
       }
     }
     return null;
+  }
+
+  Future<bool> _launchCoreViaTask() async {
+    try {
+      final result = await Process.run(
+        'powershell.exe',
+        <String>[
+          '-NoProfile',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          "& schtasks.exe /Run /TN 'obhodfot-core' *> \$null; exit \$LASTEXITCODE",
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 12));
+      return result.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<bool> _launchCoreElevated(String path) async {
@@ -1222,7 +1277,8 @@ class _HomeScreenState extends State<_HomeScreen>
         return;
       }
       if (status == null) {
-        if (_backendReady) {
+        _statusFailures++;
+        if (_backendReady && _statusFailures >= 2) {
           setState(() {
             _backendReady = false;
             _active = false;
@@ -1235,6 +1291,7 @@ class _HomeScreenState extends State<_HomeScreen>
         }
         return;
       }
+      _statusFailures = 0;
       setState(() {
         _backendReady = true;
         _applyStatus(status);
@@ -2253,21 +2310,45 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     return Platform.operatingSystem;
   }
 
-  /// Настоящий замер сети: TCP-коннект до DNS 1.1.1.1:53.
+  /// Настоящий замер сети по нескольким независимым узлам: TCP-коннект
+  /// к DNS/HTTPS. Один заблокированный порт не должен ломать весь пинг.
+  static const List<(String, int)> _pingTargets = <(String, int)>[
+    ('1.1.1.1', 53),
+    ('1.1.1.1', 443),
+    ('8.8.8.8', 53),
+    ('8.8.8.8', 443),
+    ('9.9.9.9', 443),
+  ];
+
   Future<int?> _probeSocket() async {
+    final results = await Future.wait(
+      _pingTargets.map((target) => _probeTcp(target.$1, target.$2)),
+    );
+    int? best;
+    for (final value in results) {
+      if (value != null && (best == null || value < best)) {
+        best = value;
+      }
+    }
+    return best;
+  }
+
+  Future<int?> _probeTcp(String host, int port) async {
     final stopwatch = Stopwatch()..start();
+    Socket? socket;
     try {
-      final socket = await Socket.connect(
-        '1.1.1.1',
-        53,
-        timeout: const Duration(seconds: 2),
+      socket = await Socket.connect(
+        host,
+        port,
+        timeout: const Duration(milliseconds: 1500),
       );
       stopwatch.stop();
-      socket.destroy();
       return stopwatch.elapsedMilliseconds;
     } catch (_) {
       stopwatch.stop();
       return null;
+    } finally {
+      socket?.destroy();
     }
   }
 
@@ -2341,17 +2422,20 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     setState(() => _diagVisible = false);
   }
 
-  Future<void> _refreshPing() async {
+  Future<void> _refreshPing({bool silent = false}) async {
     if (_pingBusy) {
       return;
     }
-    setState(() => _pingBusy = true);
+    _pingBusy = true;
+    if (!silent && mounted) {
+      setState(() {});
+    }
     final ping = await _probeSocket();
+    _pingBusy = false;
     if (!mounted) {
       return;
     }
     setState(() {
-      _pingBusy = false;
       _ping = ping;
       _networkOk = ping != null;
     });
@@ -2400,10 +2484,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       _updateInstalling = false;
       _updateError = null;
       _updateReceived = 0;
-      _updateTotal = target.assetSize;
+      _updateTotal = target.archiveSize ?? target.setupSize;
     });
     try {
-      final file = await _UpdateChecker.downloadSetup(
+      final file = await _UpdateChecker.downloadUpdate(
         target,
         onProgress: (received, total) {
           if (!mounted) {
@@ -2430,8 +2514,8 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         _updateDownloading = false;
         _updateError = error is FormatException
             ? t(
-                'В релизе нет установщика — скачайте вручную',
-                'This release has no installer — download it manually',
+                'В релизе нет файла обновления — скачайте вручную',
+                'This release has no update file — download it manually',
               )
             : t(
                 'Не удалось скачать обновление',
@@ -2443,12 +2527,13 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   Future<void> _installUpdate() async {
     final file = _updateFile;
+    final info = _startupUpdate;
     if (file == null || !await file.exists()) {
       if (mounted) {
         setState(() {
           _updateError = t(
-            'Установщик не найден — скачайте заново',
-            'Installer not found — download it again',
+            'Файл обновления не найден — скачайте заново',
+            'Update file not found — download it again',
           );
         });
       }
@@ -2461,30 +2546,303 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       });
     }
     try {
-      final escaped = file.path.replaceAll("'", "''");
-      await Process.start('powershell.exe', <String>[
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        "Start-Process -FilePath '$escaped' -Verb RunAs",
-      ], mode: ProcessStartMode.detached);
-      if (!mounted) {
+      final isArchive =
+          info?.archiveUrl != null && file.path.toLowerCase().endsWith('.zip');
+      final launched = isArchive
+          ? await _applyArchiveUpdate(file)
+          : await _launchUpdateInstaller(file);
+      if (!launched) {
+        if (mounted) {
+          setState(() {
+            _updateInstalling = false;
+            _updateError = t(
+              'Не удалось запустить установку обновления',
+              'Could not start the update',
+            );
+          });
+        }
         return;
       }
-      setState(() => _updateInstalling = false);
+      // Освобождаем файлы для замены — дальше обновление продолжит
+      // отдельный процесс.
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      exit(0);
     } catch (error) {
       if (!mounted) {
         return;
       }
       setState(() {
         _updateInstalling = false;
-        _updateError = t(
-          'Не удалось запустить установщик',
-          'Could not launch the installer',
-        );
+        _updateError = error is FormatException
+            ? t(
+                'Повреждённый архив обновления — скачайте заново',
+                'The update archive is damaged — download it again',
+              )
+            : t(
+                'Не удалось установить обновление',
+                'Could not install the update',
+              );
       });
     }
+  }
+
+  /// Обновление без установщика: распаковывает ZIP релиза и запускает
+  /// служебный PowerShell-скрипт, который заменит файлы и перезапустит app.
+  Future<bool> _applyArchiveUpdate(File archiveFile) async {
+    final separator = Platform.pathSeparator;
+    final updatesDir = archiveFile.parent;
+    final staging = Directory('${updatesDir.path}${separator}staging');
+    if (await staging.exists()) {
+      await staging.delete(recursive: true);
+    }
+    await staging.create(recursive: true);
+
+    final bytes = await archiveFile.readAsBytes();
+    if (bytes.length < 1024 * 1024) {
+      throw const FormatException('архив слишком маленький');
+    }
+    final archive = ZipDecoder().decodeBytes(bytes, verify: true);
+
+    String? cleanName(String name) {
+      final normalized = name.replaceAll('\\', '/');
+      if (normalized.isEmpty || normalized.startsWith('/')) {
+        return null;
+      }
+      final parts = <String>[];
+      for (final part in normalized.split('/')) {
+        if (part.isEmpty || part == '.') {
+          continue;
+        }
+        if (part == '..' || part.contains(':') || part.contains('\u0000')) {
+          return null;
+        }
+        parts.add(part);
+      }
+      if (parts.isEmpty) {
+        return null;
+      }
+      final clean = parts.join('/');
+      final lower = clean.toLowerCase();
+      if (lower == '__macosx' ||
+          lower.startsWith('__macosx/') ||
+          lower == '.ds_store' ||
+          lower.endsWith('/.ds_store')) {
+        return null;
+      }
+      return clean;
+    }
+
+    final files = <ArchiveFile, String>{};
+    for (final entry in archive) {
+      if (entry.isDirectory || entry.isSymbolicLink) {
+        continue;
+      }
+      final clean = cleanName(entry.name);
+      if (clean != null) {
+        files[entry] = clean;
+      }
+    }
+    if (files.isEmpty) {
+      throw const FormatException('пустой архив');
+    }
+
+    // Защита от zip-бомб: ограничиваем число файлов и суммарный
+    // распакованный размер как по заголовкам, так и по факту.
+    const int maxFiles = 4000;
+    const int maxFileBytes = 300 * 1024 * 1024;
+    const int maxTotalBytes = 512 * 1024 * 1024;
+    if (files.length > maxFiles) {
+      throw const FormatException('слишком много файлов в архиве');
+    }
+    var declaredTotal = 0;
+    for (final entry in files.keys) {
+      if (entry.size < 0 || entry.size > maxFileBytes) {
+        throw const FormatException('слишком большой файл в архиве');
+      }
+      declaredTotal += entry.size;
+      if (declaredTotal > maxTotalBytes) {
+        throw const FormatException('архив слишком большой');
+      }
+    }
+
+    var prefix = '';
+    final values = files.values.toList(growable: false);
+    final hasRootExe = values.any(
+      (name) => name.toLowerCase() == 'obhodfot.exe',
+    );
+    if (!hasRootExe) {
+      final nested = values.where(
+        (name) => name.toLowerCase().endsWith('/obhodfot.exe'),
+      );
+      if (nested.isNotEmpty) {
+        final name = nested.first;
+        prefix = name.substring(0, name.length - 'obhodfot.exe'.length);
+      }
+    }
+
+    var extractedTotal = 0;
+    for (final entry in files.entries) {
+      var relative = entry.value;
+      if (prefix.isNotEmpty) {
+        if (!relative.startsWith(prefix)) {
+          continue;
+        }
+        relative = relative.substring(prefix.length);
+      }
+      if (relative.isEmpty) {
+        continue;
+      }
+      final segments = relative.split('/');
+      final target = File(<String>[staging.path, ...segments].join(separator));
+      await target.parent.create(recursive: true);
+      final data = entry.key.readBytes();
+      if (data != null) {
+        if (data.length > maxFileBytes) {
+          throw const FormatException('слишком большой файл в архиве');
+        }
+        extractedTotal += data.length;
+        if (extractedTotal > maxTotalBytes) {
+          throw const FormatException('архив слишком большой');
+        }
+        await target.writeAsBytes(data, flush: true);
+      }
+      entry.key.clear();
+    }
+
+    final stagedExe = File('${staging.path}${separator}obhodfot.exe');
+    final stagedCore = File('${staging.path}${separator}core.exe');
+    if (!await stagedExe.exists() || !await stagedCore.exists()) {
+      throw const FormatException('в архиве нет obhodfot.exe или core.exe');
+    }
+
+    final installDir = File(Platform.resolvedExecutable).parent.path;
+    String ps(String value) => value.replaceAll("'", "''");
+    final scriptPath = '${updatesDir.path}${separator}apply_update.ps1';
+    final logPath = '${updatesDir.path}${separator}apply_update.log';
+
+    final script =
+        r'''
+$ErrorActionPreference = 'SilentlyContinue'
+$log = '__LOG__'
+function Write-Log($message) {
+  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' ' + $message) } catch {}
+}
+$src = '__STAGING__'
+$dst = '__INSTALL__'
+$exe = Join-Path $dst 'obhodfot.exe'
+$core = Join-Path $dst 'core.exe'
+try {
+  Write-Log 'update start'
+  Start-Sleep -Milliseconds 900
+  Get-Process -Name 'obhodfot','core','winws2','winws' -ErrorAction SilentlyContinue |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800
+  foreach ($n in @('WinDivert','WinDivert1.4','WinDivert1.3','WinDivert1.2')) {
+    & sc.exe stop $n 2>$null | Out-Null
+  }
+  for ($i = 0; $i -lt 20; $i++) {
+    $running = @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like 'WinDivert*' -and $_.State -ne 'Stopped' })
+    if ($running.Count -eq 0) { break }
+    foreach ($d in $running) { & sc.exe stop $d.Name 2>$null | Out-Null }
+    Start-Sleep -Milliseconds 150
+  }
+
+  $copied = $false
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    & robocopy.exe $src $dst /E /R:4 /W:1 /NFL /NDL /NJH /NJS /NP /XF settings.json /XD profiles | Out-Null
+    $rc = $LASTEXITCODE
+    Write-Log ("robocopy attempt=$attempt rc=$rc")
+    if ($rc -lt 8) { $copied = $true; break }
+    Start-Sleep -Milliseconds 700
+  }
+  if (-not $copied) { throw 'robocopy failed' }
+
+  Get-Process -Name 'obhodfot','core' -ErrorAction SilentlyContinue |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+
+  $startedCore = $false
+  try {
+    Start-ScheduledTask -TaskName 'obhodfot-core' -ErrorAction Stop
+    $startedCore = $true
+  } catch {
+    & schtasks.exe /Run /TN 'obhodfot-core' 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { $startedCore = $true }
+  }
+  if (-not $startedCore) {
+    Start-Process -FilePath $core -WorkingDirectory $dst -WindowStyle Hidden
+  }
+  Start-Sleep -Milliseconds 700
+  $launched = $false
+  try {
+    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $exe + '"')
+    Start-Sleep -Milliseconds 900
+    if (Get-Process -Name 'obhodfot' -ErrorAction SilentlyContinue) { $launched = $true }
+  } catch {}
+  if (-not $launched) {
+    Start-Process -FilePath $exe -WorkingDirectory $dst
+  }
+  Remove-Item -LiteralPath $src -Recurse -Force -ErrorAction SilentlyContinue
+  Write-Log 'update ok'
+} catch {
+  Write-Log ('update failed: ' + $_.Exception.Message)
+  if (Test-Path -LiteralPath $exe) {
+    Start-Process -FilePath $exe -WorkingDirectory $dst
+  }
+}
+'''
+            .replaceAll('__LOG__', ps(logPath))
+            .replaceAll('__STAGING__', ps(staging.path))
+            .replaceAll('__INSTALL__', ps(installDir));
+
+    final scriptFile = File(scriptPath);
+    await scriptFile.writeAsString(script, flush: true);
+
+    final command =
+        "\$ErrorActionPreference='Stop'; try { "
+        "Start-Process -FilePath 'powershell.exe' -ArgumentList "
+        "@('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','${ps(scriptPath)}') "
+        "-Verb RunAs -WindowStyle Hidden; exit 0 "
+        '} catch { [Console]::Error.WriteLine(\$_.Exception.Message); exit 1 }';
+    final result = await Process.run(
+      'powershell.exe',
+      <String>[
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        command,
+      ],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    ).timeout(const Duration(seconds: 40));
+    return result.exitCode == 0;
+  }
+
+  Future<bool> _launchUpdateInstaller(File setupFile) async {
+    final escaped = setupFile.path.replaceAll("'", "''");
+    final command =
+        "\$ErrorActionPreference='Stop'; try { "
+        "Start-Process -FilePath '$escaped' -ArgumentList '--auto-update' "
+        "-Verb RunAs; exit 0 "
+        '} catch { [Console]::Error.WriteLine(\$_.Exception.Message); exit 1 }';
+    final result = await Process.run(
+      'powershell.exe',
+      <String>[
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        command,
+      ],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    ).timeout(const Duration(seconds: 40));
+    return result.exitCode == 0;
   }
 
   void _dismissUpdate() {
@@ -3176,7 +3534,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 ping: _ping,
                 busy: _pingBusy,
                 online: _networkOk,
-                onTap: _refreshPing,
+                onTap: () => unawaited(_refreshPing()),
               ),
             ),
           ),
@@ -5072,12 +5430,12 @@ class _ProbeJob {
 }
 
 class _ServiceChecker {
-  static const Duration _timeout = Duration(seconds: 4);
+  static const Duration _timeout = Duration(seconds: 3);
   static const String _userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 
-  /// Проверяет все узлы всех сервисов параллельно (до 8 соединений).
+  /// Проверяет все узлы всех сервисов параллельно (до 12 соединений).
   ///
   /// Важно: используется прямое соединение, без системного прокси. Иначе
   /// VPN/прокси-клиент может отвечать за заблокированный сервис, и проверка
@@ -5089,6 +5447,7 @@ class _ServiceChecker {
     final client = HttpClient()
       ..connectionTimeout = _timeout
       ..idleTimeout = const Duration(seconds: 2)
+      ..maxConnectionsPerHost = 4
       ..findProxy = ((_) => 'DIRECT');
 
     final jobs = <_ProbeJob>[
@@ -5101,6 +5460,14 @@ class _ServiceChecker {
     final total = jobs.length;
     var done = 0;
     var cursor = 0;
+    var lastProgress = 0;
+
+    void reportProgress() {
+      if (done == total || done - lastProgress >= 4) {
+        lastProgress = done;
+        onProgress?.call(done, total);
+      }
+    }
 
     Future<void> worker() async {
       while (cursor < jobs.length) {
@@ -5108,12 +5475,12 @@ class _ServiceChecker {
         final probe = await _probe(client, job.uri);
         raw[job.slug]!.add(probe);
         done++;
-        onProgress?.call(done, total);
+        reportProgress();
       }
     }
 
     try {
-      await Future.wait(<Future<void>>[for (var i = 0; i < 8; i++) worker()]);
+      await Future.wait(<Future<void>>[for (var i = 0; i < 12; i++) worker()]);
     } finally {
       client.close(force: true);
     }
@@ -6994,6 +7361,8 @@ class _PingIndicator extends StatelessWidget {
         ? t('Пинг: ...', 'Ping: ...')
         : ping != null
         ? t('Пинг: $ping мс', 'Ping: $ping ms')
+        : online
+        ? t('Пинг: —', 'Ping: —')
         : t('Пинг: нет сети', 'Ping: offline');
     return SpringButton(
       label: label,
@@ -7078,8 +7447,13 @@ class _UpdateInfo {
     this.notes = '',
     this.error,
     this.setupUrl,
-    this.assetName,
-    this.assetSize,
+    this.setupName,
+    this.setupSize,
+    this.setupSha256,
+    this.archiveUrl,
+    this.archiveName,
+    this.archiveSize,
+    this.archiveSha256,
   });
 
   final String current;
@@ -7090,135 +7464,246 @@ class _UpdateInfo {
 
   /// Прямая ссылка на установщик из релиза (если он там есть).
   final String? setupUrl;
-  final String? assetName;
-  final int? assetSize;
+  final String? setupName;
+  final int? setupSize;
+  final String? setupSha256;
+
+  /// ZIP-архив приложения для обновления без установщика.
+  final String? archiveUrl;
+  final String? archiveName;
+  final int? archiveSize;
+  final String? archiveSha256;
 
   bool get available =>
       latest != null && _UpdateChecker.compare(latest!, current) > 0;
-  bool get canAutoDownload => available && setupUrl != null;
+  bool get canDirectUpdate => available && archiveUrl != null;
+  bool get canAutoDownload =>
+      available && (archiveUrl != null || setupUrl != null);
 }
 
 class _UpdateChecker {
   static const Duration _timeout = Duration(seconds: 8);
   static const String _releasesUrl = 'https://github.com/$_appRepo/releases';
 
-  static Future<_UpdateInfo> check() async {
-    final client = HttpClient()
-      ..connectionTimeout = _timeout
-      ..findProxy = ((_) => 'DIRECT');
-    try {
-      final request = await client
-          .getUrl(
-            Uri.parse('https://api.github.com/repos/$_appRepo/releases/latest'),
-          )
-          .timeout(_timeout);
-      request.headers.set(HttpHeaders.userAgentHeader, 'obhodfot/$_appVersion');
-      request.headers.set(
-        HttpHeaders.acceptHeader,
-        'application/vnd.github+json',
-      );
-      final response = await request.close().timeout(_timeout);
-      final body = await response
-          .transform(utf8.decoder)
-          .join()
-          .timeout(_timeout);
-      if (response.statusCode == 404) {
-        return const _UpdateInfo(current: _appVersion, url: _releasesUrl);
-      }
-      if (response.statusCode != 200) {
-        return _UpdateInfo(
-          current: _appVersion,
-          url: _releasesUrl,
-          error: t(
-            'GitHub ответил HTTP ${response.statusCode}',
-            'GitHub responded with HTTP ${response.statusCode}',
-          ),
-        );
-      }
-      final decoded = jsonDecode(body);
-      if (decoded is! Map) {
-        return _UpdateInfo(
-          current: _appVersion,
-          url: _releasesUrl,
-          error: t('некорректный ответ GitHub', 'invalid GitHub response'),
-        );
-      }
-      final tag = decoded['tag_name'];
-      final htmlUrl = decoded['html_url'];
-      final notes = decoded['body'];
-      final latest = tag is String
-          ? tag.trim().replaceFirst(RegExp(r'^[vV]'), '')
-          : null;
+  // Зеркала GitHub на случай недоступности прямого соединения.
+  static const List<String> _gitHubMirrors = [
+    'https://gh-proxy.com/',
+    'https://ghfast.top/',
+    'https://ghproxy.net/',
+  ];
+  static const List<String> _apiMirrors = ['https://gh-proxy.com/'];
 
-      // Ищем установщик: сначала obhodfot-setup.exe, затем любой .exe.
-      String? setupUrl;
-      String? setupName;
-      int? setupSize;
-      final rawAssets = decoded['assets'];
-      if (rawAssets is List) {
-        final exes = <Map<dynamic, dynamic>>[];
-        for (final asset in rawAssets) {
-          if (asset is! Map) {
-            continue;
-          }
-          final name = (asset['name'] ?? '').toString().toLowerCase();
-          if (name.endsWith('.exe')) {
-            exes.add(asset);
-          }
-        }
-        exes.sort((a, b) {
-          final an = (a['name'] ?? '').toString().toLowerCase();
-          final bn = (b['name'] ?? '').toString().toLowerCase();
-          final aSetup = an.contains('setup') ? 0 : 1;
-          final bSetup = bn.contains('setup') ? 0 : 1;
-          return aSetup.compareTo(bSetup);
-        });
-        if (exes.isNotEmpty) {
-          final asset = exes.first;
-          final link = (asset['browser_download_url'] ?? '').toString();
-          if (link.isNotEmpty) {
-            setupUrl = link;
-            setupName = (asset['name'] ?? '').toString();
-            setupSize = (asset['size'] as num?)?.toInt();
-          }
-        }
-      }
-
-      return _UpdateInfo(
-        current: _appVersion,
-        latest: latest,
-        url: htmlUrl is String && htmlUrl.trim().isNotEmpty
-            ? htmlUrl.trim()
-            : _releasesUrl,
-        notes: notes is String ? notes.trim() : '',
-        setupUrl: setupUrl,
-        assetName: setupName,
-        assetSize: setupSize,
-      );
-    } catch (error) {
-      return _UpdateInfo(
-        current: _appVersion,
-        url: _releasesUrl,
-        error: error is TimeoutException
-            ? t('таймаут соединения с GitHub', 'GitHub connection timed out')
-            : t('нет связи с GitHub', 'no connection to GitHub'),
-      );
-    } finally {
-      client.close(force: true);
+  static List<String> _mirrorCandidates(String url) {
+    final result = <String>[url];
+    final uri = Uri.tryParse(url);
+    if (uri == null) {
+      return result;
     }
+    final host = uri.host.toLowerCase();
+    if (host == 'api.github.com') {
+      for (final mirror in _apiMirrors) {
+        result.add('$mirror$url');
+      }
+    } else if (host == 'github.com' ||
+        host == 'raw.githubusercontent.com' ||
+        host == 'codeload.github.com') {
+      for (final mirror in _gitHubMirrors) {
+        result.add('$mirror$url');
+      }
+    }
+    return result;
   }
 
-  /// Скачивает установщик обновления в локальную папку обновлений.
-  static Future<File> downloadSetup(
+  static Future<_UpdateInfo> check() async {
+    final endpoints = _mirrorCandidates(
+      'https://api.github.com/repos/$_appRepo/releases/latest',
+    );
+    String? lastError;
+    for (final endpoint in endpoints) {
+      final client = HttpClient()
+        ..connectionTimeout = _timeout
+        ..findProxy = ((_) => 'DIRECT');
+      try {
+        final request = await client
+            .getUrl(Uri.parse(endpoint))
+            .timeout(_timeout);
+        request.headers.set(
+          HttpHeaders.userAgentHeader,
+          'obhodfot/$_appVersion',
+        );
+        request.headers.set(
+          HttpHeaders.acceptHeader,
+          'application/vnd.github+json',
+        );
+        final response = await request.close().timeout(_timeout);
+        final body = await response
+            .transform(utf8.decoder)
+            .join()
+            .timeout(_timeout);
+        if (response.statusCode == 404) {
+          return const _UpdateInfo(current: _appVersion, url: _releasesUrl);
+        }
+        if (response.statusCode != 200) {
+          lastError = t(
+            'GitHub ответил HTTP ${response.statusCode}',
+            'GitHub responded with HTTP ${response.statusCode}',
+          );
+          continue;
+        }
+        final decoded = jsonDecode(body);
+        if (decoded is! Map) {
+          lastError = t('некорректный ответ GitHub', 'invalid GitHub response');
+          continue;
+        }
+        final tag = decoded['tag_name'];
+        final htmlUrl = decoded['html_url'];
+        final notes = decoded['body'];
+        final latest = tag is String
+            ? tag.trim().replaceFirst(RegExp(r'^[vV]'), '')
+            : null;
+
+        // Ищем ZIP-архив приложения (обновление без установщика) и
+        // установщик .exe как резервный вариант.
+        String? archiveUrl;
+        String? archiveName;
+        int? archiveSize;
+        String? archiveSha256;
+        String? setupUrl;
+        String? setupName;
+        int? setupSize;
+        String? setupSha256;
+        final rawAssets = decoded['assets'];
+        if (rawAssets is List) {
+          final zips = <Map<dynamic, dynamic>>[];
+          final exes = <Map<dynamic, dynamic>>[];
+          for (final asset in rawAssets) {
+            if (asset is! Map) {
+              continue;
+            }
+            final name = (asset['name'] ?? '').toString().toLowerCase();
+            if (name.endsWith('.zip')) {
+              zips.add(asset);
+            } else if (name.endsWith('.exe')) {
+              exes.add(asset);
+            }
+          }
+          int zipScore(Map<dynamic, dynamic> asset) {
+            final name = (asset['name'] ?? '').toString().toLowerCase();
+            var score = 0;
+            if (name.contains('windows')) score += 20;
+            if (name.contains('x64') || name.contains('win64')) score += 10;
+            if (name.contains('obhodfot')) score += 5;
+            if (name.contains('setup') || name.contains('portable')) score -= 5;
+            return score;
+          }
+
+          zips.sort((a, b) => zipScore(b).compareTo(zipScore(a)));
+          for (final asset in zips) {
+            final link = (asset['browser_download_url'] ?? '')
+                .toString()
+                .trim();
+            final name = (asset['name'] ?? '').toString().trim();
+            final size = (asset['size'] as num?)?.toInt();
+            if (!_validAssetUrl(link) || name.isEmpty) {
+              continue;
+            }
+            if (size != null &&
+                (size < 1024 * 1024 || size > 300 * 1024 * 1024)) {
+              continue;
+            }
+            archiveUrl = link;
+            archiveName = name;
+            archiveSize = size;
+            archiveSha256 = _parseSha256(asset['digest']);
+            break;
+          }
+
+          exes.sort((a, b) {
+            final an = (a['name'] ?? '').toString().toLowerCase();
+            final bn = (b['name'] ?? '').toString().toLowerCase();
+            final aSetup = an.contains('setup') ? 0 : 1;
+            final bSetup = bn.contains('setup') ? 0 : 1;
+            return aSetup.compareTo(bSetup);
+          });
+          for (final asset in exes) {
+            final link = (asset['browser_download_url'] ?? '')
+                .toString()
+                .trim();
+            if (!_validAssetUrl(link)) {
+              continue;
+            }
+            setupUrl = link;
+            setupName = (asset['name'] ?? '').toString().trim();
+            setupSize = (asset['size'] as num?)?.toInt();
+            setupSha256 = _parseSha256(asset['digest']);
+            break;
+          }
+        }
+
+        final pageUrl = (htmlUrl is String && _validReleasePage(htmlUrl.trim()))
+            ? htmlUrl.trim()
+            : _releasesUrl;
+        return _UpdateInfo(
+          current: _appVersion,
+          latest: latest,
+          url: pageUrl,
+          notes: notes is String ? notes.trim() : '',
+          setupUrl: setupUrl,
+          setupName: setupName,
+          setupSize: setupSize,
+          setupSha256: setupSha256,
+          archiveUrl: archiveUrl,
+          archiveName: archiveName,
+          archiveSize: archiveSize,
+          archiveSha256: archiveSha256,
+        );
+      } catch (error) {
+        lastError = error is TimeoutException
+            ? t('таймаут соединения с GitHub', 'GitHub connection timed out')
+            : t('нет связи с GitHub', 'no connection to GitHub');
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return _UpdateInfo(
+      current: _appVersion,
+      url: _releasesUrl,
+      error: lastError ?? t('нет связи с GitHub', 'no connection to GitHub'),
+    );
+  }
+
+  static String? _parseSha256(Object? digest) {
+    final value = (digest ?? '').toString().trim();
+    const prefix = 'sha256:';
+    if (value.toLowerCase().startsWith(prefix)) {
+      final hash = value.substring(prefix.length).trim();
+      if (hash.length == 64) {
+        return hash.toLowerCase();
+      }
+    }
+    return null;
+  }
+
+  /// Скачивает архив обновления (ZIP для обновления без установщика,
+  /// либо установщик .exe как резервный вариант).
+  static Future<File> downloadUpdate(
     _UpdateInfo info, {
     void Function(int received, int? total)? onProgress,
   }) async {
-    final url = info.setupUrl;
+    final archive = info.archiveUrl != null && info.archiveUrl!.isNotEmpty;
+    final url = archive ? info.archiveUrl! : info.setupUrl;
     if (url == null || url.isEmpty) {
       throw FormatException(
-        t('в релизе нет установщика', 'the release has no installer'),
+        t('в релизе нет файла обновления', 'the release has no update file'),
       );
     }
+    if (!_validAssetUrl(url)) {
+      throw FormatException(
+        t('недопустимая ссылка на обновление', 'invalid update link'),
+      );
+    }
+    final expectedSize = archive ? info.archiveSize : info.setupSize;
+    final expectedSha256 = archive ? info.archiveSha256 : info.setupSha256;
     final base =
         Platform.environment['LOCALAPPDATA'] ??
         Platform.environment['TEMP'] ??
@@ -7227,65 +7712,184 @@ class _UpdateChecker {
     final dir = Directory('$base${separator}obhodfot${separator}updates');
     await dir.create(recursive: true);
 
-    final rawName = (info.assetName ?? '').trim();
+    final rawName = ((archive ? info.archiveName : info.setupName) ?? '')
+        .trim();
+    final fallbackName = archive ? 'obhodfot-update.zip' : 'obhodfot-setup.exe';
     final safeName = rawName.isEmpty
-        ? 'obhodfot-setup.exe'
+        ? fallbackName
         : rawName.replaceAll(RegExp(r'[^\w.\-]'), '_');
     final target = File('${dir.path}$separator$safeName');
     final part = File('${target.path}.part');
 
-    // Уже скачанный установщик не качаем заново.
+    Future<bool> matchesDigest(File file) async {
+      if (expectedSha256 == null || expectedSha256.isEmpty) {
+        return true;
+      }
+      if (!await file.exists()) {
+        return false;
+      }
+      final digest = await sha256.bind(file.openRead()).first;
+      return digest.toString().toLowerCase() == expectedSha256;
+    }
+
+    // Уже скачанный файл переиспользуем только при точном совпадении размера
+    // и контрольной суммы, если GitHub её сообщает.
     if (await target.exists()) {
-      final expected = info.assetSize;
-      if (expected == null || await target.length() == expected) {
+      final length = await target.length();
+      final sizeOk =
+          length > 1024 * 1024 &&
+          length <= 300 * 1024 * 1024 &&
+          (expectedSize == null || length == expectedSize);
+      if (sizeOk && await matchesDigest(target)) {
         return target;
       }
     }
 
-    final client = HttpClient()
-      ..connectionTimeout = _timeout
-      ..findProxy = ((_) => 'DIRECT');
-    try {
-      final request = await client.getUrl(Uri.parse(url)).timeout(_timeout);
-      request.followRedirects = true;
-      request.maxRedirects = 8;
-      request.headers.set(HttpHeaders.userAgentHeader, 'obhodfot/$_appVersion');
-      final response = await request.close().timeout(_timeout);
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw HttpException(
-          t(
-            'GitHub ответил HTTP ${response.statusCode}',
-            'GitHub responded with HTTP ${response.statusCode}',
-          ),
-          uri: Uri.parse(url),
-        );
-      }
-      final total = response.contentLength > 0
-          ? response.contentLength
-          : info.assetSize;
-      final sink = part.openWrite();
-      var received = 0;
+    const maxBytes = 300 * 1024 * 1024;
+    Object? lastError;
+    for (final candidate in _mirrorCandidates(url)) {
+      final client = HttpClient()
+        ..connectionTimeout = _timeout
+        ..findProxy = ((_) => 'DIRECT');
       try {
-        await for (final chunk in response) {
-          sink.add(chunk);
-          received += chunk.length;
-          onProgress?.call(received, total);
+        final request = await client
+            .getUrl(Uri.parse(candidate))
+            .timeout(_timeout);
+        request.followRedirects = true;
+        request.maxRedirects = 8;
+        request.headers.set(
+          HttpHeaders.userAgentHeader,
+          'obhodfot/$_appVersion',
+        );
+        final response = await request.close().timeout(_timeout);
+        for (final redirect in response.redirects) {
+          final location = redirect.location;
+          if (location.hasScheme &&
+              (location.scheme != 'https' ||
+                  !_allowedDownloadHost(location.host))) {
+            throw HttpException(
+              t('недопустимый адрес загрузки', 'invalid download host'),
+              uri: Uri.parse(candidate),
+            );
+          }
+        }
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw HttpException(
+            t(
+              'GitHub ответил HTTP ${response.statusCode}',
+              'GitHub responded with HTTP ${response.statusCode}',
+            ),
+            uri: Uri.parse(candidate),
+          );
+        }
+        final headerLength = response.contentLength > 0
+            ? response.contentLength
+            : null;
+        if (expectedSize != null &&
+            headerLength != null &&
+            headerLength != expectedSize) {
+          throw HttpException(
+            t('неполный ответ GitHub', 'incomplete GitHub response'),
+            uri: Uri.parse(candidate),
+          );
+        }
+        final total = headerLength ?? expectedSize;
+        final sink = part.openWrite();
+        var received = 0;
+        try {
+          await for (final chunk in response) {
+            received += chunk.length;
+            if (received > maxBytes) {
+              throw HttpException(
+                t(
+                  'файл обновления слишком большой',
+                  'update file is too large',
+                ),
+                uri: Uri.parse(candidate),
+              );
+            }
+            sink.add(chunk);
+            onProgress?.call(received, total);
+          }
+        } finally {
+          await sink.close();
+        }
+        if (received < 1024 * 1024 ||
+            (expectedSize != null && received != expectedSize)) {
+          throw HttpException(
+            t('загрузка обновления не завершена', 'update download incomplete'),
+            uri: Uri.parse(candidate),
+          );
+        }
+        if (!await matchesDigest(part)) {
+          throw FormatException(
+            t(
+              'контрольная сумма обновления не совпала',
+              'update checksum mismatch',
+            ),
+          );
+        }
+        if (await target.exists()) {
+          await target.delete();
+        }
+        return await part.rename(target.path);
+      } catch (error) {
+        lastError = error;
+        if (await part.exists()) {
+          await part.delete();
         }
       } finally {
-        await sink.close();
+        client.close(force: true);
       }
-      if (await target.exists()) {
-        await target.delete();
-      }
-      return await part.rename(target.path);
-    } catch (error) {
-      if (await part.exists()) {
-        await part.delete();
-      }
-      rethrow;
-    } finally {
-      client.close(force: true);
     }
+    if (lastError is FormatException) {
+      throw lastError;
+    }
+    if (lastError is HttpException) {
+      throw lastError;
+    }
+    throw HttpException(
+      lastError == null
+          ? t('не удалось скачать обновление', 'could not download update')
+          : '${t('ошибка загрузки: ', 'download failed: ')}$lastError',
+      uri: Uri.parse(url),
+    );
+  }
+
+  static bool _validAssetUrl(String value) {
+    final uri = Uri.tryParse(value.trim());
+    if (uri == null || uri.scheme != 'https') {
+      return false;
+    }
+    if (uri.host.toLowerCase() != 'github.com') {
+      return false;
+    }
+    return uri.path.startsWith('/$_appRepo/releases/download/');
+  }
+
+  static bool _allowedDownloadHost(String host) {
+    final lower = host.toLowerCase();
+    return lower == 'github.com' ||
+        lower == 'objects.githubusercontent.com' ||
+        lower == 'release-assets.githubusercontent.com' ||
+        lower == 'gh-proxy.com' ||
+        lower == 'ghfast.top' ||
+        lower == 'ghproxy.net' ||
+        lower.endsWith('.githubusercontent.com') ||
+        lower.endsWith('.github.com');
+  }
+
+  static bool _validReleasePage(String value) {
+    final uri = Uri.tryParse(value);
+    if (uri == null || uri.scheme != 'https') {
+      return false;
+    }
+    if (uri.host.toLowerCase() != 'github.com') {
+      return false;
+    }
+    final path = uri.path.toLowerCase();
+    final base = '/$_appRepo/releases';
+    return path == base || path.startsWith('$base/');
   }
 
   static int compare(String left, String right) {

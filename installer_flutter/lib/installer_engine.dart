@@ -224,7 +224,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     for (final endpoint in mirrorCandidates(kApiLatest)) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 8)
-        ..userAgent = 'obhodfot-setup/1.3'
+        ..userAgent = 'obhodfot-setup/1.4'
         ..findProxy = ((_) => 'DIRECT');
       try {
         final request = await client
@@ -278,26 +278,34 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
       zips.sort((a, b) => _assetScore(b).compareTo(_assetScore(a)));
 
       if (zips.isNotEmpty) {
-        final asset = zips.first;
-        final url = (asset['browser_download_url'] ?? '').toString();
-        if (url.isNotEmpty) {
+        for (final asset in zips) {
+          final url = (asset['browser_download_url'] ?? '').toString().trim();
+          final name = (asset['name'] ?? '').toString().trim();
+          final size = (asset['size'] as num?)?.toInt();
+          if (name.isEmpty || !_validReleaseAssetUrl(url)) {
+            continue;
+          }
+          if (size != null &&
+              (size < 1024 * 1024 || size > 300 * 1024 * 1024)) {
+            continue;
+          }
           final release = AppRelease(
             version: _versionLabel(tag),
             tag: tag,
             source: 'latest',
             url: url,
-            size: (asset['size'] as num?)?.toInt(),
+            size: size,
             sha256: _parseSha256(asset['digest']),
             htmlUrl: htmlUrl,
           );
           log(
-            'release: ${release.version} ${asset['name']} '
+            'release: ${release.version} $name '
             '${release.size} bytes sha256=${release.sha256 ?? '-'}',
           );
           return release;
         }
       }
-      log('release has no .zip asset, falling back to main');
+      log('release has no valid .zip asset, falling back to main');
     }
 
     final local = _findLocalPayload();
@@ -342,6 +350,26 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     final value = tag.trim();
     if (value.isEmpty) return tr('Актуальная сборка', 'Latest build');
     return value.toLowerCase().startsWith('v') ? value : 'v$value';
+  }
+
+  static bool _validReleaseAssetUrl(String value) {
+    final uri = Uri.tryParse(value.trim());
+    if (uri == null || uri.scheme != 'https') return false;
+    if (uri.host.toLowerCase() != 'github.com') return false;
+    return uri.path.startsWith('/$kRepo/releases/download/');
+  }
+
+  static bool _allowedDownloadHost(String host) {
+    final lower = host.toLowerCase();
+    return lower == 'github.com' ||
+        lower == 'codeload.github.com' ||
+        lower == 'objects.githubusercontent.com' ||
+        lower == 'release-assets.githubusercontent.com' ||
+        lower == 'gh-proxy.com' ||
+        lower == 'ghfast.top' ||
+        lower == 'ghproxy.net' ||
+        lower.endsWith('.githubusercontent.com') ||
+        lower.endsWith('.github.com');
   }
 
   File? _findLocalPayload() {
@@ -628,6 +656,20 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         );
       }
 
+      onProgress(
+        0.98,
+        tr('Настройка автозапуска...', 'Setting up autostart...'),
+      );
+      final autostartReady = await _registerAutostart(installDir, exePath);
+      if (!autostartReady) {
+        warnings.add(
+          tr(
+            'Автозапуск ядра не настроен',
+            'Core autostart was not configured',
+          ),
+        );
+      }
+
       onProgress(1.0, tr('Установка завершена', 'Installation complete'));
       log('installed: $exePath');
 
@@ -812,7 +854,7 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'obhodfot-setup/1.3'
+      ..userAgent = 'obhodfot-setup/1.4'
       ..autoUncompress = false
       // Не зависим от системного прокси/VPN: прямое подключение, а при
       // недоступности сработают зеркала из kGitHubMirrors.
@@ -829,6 +871,16 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       final response = await request.close().timeout(
         const Duration(seconds: 20),
       );
+      for (final redirect in response.redirects) {
+        final location = redirect.location;
+        if (location.hasScheme &&
+            (location.scheme != 'https' ||
+                !_allowedDownloadHost(location.host))) {
+          throw InstallerException(
+            tr('Недопустимый адрес загрузки', 'Invalid download host'),
+          );
+        }
+      }
       if (response.statusCode != HttpStatus.ok) {
         throw InstallerException(
           tr(
@@ -838,7 +890,13 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
         );
       }
 
+      const maxBytes = 300 * 1024 * 1024;
       final reportedLength = response.contentLength;
+      if (reportedLength > maxBytes) {
+        throw InstallerException(
+          tr('Файл загрузки слишком большой', 'Download file is too large'),
+        );
+      }
       final total = reportedLength > 0 ? reportedLength : expectedTotal;
 
       sink = file.openWrite();
@@ -846,8 +904,13 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       var lastUpdate = DateTime.now();
 
       await for (final chunk in response.timeout(const Duration(seconds: 45))) {
-        sink.add(chunk);
         received += chunk.length;
+        if (received > maxBytes) {
+          throw InstallerException(
+            tr('Файл загрузки слишком большой', 'Download file is too large'),
+          );
+        }
+        sink.add(chunk);
         final now = DateTime.now();
         if (now.difference(lastUpdate).inMilliseconds >= 90) {
           lastUpdate = now;
@@ -864,7 +927,10 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
           tr('GitHub вернул пустой архив', 'GitHub returned an empty archive'),
         );
       }
-      if (reportedLength > 0 && received < reportedLength) {
+      if ((reportedLength > 0 && received < reportedLength) ||
+          (expectedTotal != null &&
+              expectedTotal > 0 &&
+              received != expectedTotal)) {
         throw InstallerException(
           tr('Загрузка архива прервалась', 'Archive download was interrupted'),
         );
@@ -942,6 +1008,36 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
       if (clean.isNotEmpty) fileNames[entry] = clean;
     }
 
+    // Защита от zip-бомб: ограничиваем число файлов и распакованный объём.
+    const int maxFiles = 4000;
+    const int maxFileBytes = 300 * 1024 * 1024;
+    const int maxTotalBytes = 512 * 1024 * 1024;
+    if (fileNames.length > maxFiles) {
+      throw InstallerException(
+        tr(
+          'В архиве слишком много файлов',
+          'The archive contains too many files',
+        ),
+      );
+    }
+    var declaredTotal = 0;
+    for (final entry in fileNames.keys) {
+      if (entry.size < 0 || entry.size > maxFileBytes) {
+        throw InstallerException(
+          tr(
+            'Файл в архиве слишком большой',
+            'A file in the archive is too large',
+          ),
+        );
+      }
+      declaredTotal += entry.size;
+      if (declaredTotal > maxTotalBytes) {
+        throw InstallerException(
+          tr('Архив слишком большой', 'The archive is too large'),
+        );
+      }
+    }
+
     var prefix = '';
     if (fileNames.isNotEmpty) {
       final values = fileNames.values.toList();
@@ -956,6 +1052,7 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
 
     final extracted = <String>[];
     var done = 0;
+    var extractedTotal = 0;
     final total = fileNames.length;
 
     for (final entry in archive) {
@@ -980,6 +1077,20 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
 
       await File(target).parent.create(recursive: true);
       final data = entry.readBytes() ?? Uint8List(0);
+      if (data.length > maxFileBytes) {
+        throw InstallerException(
+          tr(
+            'Файл в архиве слишком большой',
+            'A file in the archive is too large',
+          ),
+        );
+      }
+      extractedTotal += data.length;
+      if (extractedTotal > maxTotalBytes) {
+        throw InstallerException(
+          tr('Архив слишком большой', 'The archive is too large'),
+        );
+      }
       try {
         await _writeExtractedFile(File(target), data, relative);
       } on FileSystemException catch (e) {
@@ -1242,6 +1353,8 @@ Remove-Item -LiteralPath (Join-Path $desktop 'obhodfot.lnk') -Force
 $publicDesktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
 Remove-Item -LiteralPath (Join-Path $publicDesktop 'obhodfot.lnk') -Force
 Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'obhodfot' -Force
+& schtasks.exe /Delete /TN 'obhodfot-core' /F 2>$null | Out-Null
+Unregister-ScheduledTask -TaskName 'obhodfot-core' -Confirm:$false -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\obhodfot' -Recurse -Force
 $dir = __DIR__
 Remove-MpPreference -ExclusionPath $dir
@@ -1267,7 +1380,7 @@ Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList '/c', ('ping
         displayVersion = displayVersion.substring(1);
       }
       if (!RegExp(r'^\d').hasMatch(displayVersion)) {
-        displayVersion = '1.3.0';
+        displayVersion = '1.4.0';
       }
 
       final script =
@@ -1310,6 +1423,47 @@ try {
   // -------------------------------------------------------------------------
   // Запуск / ссылки
   // -------------------------------------------------------------------------
+  Future<bool> _registerAutostart(String installDir, String exePath) async {
+    final corePath = p.join(installDir, 'core.exe');
+    final script =
+        r'''
+$ErrorActionPreference = 'Stop'
+try {
+  $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+  New-Item -Path $run -Force | Out-Null
+  New-ItemProperty -Path $run -Name 'obhodfot' -Value __EXE_VALUE__ -PropertyType String -Force | Out-Null
+  $core = __CORE__
+  if (-not (Test-Path -LiteralPath $core)) {
+    Write-Output 'ERR core.exe not found'
+    exit 1
+  }
+  $user = "$env:USERDOMAIN\$env:USERNAME"
+  $action = New-ScheduledTaskAction -Execute $core -WorkingDirectory __DIR__
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERNAME"
+  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
+  Register-ScheduledTask -TaskName 'obhodfot-core' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Start-ScheduledTask -TaskName 'obhodfot-core' -ErrorAction SilentlyContinue
+  Write-Output 'OK'
+} catch {
+  Write-Output ('ERR ' + $_.Exception.Message)
+  exit 1
+}
+'''
+            .replaceAll('__EXE_VALUE__', _psQuote('"$exePath"'))
+            .replaceAll('__CORE__', _psQuote(corePath))
+            .replaceAll('__DIR__', _psQuote(installDir));
+
+    try {
+      final result = await _powershell(script);
+      log('autostart: ${result.exitCode} ${result.stdout}');
+      return result.exitCode == 0;
+    } catch (e) {
+      log('autostart error: $e');
+      return false;
+    }
+  }
+
   Future<void> launchInstalled(String exePath) async {
     final dir = File(exePath).parent.path;
     await Process.start(

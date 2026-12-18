@@ -8,6 +8,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,7 @@ const (
 	defaultListenAddress = "127.0.0.1:17890"
 
 	engineDirName = "troll_obhodfot"
-	coreVersion   = "1.3.0"
+	coreVersion   = "1.4.0"
 
 	winwsImage    = "winws2.exe"
 	legacyImage   = "winws.exe"
@@ -40,10 +41,11 @@ const (
 
 	createNoWindow  = 0x08000000
 	maxBodyBytes    = 4 << 20 // 4 MiB
-	maxCheckTargets = 64
+	maxCheckTargets = 128
 
-	runRegistryKey   = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-	runRegistryValue = "obhodfot"
+	runRegistryKey    = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+	runRegistryValue  = "obhodfot"
+	coreAutostartTask = "obhodfot-core"
 
 	cloudflareDNS1   = "1.1.1.1"
 	cloudflareDNS2   = "1.0.0.1"
@@ -82,7 +84,12 @@ var (
 
 	// settingsMu защищает appSettings.
 	settingsMu  sync.Mutex
-	appSettings = Settings{MinimizeToTray: true, AutoRestartNetwork: true}
+	appSettings = Settings{
+		AutostartWindows:   true,
+		AutostartBypass:    true,
+		MinimizeToTray:     true,
+		AutoRestartNetwork: true,
+	}
 
 	// autoMu защищает состояние автоподбора.
 	autoMu     sync.Mutex
@@ -97,10 +104,18 @@ var (
 var (
 	shell32           = syscall.NewLazyDLL("shell32.dll")
 	procIsUserAnAdmin = shell32.NewProc("IsUserAnAdmin")
+	adminOnce         sync.Once
+	adminCached       bool
 )
 
-// isAdmin — настоящая проверка прав администратора.
-func isAdmin() (admin bool) {
+// isAdmin — настоящая проверка прав администратора. Права процесса не
+// меняются во время работы, поэтому результат кэшируется.
+func isAdmin() bool {
+	adminOnce.Do(func() { adminCached = detectAdmin() })
+	return adminCached
+}
+
+func detectAdmin() (admin bool) {
 	defer func() {
 		if recover() != nil {
 			admin = canOpenPhysicalDrive()
@@ -323,6 +338,8 @@ func normalizePinnedProfiles(raw []string) []string {
 
 func loadSettings() Settings {
 	defaults := Settings{
+		AutostartWindows:   true,
+		AutostartBypass:    true,
 		MinimizeToTray:     true,
 		AutoRestartNetwork: true,
 		PinnedProfiles:     []string{},
@@ -335,12 +352,18 @@ func loadSettings() Settings {
 	if json.Unmarshal(data, &parsed) != nil {
 		return defaults
 	}
-	// В старых settings.json поля auto_restart_network ещё нет — включаем
-	// авто-перезапуск по умолчанию, но уважаем явное false.
+	// В старых settings.json полей автостарта может не быть — включаем
+	// автозапуск по умолчанию, но уважаем явное значение из файла.
 	var raw map[string]json.RawMessage
 	if json.Unmarshal(data, &raw) == nil {
 		if _, ok := raw["auto_restart_network"]; !ok {
 			parsed.AutoRestartNetwork = true
+		}
+		if _, ok := raw["autostart_windows"]; !ok {
+			parsed.AutostartWindows = true
+		}
+		if _, ok := raw["autostart_bypass"]; !ok {
+			parsed.AutostartBypass = true
 		}
 	}
 	parsed.LastProfile = strings.TrimSpace(parsed.LastProfile)
@@ -504,6 +527,79 @@ func removeAutostart() error {
 	).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("reg delete: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// migrateAutostartDefaults один раз включает автозапуск приложения и обхода
+// после обновления со старых версий, где эти флаги по умолчанию были выключены.
+// Дальше пользователь может выключить их в настройках — маркер не даст
+// включить их повторно.
+func migrateAutostartDefaults() {
+	marker := filepath.Join(cacheDir(), "autostart_v14.migrated")
+	if fileExists(marker) {
+		return
+	}
+	settingsMu.Lock()
+	next := appSettings
+	next.AutostartWindows = true
+	next.AutostartBypass = true
+	err := writeSettingsLocked(next)
+	if err == nil {
+		appSettings = next
+	}
+	settingsMu.Unlock()
+	if err == nil {
+		_ = os.WriteFile(marker, []byte("1\n"), 0o644)
+		logLine("autostart defaults migrated: windows=true bypass=true")
+	} else {
+		logLine("autostart defaults migration skipped: %v", err)
+	}
+}
+
+func coreAutostartRegistered() bool {
+	return hiddenCommand("schtasks", "/Query", "/TN", coreAutostartTask).Run() == nil
+}
+
+// registerCoreAutostart создаёт задачу планировщика для фонового запуска
+// core.exe при входе в Windows с правами администратора — без запроса UAC.
+func registerCoreAutostart() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	exe, err = filepath.Abs(exe)
+	if err != nil {
+		return err
+	}
+	if !fileExists(exe) {
+		return errors.New("не найден core.exe для автозапуска")
+	}
+	out, err := hiddenCommand(
+		"schtasks", "/Create",
+		"/TN", coreAutostartTask,
+		"/TR", `"`+exe+`"`,
+		"/SC", "ONLOGON",
+		"/RL", "HIGHEST",
+		"/F",
+	).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schtasks create: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func removeCoreAutostart() error {
+	if !coreAutostartRegistered() {
+		return nil
+	}
+	out, err := hiddenCommand(
+		"schtasks", "/Delete",
+		"/TN", coreAutostartTask,
+		"/F",
+	).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("schtasks delete: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -1500,15 +1596,15 @@ func testProfileOnce(name string) autotestResult {
 
 	// Даём winws2.exe 500 мс, затем до 1 секунды ждём появления процесса.
 	time.Sleep(500 * time.Millisecond)
-	if !isEngineRunning() {
+	if !isEngineRunningNow() {
 		for i := 0; i < 5; i++ {
 			time.Sleep(200 * time.Millisecond)
-			if isEngineRunning() {
+			if isEngineRunningNow() {
 				break
 			}
 		}
 	}
-	if !isEngineRunning() {
+	if !isEngineRunningNow() {
 		opMu.Lock()
 		killEngineLocked()
 		opMu.Unlock()
@@ -1546,25 +1642,29 @@ func testProfileOnce(name string) autotestResult {
 
 func runConnectivityChecks() []autotestCheck {
 	results := make([]autotestCheck, len(autotestURLs))
-	var wg sync.WaitGroup
+	transport := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		IdleConnTimeout:       10 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   2,
+	}
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	defer transport.CloseIdleConnections()
 
+	var wg sync.WaitGroup
 	for index, url := range autotestURLs {
 		wg.Add(1)
 		go func(index int, url string) {
 			defer wg.Done()
-			client := &http.Client{
-				Timeout: 5 * time.Second,
-				Transport: &http.Transport{
-					Proxy:                 nil,
-					DisableKeepAlives:     true,
-					TLSHandshakeTimeout:   5 * time.Second,
-					ResponseHeaderTimeout: 5 * time.Second,
-					ForceAttemptHTTP2:     true,
-				},
-				CheckRedirect: func(req *http.Request, via []*http.Request) error {
-					return http.ErrUseLastResponse
-				},
-			}
 			started := time.Now()
 			response, err := client.Get(url)
 			latency := int(time.Since(started).Milliseconds())
@@ -1679,14 +1779,40 @@ func hiddenCommand(name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
+var (
+	engineCheckMu  sync.Mutex
+	engineCheckAt  time.Time
+	engineCheckVal bool
+)
+
 // isEngineRunning проверяет, что winws2.exe реально висит в памяти.
+// Короткий кэш нужен, чтобы частый /status не запускал tasklist каждый раз.
 func isEngineRunning() bool {
+	return checkEngineRunning(true)
+}
+
+// isEngineRunningNow — проверка без кэша для запуска/остановки/удаления.
+func isEngineRunningNow() bool {
+	return checkEngineRunning(false)
+}
+
+func checkEngineRunning(useCache bool) bool {
+	engineCheckMu.Lock()
+	defer engineCheckMu.Unlock()
+	if useCache && time.Since(engineCheckAt) < 3*time.Second {
+		return engineCheckVal
+	}
 	cmd := hiddenCommand("tasklist", "/FI", "IMAGENAME eq "+winwsImage, "/NH", "/FO", "CSV")
 	out, err := cmd.Output()
-	if err != nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(string(out)), strings.ToLower(winwsImage))
+	engineCheckVal = err == nil && strings.Contains(strings.ToLower(string(out)), strings.ToLower(winwsImage))
+	engineCheckAt = time.Now()
+	return engineCheckVal
+}
+
+func invalidateEngineCheck() {
+	engineCheckMu.Lock()
+	engineCheckAt = time.Time{}
+	engineCheckMu.Unlock()
 }
 
 func killImage(image string) {
@@ -1712,12 +1838,12 @@ func killEngineLocked() bool {
 	}
 
 	for i := 0; i < 30; i++ {
-		if !isEngineRunning() {
+		if !isEngineRunningNow() {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if isEngineRunning() {
+	if isEngineRunningNow() {
 		logLine("killEngine: %s still running after kill", winwsImage)
 		return false
 	}
@@ -1726,6 +1852,7 @@ func killEngineLocked() bool {
 	activeProfile = ""
 	mu.Unlock()
 	clearState()
+	invalidateEngineCheck()
 	return true
 }
 
@@ -1778,6 +1905,7 @@ func launchProfile(batPath string) (*exec.Cmd, error) {
 			mu.Unlock()
 		}
 
+		invalidateEngineCheck()
 		if waitErr != nil {
 			logLine("engine process finished: %v", waitErr)
 		} else {
@@ -1805,12 +1933,12 @@ func startProfileLocked(name string) (int, error) {
 
 	started := false
 	time.Sleep(400 * time.Millisecond)
-	if isEngineRunning() {
+	if isEngineRunningNow() {
 		started = true
 	} else {
 		for i := 0; i < 8; i++ {
 			time.Sleep(200 * time.Millisecond)
-			if isEngineRunning() {
+			if isEngineRunningNow() {
 				started = true
 				break
 			}
@@ -1834,6 +1962,7 @@ func startProfileLocked(name string) (int, error) {
 	mu.Lock()
 	activeProfile = name
 	mu.Unlock()
+	invalidateEngineCheck()
 	saveState(name)
 	setLastProfile(name)
 	return pid, nil
@@ -2501,6 +2630,99 @@ type serviceCheckResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
+func isBlockedHostname(host string) bool {
+	if host == "" || host == "localhost" {
+		return true
+	}
+	for _, suffix := range []string{".localhost", ".local", ".internal", ".home.arpa", ".lan"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPublicIP запрещает внутренние, служебные и документационные диапазоны.
+func isPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		switch {
+		case v4[0] == 0:
+			return false
+		case v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127: // CGNAT
+			return false
+		case v4[0] == 192 && v4[1] == 0 && v4[2] == 0: // 192.0.0.0/24
+			return false
+		case v4[0] == 198 && (v4[1] == 18 || v4[1] == 19): // benchmarking
+			return false
+		case v4[0] >= 224:
+			return false
+		}
+		return true
+	}
+	// Документационный IPv6 2001:db8::/32.
+	if len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
+		return false
+	}
+	return ip.IsGlobalUnicast()
+}
+
+var checkDialer = &net.Dialer{
+	Timeout:   2 * time.Second,
+	KeepAlive: 30 * time.Second,
+}
+
+// safeDialContext резолвит имя и подключается только к публичным адресам,
+// чтобы DNS-имя не могло перенаправить проверку сервисов во внутреннюю сеть.
+func safeDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicIP(ip) {
+			return nil, errors.New("внутренние адреса проверять нельзя")
+		}
+		return checkDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	if isBlockedHostname(host) {
+		return nil, errors.New("локальные адреса проверять нельзя")
+	}
+
+	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	addresses, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, entry := range addresses {
+		if !isPublicIP(entry.IP) {
+			continue
+		}
+		conn, dialErr := checkDialer.DialContext(
+			ctx, network, net.JoinHostPort(entry.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("домен не разрешается в публичный IP")
+}
+
 func normalizeCheckURL(raw string) (string, error) {
 	value := strings.TrimSpace(raw)
 	if value == "" {
@@ -2519,14 +2741,15 @@ func normalizeCheckURL(raw string) (string, error) {
 		return "", errors.New("поддерживаются только http/https: " + raw)
 	}
 	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	if isBlockedHostname(host) {
 		return "", errors.New("локальные адреса проверять нельзя: " + raw)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		if !isPublicIP(ip) {
 			return "", errors.New("внутренние адреса проверять нельзя: " + raw)
 		}
+	} else if !strings.Contains(host, ".") {
+		return "", errors.New("локальные адреса проверять нельзя: " + raw)
 	}
 	if parsed.User != nil {
 		return "", errors.New("URL с логином/паролем не поддерживается: " + raw)
@@ -2879,7 +3102,7 @@ func handleCheckServices(w http.ResponseWriter, r *http.Request) {
 		targets = append(targets, defaultCheckURLs...)
 	}
 	if len(targets) > maxCheckTargets {
-		writeError(w, http.StatusBadRequest, "слишком много адресов для проверки (максимум 64)")
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("слишком много адресов для проверки (максимум %d)", maxCheckTargets))
 		return
 	}
 
@@ -2906,10 +3129,21 @@ func handleCheckServices(w http.ResponseWriter, r *http.Request) {
 	client := &http.Client{
 		Timeout: 2500 * time.Millisecond,
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 nil,
+			DialContext:           safeDialContext,
 			ForceAttemptHTTP2:     true,
 			TLSHandshakeTimeout:   2500 * time.Millisecond,
 			ResponseHeaderTimeout: 2500 * time.Millisecond,
+			IdleConnTimeout:       10 * time.Second,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   2,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 4 {
+				return errors.New("слишком много перенаправлений")
+			}
+			_, err := normalizeCheckURL(req.URL.String())
+			return err
 		},
 	}
 	defer client.CloseIdleConnections()
@@ -2983,6 +3217,18 @@ func handleStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "идёт автоподбор профилей — дождитесь завершения")
 		return
 	}
+	mu.Lock()
+	currentProfile := activeProfile
+	mu.Unlock()
+	if strings.EqualFold(currentProfile, name) && isEngineRunningNow() {
+		opMu.Unlock()
+		writeJSON(w, http.StatusOK, okResponse{
+			OK:      true,
+			Profile: name,
+			Running: true,
+		})
+		return
+	}
 	logLine("start requested: %s", name)
 	pid, err := startProfileLocked(name)
 	opMu.Unlock()
@@ -3020,7 +3266,7 @@ func handleStop(w http.ResponseWriter, r *http.Request) {
 	stopped := killEngineLocked()
 	opMu.Unlock()
 
-	if !stopped || isEngineRunning() {
+	if !stopped || isEngineRunningNow() {
 		writeError(w, http.StatusInternalServerError, winwsImage+" всё ещё работает")
 		return
 	}
@@ -3138,7 +3384,7 @@ func handleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	mu.Unlock()
 
 	if isActive {
-		if !killEngineLocked() || isEngineRunning() {
+		if !killEngineLocked() || isEngineRunningNow() {
 			writeError(w, http.StatusInternalServerError, "не удалось остановить активный профиль перед удалением")
 			return
 		}
@@ -3256,10 +3502,16 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "автозапуск: "+err.Error())
 			return
 		}
-	} else if current.AutostartWindows || autostartRegistered() {
+		if err := registerCoreAutostart(); err != nil {
+			warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
+		}
+	} else if current.AutostartWindows || autostartRegistered() || coreAutostartRegistered() {
 		if err := removeAutostart(); err != nil {
 			writeError(w, http.StatusInternalServerError, "автозапуск: "+err.Error())
 			return
+		}
+		if err := removeCoreAutostart(); err != nil {
+			warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
 		}
 	}
 
@@ -3293,11 +3545,12 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.AutoRestartNetwork)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                   true,
-		"settings":             next,
-		"warnings":             warnings,
-		"dns":                  dnsApplied,
-		"autostart_registered": autostartRegistered(),
+		"ok":                        true,
+		"settings":                  next,
+		"warnings":                  warnings,
+		"dns":                       dnsApplied,
+		"autostart_registered":      autostartRegistered(),
+		"core_autostart_registered": coreAutostartRegistered(),
 	})
 }
 
@@ -3424,6 +3677,13 @@ func handleAutotestCancel(w http.ResponseWriter, r *http.Request) {
 func localGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		w.Header().Set("Cache-Control", "no-store")
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			writeError(w, http.StatusForbidden, "forbidden fetch site")
+			return
+		}
 		host := r.Host
 		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
 			host = parsedHost
@@ -3568,6 +3828,41 @@ func watchNetworkChanges() {
 // main
 // ---------------------------------------------------------------------------
 
+// autoStartProfileOnStartup запускает обход при старте core.exe, если в
+// настройках включён автозапуск обхода. Использует последний профиль.
+func autoStartProfileOnStartup() {
+	settings := currentSettings()
+	if !settings.AutostartBypass || !isAdmin() || !engineFound() || autotestRunning() {
+		return
+	}
+	if isEngineRunning() {
+		return
+	}
+	names := listProfileNames()
+	if len(names) == 0 {
+		return
+	}
+	profile := strings.TrimSpace(settings.LastProfile)
+	if profile == "" || !fileExists(filepath.Join(profilesDir, profile)) {
+		profile = names[0]
+	}
+	if name, err := validateProfileName(profile); err == nil {
+		profile = name
+	} else {
+		return
+	}
+
+	opMu.Lock()
+	defer opMu.Unlock()
+	if autotestRunning() || isEngineRunning() {
+		return
+	}
+	logLine("startup autostart bypass: %s", profile)
+	if _, err := startProfileLocked(profile); err != nil {
+		logLine("startup autostart bypass failed: %v", err)
+	}
+}
+
 func main() {
 	listenAddress := strings.TrimSpace(os.Getenv("OBHODFOT_ADDR"))
 	if listenAddress == "" {
@@ -3588,6 +3883,7 @@ func main() {
 	rotateLog()
 
 	appSettings = loadSettings()
+	migrateAutostartDefaults()
 
 	logLine("core starting, engine root: %s", engineRoot)
 	logLine("admin: %v, engine found: %v", isAdmin(), engineFound())
@@ -3600,13 +3896,17 @@ func main() {
 		clearState()
 	}
 
-	// Автозапуск с Windows: если включён, чиним/обновляем запись в реестре.
+	// Автозапуск с Windows: если включён, чиним/обновляем запись в реестре
+	// и задачу планировщика для core.exe (запуск без UAC).
 	if appSettings.AutostartWindows {
 		target := detectAppExe()
 		if strings.EqualFold(filepath.Base(target), "core.exe") {
 			logLine("startup autostart repair skipped: obhodfot.exe not found, keeping registry value")
 		} else if err := setAutostart(target); err != nil {
 			logLine("startup autostart repair failed: %v", err)
+		}
+		if err := registerCoreAutostart(); err != nil {
+			logLine("startup core autostart repair failed: %v", err)
 		}
 	}
 
@@ -3653,6 +3953,13 @@ func main() {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+
+	// Если включён автозапуск обхода — поднимаем сохранённый профиль сразу,
+	// не дожидаясь открытия окна приложения.
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		autoStartProfileOnStartup()
+	}()
 
 	// Авто-перезапуск обхода после смены сети или выхода из сна.
 	go watchNetworkChanges()

@@ -22,6 +22,7 @@ const (
 	uninstallKey  = `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\obhodfot`
 	runKey        = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 	runValue      = "obhodfot"
+	coreTask      = "obhodfot-core"
 )
 
 const (
@@ -292,6 +293,7 @@ foreach ($p in $paths | Select-Object -Unique) {
 
 func removeAutostart() {
 	runHidden("reg.exe", "delete", runKey, "/v", runValue, "/f")
+	runHidden("schtasks.exe", "/Delete", "/TN", coreTask, "/F")
 }
 
 func removeRegistryKey(key string) {
