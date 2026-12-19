@@ -23,14 +23,14 @@ const String kUninstallRegKey =
 const String kInstallMarker = '.obhodfot_install';
 
 // Зеркала GitHub для случаев, когда прямой доступ к release-assets
-// недоступен (например, без VPN). Скачанный файл всегда проверяется по
-// SHA-256 из ответа GitHub API, если контрольная сумма там указана.
+// недоступен (например, без VPN). Метаданные релиза запрашиваются только
+// напрямую с api.github.com. Зеркало допустимо только для загрузки файла,
+// SHA-256 которого получен из доверенного ответа GitHub API.
 const List<String> kGitHubMirrors = [
   'https://gh-proxy.com/',
   'https://ghfast.top/',
   'https://ghproxy.net/',
 ];
-const String kApiMirror = 'https://gh-proxy.com/';
 
 // ---------------------------------------------------------------------------
 // Модели
@@ -208,9 +208,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     final uri = Uri.tryParse(url);
     if (uri == null) return result;
     final host = uri.host.toLowerCase();
-    if (host == 'api.github.com') {
-      result.add('$kApiMirror$url');
-    } else if (host == 'github.com' ||
+    if (host == 'github.com' ||
         host == 'raw.githubusercontent.com' ||
         host == 'codeload.github.com') {
       for (final mirror in kGitHubMirrors) {
@@ -221,10 +219,11 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
   }
 
   Future<Map<String, dynamic>?> _fetchReleaseJson() async {
-    for (final endpoint in mirrorCandidates(kApiLatest)) {
+    // Метаданные релиза — только напрямую с api.github.com.
+    for (final endpoint in <String>[kApiLatest]) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 8)
-        ..userAgent = 'obhodfot-setup/1.4'
+        ..userAgent = 'obhodfot-setup/1.5'
         ..findProxy = ((_) => 'DIRECT');
       try {
         final request = await client
@@ -331,8 +330,8 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     final value = (digest ?? '').toString().trim();
     const prefix = 'sha256:';
     if (value.toLowerCase().startsWith(prefix)) {
-      final hash = value.substring(prefix.length).trim();
-      if (hash.length == 64) return hash.toLowerCase();
+      final hash = value.substring(prefix.length).trim().toLowerCase();
+      if (RegExp(r'^[0-9a-f]{64}$').hasMatch(hash)) return hash;
     }
     return null;
   }
@@ -797,10 +796,16 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
     required void Function(int received, int? total) onProgress,
   }) async {
     final candidates = mirrorCandidates(uri.toString());
+    final hasDigest = expectedSha256 != null && expectedSha256.isNotEmpty;
     Object? lastError;
 
     for (var index = 0; index < candidates.length; index++) {
       final candidate = candidates[index];
+      // Через зеркало качаем только файл с известной контрольной суммой.
+      if (index > 0 && !hasDigest) {
+        log('mirror skipped (no sha256): $candidate');
+        continue;
+      }
       final file = File(p.join(tempDir.path, 'obhodfot-latest-$index.zip'));
       try {
         await _downloadOnce(
@@ -854,7 +859,7 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'obhodfot-setup/1.4'
+      ..userAgent = 'obhodfot-setup/1.5'
       ..autoUncompress = false
       // Не зависим от системного прокси/VPN: прямое подключение, а при
       // недоступности сработают зеркала из kGitHubMirrors.
@@ -1380,7 +1385,7 @@ Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList '/c', ('ping
         displayVersion = displayVersion.substring(1);
       }
       if (!RegExp(r'^\d').hasMatch(displayVersion)) {
-        displayVersion = '1.4.0';
+        displayVersion = '1.5.0';
       }
 
       final script =

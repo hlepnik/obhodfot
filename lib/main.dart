@@ -36,7 +36,7 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
-const String _appVersion = '1.4.0';
+const String _appVersion = '1.5.0';
 const String _appRepo = 'hlepnik/obhodfot';
 
 Future<void> main() async {
@@ -419,40 +419,86 @@ class _CoreApi {
     ..idleTimeout = const Duration(seconds: 15)
     ..maxConnectionsPerHost = 4;
 
+  String? _cachedToken;
+
+  Future<String?> _readToken({bool force = false}) async {
+    if (!force && _cachedToken != null) {
+      return _cachedToken;
+    }
+    try {
+      final base =
+          Platform.environment['LOCALAPPDATA'] ??
+          Platform.environment['TEMP'] ??
+          Directory.systemTemp.path;
+      final separator = Platform.pathSeparator;
+      final file = File('$base${separator}obhodfot${separator}core.token');
+      if (!await file.exists()) {
+        return null;
+      }
+      final token = (await file.readAsString()).trim();
+      if (token.isEmpty) {
+        return null;
+      }
+      _cachedToken = token;
+      return token;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _invalidateToken() {
+    _cachedToken = null;
+  }
+
   Future<Map<String, dynamic>?> _request(
     String method,
     String path, {
     Map<String, dynamic>? body,
     Duration timeout = _timeout,
   }) async {
-    try {
-      final request = await _client
-          .openUrl(method, Uri.parse('http://$_host:$_port$path'))
-          .timeout(timeout);
-      if (body != null) {
-        request.headers.contentType = ContentType.json;
-        request.write(jsonEncode(body));
-      }
-      final response = await request.close().timeout(timeout);
-      final text = await response
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .join()
-          .timeout(timeout);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final token = await _readToken(force: attempt > 0);
+        final request = await _client
+            .openUrl(method, Uri.parse('http://$_host:$_port$path'))
+            .timeout(timeout);
+        if (token != null) {
+          request.headers.set('X-Obhodfot-Token', token);
+        }
+        if (body != null) {
+          request.headers.contentType = ContentType.json;
+          request.write(jsonEncode(body));
+        }
+        final response = await request.close().timeout(timeout);
+        final text = await response
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .join()
+            .timeout(timeout);
 
-      Map<String, dynamic> data;
-      if (text.trim().isEmpty) {
-        data = <String, dynamic>{};
-      } else {
-        final decoded = jsonDecode(text);
-        data = decoded is Map<String, dynamic>
-            ? decoded
-            : <String, dynamic>{'data': decoded};
+        // core.exe мог перезапуститься с новым токеном — перечитываем
+        // файл и повторяем запрос один раз.
+        if ((response.statusCode == 401 || response.statusCode == 403) &&
+            attempt == 0) {
+          _invalidateToken();
+          continue;
+        }
+
+        Map<String, dynamic> data;
+        if (text.trim().isEmpty) {
+          data = <String, dynamic>{};
+        } else {
+          final decoded = jsonDecode(text);
+          data = decoded is Map<String, dynamic>
+              ? decoded
+              : <String, dynamic>{'data': decoded};
+        }
+        data['_status'] = response.statusCode;
+        return data;
+      } catch (_) {
+        return null;
       }
-      data['_status'] = response.statusCode;
-      return data;
-    } catch (_) {
-      return null;
     }
+    return null;
   }
 
   Future<Map<String, dynamic>?> status() => _request('GET', '/status');
@@ -642,6 +688,58 @@ class _CoreApi {
     );
   }
 
+  Future<Map<String, dynamic>?> autotestSkip() {
+    return _request(
+      'POST',
+      '/autotest/skip',
+      body: const <String, dynamic>{},
+      timeout: const Duration(seconds: 4),
+    );
+  }
+
+  Future<Map<String, dynamic>?> systemStatus() {
+    return _request(
+      'GET',
+      '/system/status',
+      timeout: const Duration(seconds: 8),
+    );
+  }
+
+  Future<Map<String, dynamic>?> integrity() {
+    return _request(
+      'GET',
+      '/integrity',
+      timeout: const Duration(seconds: 15),
+    );
+  }
+
+  Future<Map<String, dynamic>?> repairInstall() {
+    return _request(
+      'POST',
+      '/install/repair',
+      body: const <String, dynamic>{},
+      timeout: const Duration(seconds: 40),
+    );
+  }
+
+  Future<Map<String, dynamic>?> backupExport(String path) {
+    return _request(
+      'POST',
+      '/backup/export',
+      body: <String, dynamic>{'path': path},
+      timeout: const Duration(seconds: 25),
+    );
+  }
+
+  Future<Map<String, dynamic>?> backupImport(String path) {
+    return _request(
+      'POST',
+      '/backup/import',
+      body: <String, dynamic>{'path': path},
+      timeout: const Duration(seconds: 35),
+    );
+  }
+
   String? errorOf(Map<String, dynamic>? response, String fallback) {
     return _errorOf(response, fallback);
   }
@@ -691,11 +789,18 @@ class _HomeScreenState extends State<_HomeScreen>
   bool _runOnOpen = false;
   bool _minimizeToTray = false;
   bool _dnsProtection = false;
+  String _dnsProvider = 'cloudflare';
+  String _dnsCustomPrimary = '';
+  String _dnsCustomSecondary = '';
+  String _dnsCustomDoH = '';
   bool _autoRestartNetwork = true;
   bool _settingsLoaded = false;
   bool _autoBypassStarted = false;
   String? _lastProfile;
   String? _settingsNote;
+  Map<String, dynamic>? _dnsState;
+  Map<String, dynamic>? _autostartState;
+  Map<String, dynamic>? _serviceState;
 
   // Защита от спама модальных окон и повторных запусков процессов.
   bool _isDialogOpen = false;
@@ -704,6 +809,7 @@ class _HomeScreenState extends State<_HomeScreen>
   bool _importing = false;
   bool _settingsSaving = false;
   StateSetter? _profilesDialogSetState;
+  StateSetter? _settingsDialogSetState;
 
   // Автоподбор профилей.
   bool _isAutoTesting = false;
@@ -1331,6 +1437,16 @@ class _HomeScreenState extends State<_HomeScreen>
     _runOnOpen = raw['autostart_bypass'] == true;
     _minimizeToTray = raw['minimize_to_tray'] == true;
     _dnsProtection = raw['dns_protection'] == true;
+    final provider = raw['dns_provider'];
+    _dnsProvider = provider is String && provider.trim().isNotEmpty
+        ? provider.trim().toLowerCase()
+        : 'cloudflare';
+    final primary = raw['dns_custom_primary'];
+    _dnsCustomPrimary = primary is String ? primary : '';
+    final secondary = raw['dns_custom_secondary'];
+    _dnsCustomSecondary = secondary is String ? secondary : '';
+    final doh = raw['dns_custom_doh'];
+    _dnsCustomDoH = doh is String ? doh : '';
     // Поле появилось в 1.3.0: для старых settings.json считаем включённым.
     _autoRestartNetwork = raw['auto_restart_network'] != false;
     final last = raw['last_profile'];
@@ -1351,9 +1467,43 @@ class _HomeScreenState extends State<_HomeScreen>
     setState(() {
       _settingsLoaded = true;
       _applySettingsSnapshot(raw);
+      final dnsState = response['dns_state'];
+      if (dnsState is Map) {
+        _dnsState = Map<String, dynamic>.from(dnsState);
+      }
     });
     unawaited(_updateTrayMenu());
+    unawaited(_refreshSystemStatus());
     await _maybeAutoStartBypass();
+  }
+
+  Future<void> _refreshSystemStatus() async {
+    final response = await _api.systemStatus();
+    if (!mounted) {
+      return;
+    }
+    if (response == null || response['_status'] != 200) {
+      return;
+    }
+    final raw = response['status'];
+    if (raw is! Map) {
+      return;
+    }
+    setState(() {
+      final dns = raw['dns'];
+      if (dns is Map) {
+        _dnsState = Map<String, dynamic>.from(dns);
+      }
+      final autostart = raw['autostart'];
+      if (autostart is Map) {
+        _autostartState = Map<String, dynamic>.from(autostart);
+      }
+      final service = raw['service'];
+      if (service is Map) {
+        _serviceState = Map<String, dynamic>.from(service);
+      }
+    });
+    _settingsDialogSetState?.call(() {});
   }
 
   Future<bool> _pushSettings({String? okNote}) async {
@@ -1362,6 +1512,10 @@ class _HomeScreenState extends State<_HomeScreen>
       'autostart_bypass': _runOnOpen,
       'minimize_to_tray': _minimizeToTray,
       'dns_protection': _dnsProtection,
+      'dns_provider': _dnsProvider,
+      'dns_custom_primary': _dnsCustomPrimary,
+      'dns_custom_secondary': _dnsCustomSecondary,
+      'dns_custom_doh': _dnsCustomDoH,
       'auto_restart_network': _autoRestartNetwork,
       'last_profile': _lastProfile ?? '',
       'app_path': Platform.resolvedExecutable,
@@ -1382,6 +1536,10 @@ class _HomeScreenState extends State<_HomeScreen>
     if (raw is Map) {
       setState(() => _applySettingsSnapshot(raw));
     }
+    final dnsState = response?['dns_state'];
+    if (dnsState is Map) {
+      setState(() => _dnsState = Map<String, dynamic>.from(dnsState));
+    }
     final warnings = response?['warnings'];
     final warningText = warnings is List
         ? warnings
@@ -1395,7 +1553,70 @@ class _HomeScreenState extends State<_HomeScreen>
           : (okNote ?? t('Настройки сохранены', 'Settings saved'));
     });
     unawaited(_updateTrayMenu());
+    unawaited(_refreshSystemStatus());
     return true;
+  }
+
+  Future<bool> _applyDnsSettings({
+    required String provider,
+    required String primary,
+    required String secondary,
+    required String doh,
+  }) async {
+    if (_settingsSaving) {
+      return false;
+    }
+    _settingsSaving = true;
+    final previous = (
+      _dnsProvider,
+      _dnsCustomPrimary,
+      _dnsCustomSecondary,
+      _dnsCustomDoH,
+    );
+    try {
+      setState(() {
+        _dnsProvider = provider;
+        _dnsCustomPrimary = primary;
+        _dnsCustomSecondary = secondary;
+        _dnsCustomDoH = doh;
+      });
+      _settingsDialogSetState?.call(() {});
+      final ready = await _ensureBackend();
+      if (!ready) {
+        if (mounted) {
+          setState(() {
+            _dnsProvider = previous.$1;
+            _dnsCustomPrimary = previous.$2;
+            _dnsCustomSecondary = previous.$3;
+            _dnsCustomDoH = previous.$4;
+            _settingsNote = t(
+              'core.exe не отвечает — настройка не сохранена',
+              'core.exe is not responding — setting was not saved',
+            );
+          });
+        }
+        _settingsDialogSetState?.call(() {});
+        return false;
+      }
+      final ok = await _pushSettings(
+        okNote: t('Параметры DNS сохранены', 'DNS settings saved'),
+      );
+      if (!ok) {
+        if (mounted) {
+          setState(() {
+            _dnsProvider = previous.$1;
+            _dnsCustomPrimary = previous.$2;
+            _dnsCustomSecondary = previous.$3;
+            _dnsCustomDoH = previous.$4;
+          });
+        }
+        await _loadSettings();
+        _settingsDialogSetState?.call(() {});
+      }
+      return ok;
+    } finally {
+      _settingsSaving = false;
+    }
   }
 
   Future<void> _changeSetting(String key, bool value) async {
@@ -2054,6 +2275,20 @@ class _HomeScreenState extends State<_HomeScreen>
     await _api.autotestCancel();
   }
 
+  Future<void> _skipAutotestProfile() async {
+    if (!_isAutoTesting) {
+      return;
+    }
+    final current = _autoTestCurrent;
+    setState(
+      () => _autoTestMessage = current == null
+          ? t('Пропуск профиля...', 'Skipping profile...')
+          : t('Пропуск: $current', 'Skipping: $current'),
+    );
+    _profilesDialogSetState?.call(() {});
+    await _api.autotestSkip();
+  }
+
   // -------------------------------------------------------------------------
   // Обновление баз и пресеты
   // -------------------------------------------------------------------------
@@ -2266,6 +2501,257 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     } catch (_) {
       return null;
     }
+  }
+
+  Future<String?> _pickFileDialog({
+    required bool save,
+    required String title,
+    required String filter,
+    String? defaultName,
+  }) async {
+    String psQuote(String value) => value.replaceAll("'", "''");
+    final dialogClass = save ? 'SaveFileDialog' : 'OpenFileDialog';
+    final defaultLine = save && defaultName != null && defaultName.isNotEmpty
+        ? "\$dialog.FileName = '${psQuote(defaultName)}'\n"
+        : '';
+    final overwriteLine = save
+        ? '\$dialog.OverwritePrompt = \$true\n'
+        : '';
+    final script =
+        '''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+\$dialog = New-Object System.Windows.Forms.$dialogClass
+\$dialog.Title = '${psQuote(title)}'
+\$dialog.Filter = '${psQuote(filter)}'
+$defaultLine$overwriteLine\$dialog.Multiselect = \$false
+if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write(\$dialog.FileName)
+}
+''';
+    try {
+      final result = await Process.run(
+        'powershell',
+        <String>[
+          '-NoProfile',
+          '-STA',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          script,
+        ],
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+      ).timeout(const Duration(seconds: 120));
+      final output = result.stdout.toString().trim();
+      return output.isEmpty ? null : output;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String> _exportBackup() async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      return t('core.exe не отвечает', 'core.exe is not responding');
+    }
+    final now = DateTime.now();
+    final stamp =
+        '${now.year.toString().padLeft(4, '0')}-'
+        '${now.month.toString().padLeft(2, '0')}-'
+        '${now.day.toString().padLeft(2, '0')}';
+    final path = await _pickFileDialog(
+      save: true,
+      title: t('Сохранить резервную копию', 'Save backup'),
+      filter: 'obhodfot backup (*.zip)|*.zip',
+      defaultName: 'obhodfot-backup-$stamp.zip',
+    );
+    if (path == null) {
+      return t('Экспорт отменён', 'Export cancelled');
+    }
+    final response = await _api.backupExport(path);
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
+    if (error != null) {
+      final text = t('Ошибка экспорта: $error', 'Export error: $error');
+      if (mounted) {
+        setState(() => _settingsNote = _friendlyError(error));
+      }
+      return text;
+    }
+    final savedPath = response?['path'];
+    final count = (response?['profiles'] as num?)?.toInt() ?? 0;
+    final text = t(
+      'Резервная копия сохранена: ${savedPath ?? path} • профилей: $count',
+      'Backup saved: ${savedPath ?? path} • profiles: $count',
+    );
+    if (mounted) {
+      setState(() => _settingsNote = text);
+    }
+    return text;
+  }
+
+  Future<String> _importBackup() async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      return t('core.exe не отвечает', 'core.exe is not responding');
+    }
+    final path = await _pickFileDialog(
+      save: false,
+      title: t('Выбрать резервную копию', 'Choose backup'),
+      filter: 'obhodfot backup (*.zip)|*.zip',
+    );
+    if (path == null) {
+      return t('Импорт отменён', 'Import cancelled');
+    }
+    if (!mounted) {
+      return t('Импорт отменён', 'Import cancelled');
+    }
+    final confirmed =
+        await _showSpringDialogOn<bool>(
+          context,
+          (dialogContext) => _ConfirmDialog(
+            title: t('Импортировать резервную копию?', 'Import backup?'),
+            message: t(
+              'Профили и настройки из архива заменят текущие. '
+                  'Продолжить?',
+              'Profiles and settings from the archive will replace the '
+                  'current ones. Continue?',
+            ),
+            confirmLabel: t('Импортировать', 'Import'),
+          ),
+        ) ??
+        false;
+    if (!confirmed) {
+      return t('Импорт отменён', 'Import cancelled');
+    }
+    final response = await _api.backupImport(path);
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
+    if (error != null) {
+      final text = t('Ошибка импорта: $error', 'Import error: $error');
+      if (mounted) {
+        setState(() => _settingsNote = _friendlyError(error));
+      }
+      return text;
+    }
+    await _loadSettings();
+    await _reloadProfiles();
+    await _refreshStatusQuiet();
+    unawaited(_refreshSystemStatus());
+    final count = (response?['profiles_imported'] as num?)?.toInt() ?? 0;
+    final warnings = response?['warnings'];
+    final warningText = warnings is List
+        ? warnings
+              .whereType<String>()
+              .where((item) => item.trim().isNotEmpty)
+              .join(' • ')
+        : '';
+    final text = t(
+      'Импортировано профилей: $count${warningText.isNotEmpty ? ' • $warningText' : ''}',
+      'Profiles imported: $count${warningText.isNotEmpty ? ' • $warningText' : ''}',
+    );
+    if (mounted) {
+      setState(() => _settingsNote = text);
+    }
+    return text;
+  }
+
+  Future<Map<String, dynamic>?> _checkIntegrity() async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      if (mounted) {
+        setState(
+          () => _settingsNote = t(
+            'core.exe не отвечает',
+            'core.exe is not responding',
+          ),
+        );
+      }
+      return null;
+    }
+    final response = await _api.integrity();
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
+    if (error != null) {
+      if (mounted) {
+        setState(() => _settingsNote = _friendlyError(error));
+      }
+      return null;
+    }
+    final report = response?['report'];
+    return report is Map ? Map<String, dynamic>.from(report) : null;
+  }
+
+  Future<Map<String, dynamic>?> _repairInstallation() async {
+    final ready = await _ensureBackend();
+    if (!ready) {
+      if (mounted) {
+        setState(
+          () => _settingsNote = t(
+            'core.exe не отвечает',
+            'core.exe is not responding',
+          ),
+        );
+      }
+      return null;
+    }
+    final response = await _api.repairInstall();
+    final error = _api.errorOf(
+      response,
+      t('core.exe не отвечает', 'core.exe is not responding'),
+    );
+    if (error != null) {
+      if (mounted) {
+        setState(() => _settingsNote = _friendlyError(error));
+      }
+      return null;
+    }
+    final repaired = response?['repaired'];
+    final warnings = response?['warnings'];
+    final remaining = response?['remaining'];
+    String joinList(Object? raw) => raw is List
+        ? raw.whereType<String>().where((item) => item.trim().isNotEmpty).join(', ')
+        : '';
+    final repairedText = joinList(repaired);
+    final warningsText = joinList(warnings);
+    final remainingText = joinList(remaining);
+    final parts = <String>[];
+    if (repairedText.isNotEmpty) {
+      parts.add(t('Исправлено: $repairedText', 'Repaired: $repairedText'));
+    }
+    if (warningsText.isNotEmpty) {
+      parts.add(t('Предупреждения: $warningsText', 'Warnings: $warningsText'));
+    }
+    if (remainingText.isNotEmpty) {
+      parts.add(
+        t(
+          'Требуется переустановка: $remainingText',
+          'Reinstall required: $remainingText',
+        ),
+      );
+    }
+    if (parts.isEmpty) {
+      parts.add(
+        t('Всё уже в порядке', 'Everything is already in order'),
+      );
+    }
+    final text = parts.join(' • ');
+    if (mounted) {
+      setState(() => _settingsNote = text);
+    }
+    await _refreshSystemStatus();
+    await _loadSettings();
+    await _reloadProfiles();
+    await _refreshStatusQuiet();
+    final report = response?['integrity'];
+    return report is Map ? Map<String, dynamic>.from(report) : null;
   }
 
   Future<void> _shutdownBackend() async {
@@ -3175,6 +3661,9 @@ try {
               onCancelAutotest: _isAutoTesting
                   ? () => unawaited(_cancelAutotest())
                   : null,
+              onSkipAutotest: _isAutoTesting
+                  ? () => unawaited(_skipAutotestProfile())
+                  : null,
               onCheckServices: _isAutoTesting
                   ? null
                   : (profile) async {
@@ -3287,11 +3776,18 @@ try {
     }
     _isDialogOpen = true;
     var dialogShown = false;
+    Timer? statusTimer;
     try {
       dialogShown = true;
+      unawaited(_refreshSystemStatus());
+      statusTimer = Timer.periodic(
+        const Duration(seconds: 4),
+        (_) => unawaited(_refreshSystemStatus()),
+      );
       await _showSpringDialog<void>((dialogContext) {
         return StatefulBuilder(
           builder: (context, setDialogState) {
+            _settingsDialogSetState = setDialogState;
             void refresh() {
               if (dialogContext.mounted) {
                 setDialogState(() {});
@@ -3303,6 +3799,13 @@ try {
               runOnOpen: _runOnOpen,
               minimizeToTray: _minimizeToTray,
               dnsProtection: _dnsProtection,
+              dnsProvider: _dnsProvider,
+              dnsCustomPrimary: _dnsCustomPrimary,
+              dnsCustomSecondary: _dnsCustomSecondary,
+              dnsCustomDoH: _dnsCustomDoH,
+              dnsState: _dnsState,
+              autostartState: _autostartState,
+              serviceState: _serviceState,
               autoRestartNetwork: _autoRestartNetwork,
               note: _settingsNote,
               onAutoStartChanged: (value) {
@@ -3325,6 +3828,16 @@ try {
                 setDialogState(() {});
                 unawaited(_changeSetting('dns', value).then((_) => refresh()));
               },
+              onDnsConfigChanged: (provider, primary, secondary, doh) async {
+                final ok = await _applyDnsSettings(
+                  provider: provider,
+                  primary: primary,
+                  secondary: secondary,
+                  doh: doh,
+                );
+                refresh();
+                return ok;
+              },
               onAutoRestartNetworkChanged: (value) {
                 setDialogState(() {});
                 unawaited(
@@ -3333,13 +3846,25 @@ try {
               },
               onUpdateLists: _updateLists,
               onOptimize: _optimizePresets,
+              onExportBackup: _exportBackup,
+              onImportBackup: _importBackup,
+              onIntegrityCheck: _checkIntegrity,
+              onRepair: _repairInstallation,
             );
           },
         );
-      }).whenComplete(() => _isDialogOpen = false);
+      }).whenComplete(() {
+        _isDialogOpen = false;
+        _settingsDialogSetState = null;
+        statusTimer?.cancel();
+        statusTimer = null;
+      });
     } finally {
       if (!dialogShown) {
         _isDialogOpen = false;
+        _settingsDialogSetState = null;
+        statusTimer?.cancel();
+        statusTimer = null;
       }
     }
   }
@@ -3653,6 +4178,7 @@ class _ProfilesDialog extends StatefulWidget {
     this.autoError,
     this.onAutotest,
     this.onCancelAutotest,
+    this.onSkipAutotest,
   });
 
   final List<_Profile> profiles;
@@ -3676,6 +4202,7 @@ class _ProfilesDialog extends StatefulWidget {
   final String? autoError;
   final VoidCallback? onAutotest;
   final VoidCallback? onCancelAutotest;
+  final VoidCallback? onSkipAutotest;
 
   @override
   State<_ProfilesDialog> createState() => _ProfilesDialogState();
@@ -3694,6 +4221,9 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
     final result = widget.autoResults[file];
     if (result == null) {
       return null;
+    }
+    if (result['skipped'] == true) {
+      return t('↷ пропущен', '↷ skipped');
     }
     final passed = (result['passed'] as num?)?.toInt() ?? 0;
     final total = (result['total'] as num?)?.toInt() ?? 0;
@@ -3718,6 +4248,15 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
         widget.autoTesting ||
         widget.autoResults.isNotEmpty ||
         widget.autoError != null;
+    final skippedCount = widget.autoResults.values
+        .where((result) => result['skipped'] == true)
+        .length;
+    final progressValue = widget.autoTotal > 0
+        ? (widget.autoDone / widget.autoTotal).clamp(0.0, 1.0)
+        : null;
+    final percent = progressValue == null
+        ? null
+        : (progressValue * 100).round();
 
     return Dialog(
       backgroundColor: _bg,
@@ -3863,10 +4402,8 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                         ClipRRect(
                           borderRadius: BorderRadius.circular(4),
                           child: LinearProgressIndicator(
-                            value: widget.autoTotal > 0
-                                ? widget.autoDone / widget.autoTotal
-                                : null,
-                            minHeight: 4,
+                            value: progressValue,
+                            minHeight: 5,
                             backgroundColor: _line,
                             valueColor: const AlwaysStoppedAnimation<Color>(
                               _white,
@@ -3874,9 +4411,36 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                           ),
                         ),
                         const SizedBox(height: 6),
-                        Text(
-                          '${widget.autoDone} / ${widget.autoTotal}',
-                          style: const TextStyle(color: _muted, fontSize: 10.5),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                widget.autoCurrent != null
+                                    ? '${widget.autoCurrent}'
+                                    : t(
+                                        'Подготовка...',
+                                        'Preparing...',
+                                      ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: _muted,
+                                  fontSize: 10.5,
+                                  fontFamily: _monoFamily,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              '${widget.autoDone} / ${widget.autoTotal}'
+                              '${percent != null ? ' • $percent%' : ''}'
+                              '${skippedCount > 0 ? ' • ${t('пропущено', 'skipped')}: $skippedCount' : ''}',
+                              style: const TextStyle(
+                                color: _muted,
+                                fontSize: 10.5,
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ],
@@ -3884,54 +4448,87 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                 ),
               ],
               const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: SpringButton(
-                      label: widget.autoTesting
-                          ? t('Остановить тест', 'Stop test')
-                          : t('Автоподбор', 'Auto-select'),
-                      iconBuilder: (color) => AppSvgIcon(
-                        widget.autoTesting ? 'stop' : 'refresh',
-                        size: 16,
-                        color: color,
-                      ),
-                      iconGap: 8,
-                      height: 44,
-                      radius: 14,
-                      hoverRadius: 18,
-                      onTap: widget.autoTesting
-                          ? (widget.onCancelAutotest ?? () {})
-                          : (widget.onAutotest ?? () {}),
-                      textStyle: const TextStyle(
-                        color: _white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0.3,
+              if (widget.autoTesting)
+                Row(
+                  children: [
+                    Expanded(
+                      child: SpringButton(
+                        label: t('Пропустить', 'Skip'),
+                        height: 44,
+                        radius: 14,
+                        hoverRadius: 18,
+                        onTap: widget.onSkipAutotest ?? () {},
+                        textStyle: const TextStyle(
+                          color: _white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.3,
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: SpringButton(
-                      label: t('Загрузить .bat', 'Upload .bat'),
-                      iconBuilder: (color) =>
-                          AppSvgIcon('folder', size: 16, color: color),
-                      iconGap: 8,
-                      height: 44,
-                      radius: 14,
-                      hoverRadius: 18,
-                      onTap: widget.onUpload,
-                      textStyle: const TextStyle(
-                        color: _white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        letterSpacing: 0.3,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SpringButton(
+                        label: t('Остановить тест', 'Stop test'),
+                        iconBuilder: (color) =>
+                            AppSvgIcon('stop', size: 16, color: color),
+                        iconGap: 8,
+                        height: 44,
+                        radius: 14,
+                        hoverRadius: 18,
+                        onTap: widget.onCancelAutotest ?? () {},
+                        textStyle: const TextStyle(
+                          color: _white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.3,
+                        ),
                       ),
                     ),
-                  ),
-                ],
-              ),
+                  ],
+                )
+              else
+                Row(
+                  children: [
+                    Expanded(
+                      child: SpringButton(
+                        label: t('Автоподбор', 'Auto-select'),
+                        iconBuilder: (color) =>
+                            AppSvgIcon('refresh', size: 16, color: color),
+                        iconGap: 8,
+                        height: 44,
+                        radius: 14,
+                        hoverRadius: 18,
+                        onTap: widget.onAutotest ?? () {},
+                        textStyle: const TextStyle(
+                          color: _white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SpringButton(
+                        label: t('Загрузить .bat', 'Upload .bat'),
+                        iconBuilder: (color) =>
+                            AppSvgIcon('folder', size: 16, color: color),
+                        iconGap: 8,
+                        height: 44,
+                        radius: 14,
+                        hoverRadius: 18,
+                        onTap: widget.onUpload,
+                        textStyle: const TextStyle(
+                          color: _white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.3,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               const SizedBox(height: 8),
               SpringButton(
                 label: t('Закрыть', 'Close'),
@@ -4379,14 +4976,26 @@ class _SettingsDialog extends StatefulWidget {
     required this.runOnOpen,
     required this.minimizeToTray,
     required this.dnsProtection,
+    required this.dnsProvider,
+    required this.dnsCustomPrimary,
+    required this.dnsCustomSecondary,
+    required this.dnsCustomDoH,
     required this.autoRestartNetwork,
     required this.onAutoStartChanged,
     required this.onRunOnOpenChanged,
     required this.onMinimizeToTrayChanged,
     required this.onDnsProtectionChanged,
+    required this.onDnsConfigChanged,
     required this.onAutoRestartNetworkChanged,
     required this.onUpdateLists,
     required this.onOptimize,
+    required this.onExportBackup,
+    required this.onImportBackup,
+    required this.onIntegrityCheck,
+    required this.onRepair,
+    this.dnsState,
+    this.autostartState,
+    this.serviceState,
     this.note,
   });
 
@@ -4394,14 +5003,32 @@ class _SettingsDialog extends StatefulWidget {
   final bool runOnOpen;
   final bool minimizeToTray;
   final bool dnsProtection;
+  final String dnsProvider;
+  final String dnsCustomPrimary;
+  final String dnsCustomSecondary;
+  final String dnsCustomDoH;
   final bool autoRestartNetwork;
+  final Map<String, dynamic>? dnsState;
+  final Map<String, dynamic>? autostartState;
+  final Map<String, dynamic>? serviceState;
   final ValueChanged<bool> onAutoStartChanged;
   final ValueChanged<bool> onRunOnOpenChanged;
   final ValueChanged<bool> onMinimizeToTrayChanged;
   final ValueChanged<bool> onDnsProtectionChanged;
+  final Future<bool> Function(
+    String provider,
+    String primary,
+    String secondary,
+    String doh,
+  )
+  onDnsConfigChanged;
   final ValueChanged<bool> onAutoRestartNetworkChanged;
   final Future<String> Function() onUpdateLists;
   final Future<String> Function() onOptimize;
+  final Future<String> Function() onExportBackup;
+  final Future<String> Function() onImportBackup;
+  final Future<Map<String, dynamic>?> Function() onIntegrityCheck;
+  final Future<Map<String, dynamic>?> Function() onRepair;
   final String? note;
 
   @override
@@ -4410,15 +5037,28 @@ class _SettingsDialog extends StatefulWidget {
 
 class _SettingsDialogState extends State<_SettingsDialog> {
   final SpringScrollController _scrollController = SpringScrollController();
+  final TextEditingController _primaryController = TextEditingController();
+  final TextEditingController _secondaryController = TextEditingController();
+  final TextEditingController _dohController = TextEditingController();
   String? _note;
+  late String _selectedProvider;
   bool _basesUpdated = false;
   bool _listsBusy = false;
   bool _optimizeBusy = false;
+  bool _dnsBusy = false;
+  bool _backupBusy = false;
+  bool _integrityBusy = false;
+  bool _repairBusy = false;
+  Map<String, dynamic>? _integrityReport;
 
   @override
   void initState() {
     super.initState();
     _note = widget.note;
+    _selectedProvider = widget.dnsProvider;
+    _primaryController.text = widget.dnsCustomPrimary;
+    _secondaryController.text = widget.dnsCustomSecondary;
+    _dohController.text = widget.dnsCustomDoH;
   }
 
   @override
@@ -4430,11 +5070,26 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     if (widget.note != oldWidget.note) {
       _note = widget.note;
     }
+    if (widget.dnsProvider != oldWidget.dnsProvider) {
+      _selectedProvider = widget.dnsProvider;
+    }
+    if (widget.dnsCustomPrimary != oldWidget.dnsCustomPrimary) {
+      _primaryController.text = widget.dnsCustomPrimary;
+    }
+    if (widget.dnsCustomSecondary != oldWidget.dnsCustomSecondary) {
+      _secondaryController.text = widget.dnsCustomSecondary;
+    }
+    if (widget.dnsCustomDoH != oldWidget.dnsCustomDoH) {
+      _dohController.text = widget.dnsCustomDoH;
+    }
   }
 
   @override
   void dispose() {
     _scrollController.dispose();
+    _primaryController.dispose();
+    _secondaryController.dispose();
+    _dohController.dispose();
     super.dispose();
   }
 
@@ -4490,9 +5145,509 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     }
   }
 
+  Future<void> _selectProvider(String? value) async {
+    if (value == null || _dnsBusy) {
+      return;
+    }
+    final previous = _selectedProvider;
+    setState(() {
+      _selectedProvider = value;
+      if (value == 'custom') {
+        _note = t(
+          'Укажите DNS-серверы и нажмите «Применить»',
+          'Enter DNS servers and press "Apply"',
+        );
+      }
+    });
+    if (value == 'custom') {
+      return;
+    }
+    setState(() => _dnsBusy = true);
+    final ok = await widget.onDnsConfigChanged(
+      value,
+      _primaryController.text.trim(),
+      _secondaryController.text.trim(),
+      _dohController.text.trim(),
+    );
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _dnsBusy = false;
+      if (!ok) {
+        _selectedProvider = widget.dnsProvider == value
+            ? previous
+            : widget.dnsProvider;
+      }
+    });
+  }
+
+  Future<void> _applyCustomDns() async {
+    if (_dnsBusy) {
+      return;
+    }
+    setState(() => _dnsBusy = true);
+    final ok = await widget.onDnsConfigChanged(
+      'custom',
+      _primaryController.text.trim(),
+      _secondaryController.text.trim(),
+      _dohController.text.trim(),
+    );
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _dnsBusy = false;
+      if (!ok) {
+        _selectedProvider = widget.dnsProvider;
+      }
+    });
+  }
+
+  Future<void> _exportBackup() async {
+    if (_backupBusy) {
+      return;
+    }
+    setState(() => _backupBusy = true);
+    final text = await widget.onExportBackup();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _backupBusy = false;
+      _note = text;
+    });
+  }
+
+  Future<void> _importBackup() async {
+    if (_backupBusy) {
+      return;
+    }
+    setState(() => _backupBusy = true);
+    final text = await widget.onImportBackup();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _backupBusy = false;
+      _note = text;
+    });
+  }
+
+  Future<void> _checkIntegrity() async {
+    if (_integrityBusy || _repairBusy) {
+      return;
+    }
+    setState(() {
+      _integrityBusy = true;
+      _note = t('Проверка целостности...', 'Checking integrity...');
+    });
+    final report = await widget.onIntegrityCheck();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _integrityBusy = false;
+      if (report != null) {
+        _integrityReport = report;
+        final issues = (report['issues'] as num?)?.toInt() ?? 0;
+        _note = issues == 0
+            ? t(
+                'Проверка пройдена: все компоненты на месте',
+                'Check passed: all components are in place',
+              )
+            : t(
+                'Найдено проблем: $issues',
+                'Issues found: $issues',
+              );
+      }
+    });
+  }
+
+  Future<void> _repair() async {
+    if (_integrityBusy || _repairBusy) {
+      return;
+    }
+    setState(() {
+      _repairBusy = true;
+      _note = t('Починка установки...', 'Repairing installation...');
+    });
+    final report = await widget.onRepair();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _repairBusy = false;
+      if (report != null) {
+        _integrityReport = report;
+      }
+    });
+  }
+
+  String _providerLabel(String id) {
+    switch (id) {
+      case 'google':
+        return 'Google (8.8.8.8)';
+      case 'quad9':
+        return 'Quad9 (9.9.9.9)';
+      case 'adguard':
+        return 'AdGuard (94.140.14.14)';
+      case 'custom':
+        return t('Свой сервер', 'Custom server');
+      default:
+        return 'Cloudflare (1.1.1.1)';
+    }
+  }
+
+  (Color, String) _dnsStatus() {
+    if (!widget.dnsProtection) {
+      return (_mutedDim, t('Защита DNS выключена', 'DNS protection is off'));
+    }
+    final state = widget.dnsState;
+    if (state == null) {
+      return (_muted, t('Проверка состояния...', 'Checking state...'));
+    }
+    final kind = (state['state'] ?? '').toString();
+    final protectedCount = (state['protected_adapters'] as num?)?.toInt() ?? 0;
+    final total = (state['total_adapters'] as num?)?.toInt() ?? 0;
+    switch (kind) {
+      case 'active':
+        return (
+          const Color(0xFF22C55E),
+          t(
+            'DNS активен на всех адаптерах ($protectedCount/$total)',
+            'DNS active on all adapters ($protectedCount/$total)',
+          ),
+        );
+      case 'partial':
+        return (
+          const Color(0xFFEAB308),
+          t(
+            'DNS активен частично ($protectedCount/$total)',
+            'DNS partially active ($protectedCount/$total)',
+          ),
+        );
+      case 'inactive':
+        return (
+          const Color(0xFFEAB308),
+          t('DNS не применён к сети', 'DNS is not applied to network'),
+        );
+      default:
+        final error = (state['error'] ?? '').toString().trim();
+        return (
+          const Color(0xFFEAB308),
+          error.isNotEmpty
+              ? t('Не удалось проверить DNS: $error', 'Could not check DNS: $error')
+              : t('Состояние DNS неизвестно', 'DNS state is unknown'),
+        );
+    }
+  }
+
+  (Color, String) _autostartStatus() {
+    if (!widget.autoStart) {
+      return (_mutedDim, t('Автозапуск выключен', 'Autostart is off'));
+    }
+    final state = widget.autostartState;
+    if (state == null) {
+      return (_muted, t('Проверка состояния...', 'Checking state...'));
+    }
+    final registered = state['registered'] == true;
+    final coreRegistered = state['core_registered'] == true;
+    if (registered && coreRegistered) {
+      return (
+        const Color(0xFF22C55E),
+        t(
+          'Зарегистрирован в системе (обход + core.exe)',
+          'Registered in the system (bypass + core.exe)',
+        ),
+      );
+    }
+    if (registered || coreRegistered) {
+      return (
+        const Color(0xFFEAB308),
+        t(
+          'Зарегистрирован частично',
+          'Partially registered',
+        ),
+      );
+    }
+    return (
+      const Color(0xFFEAB308),
+      t('Не зарегистрирован в системе', 'Not registered in the system'),
+    );
+  }
+
+  (Color, String) _serviceStatus() {
+    final state = widget.serviceState;
+    if (state == null) {
+      return (_muted, t('Проверка службы...', 'Checking service...'));
+    }
+    final version = (state['version'] ?? _appVersion).toString();
+    final admin = state['is_admin'] == true;
+    final engineFound = state['engine_found'] == true;
+    final engineRunning = state['engine_running'] == true;
+    final taskRegistered = state['task_registered'] == true;
+    final parts = <String>[
+      'core.exe v$version',
+      admin ? t('права администратора', 'administrator') : t('без прав администратора', 'not administrator'),
+      engineRunning
+          ? t('движок работает', 'engine running')
+          : (engineFound
+                ? t('движок не запущен', 'engine stopped')
+                : t('движок не найден', 'engine missing')),
+      taskRegistered
+          ? t('задача автозапуска есть', 'autostart task present')
+          : t('нет задачи автозапуска', 'no autostart task'),
+    ];
+    final healthy = admin && engineFound;
+    return (healthy ? const Color(0xFF22C55E) : const Color(0xFFEAB308), parts.join(' • '));
+  }
+
+  List<Map<String, dynamic>> _failedIntegrityItems() {
+    final report = _integrityReport;
+    if (report == null) {
+      return <Map<String, dynamic>>[];
+    }
+    final raw = report['items'];
+    if (raw is! List) {
+      return <Map<String, dynamic>>[];
+    }
+    final failed = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      if (item is Map && item['ok'] != true) {
+        failed.add(Map<String, dynamic>.from(item));
+      }
+    }
+    return failed;
+  }
+
+  Widget _statusLine(Color color, String text, {bool loading = false}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 3),
+            child: Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                color: color,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                color: loading ? _muted : const Color(0xFFBDBDBD),
+                fontSize: 10.5,
+                height: 1.3,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _dnsProviderDropdown() {
+    const providers = <String>[
+      'cloudflare',
+      'google',
+      'quad9',
+      'adguard',
+      'custom',
+    ];
+    return Container(
+      height: 42,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _line),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: _selectedProvider,
+          isExpanded: true,
+          dropdownColor: _card,
+          iconEnabledColor: _muted,
+          style: const TextStyle(color: _white, fontSize: 12),
+          items: providers
+              .map(
+                (id) => DropdownMenuItem<String>(
+                  value: id,
+                  child: Text(_providerLabel(id)),
+                ),
+              )
+              .toList(),
+          onChanged: _dnsBusy ? null : (value) => unawaited(_selectProvider(value)),
+        ),
+      ),
+    );
+  }
+
+  Widget _customDnsFields() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 8),
+        _AppTextField(
+          controller: _primaryController,
+          hint: t('Основной DNS (например 1.1.1.1)', 'Primary DNS (e.g. 1.1.1.1)'),
+          mono: true,
+        ),
+        const SizedBox(height: 8),
+        _AppTextField(
+          controller: _secondaryController,
+          hint: t('Резервный DNS (необязательно)', 'Secondary DNS (optional)'),
+          mono: true,
+        ),
+        const SizedBox(height: 8),
+        _AppTextField(
+          controller: _dohController,
+          hint: t(
+            'DoH URL (необязательно, https://...)',
+            'DoH URL (optional, https://...)',
+          ),
+          mono: true,
+        ),
+        const SizedBox(height: 8),
+        SpringButton(
+          label: _dnsBusy
+              ? t('Применение...', 'Applying...')
+              : t('Применить DNS', 'Apply DNS'),
+          height: 40,
+          radius: 12,
+          hoverRadius: 16,
+          onTap: _dnsBusy ? () {} : () => unawaited(_applyCustomDns()),
+          textStyle: const TextStyle(
+            color: _white,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.3,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _integritySection() {
+    final failed = _failedIntegrityItems();
+    final report = _integrityReport;
+    final issues = (report?['issues'] as num?)?.toInt();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: SpringButton(
+                label: _integrityBusy
+                    ? t('Проверка...', 'Checking...')
+                    : t('Проверить целостность', 'Check integrity'),
+                height: 40,
+                radius: 12,
+                hoverRadius: 16,
+                background: Colors.transparent,
+                hoverBackground: const Color(0xFF1C1C1C),
+                borderColor: _lineHover,
+                hoverBorderColor: _lineHover,
+                onTap: _integrityBusy ? () {} : () => unawaited(_checkIntegrity()),
+                textStyle: const TextStyle(
+                  color: _white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+                hoverTextColor: _white,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: SpringButton(
+                label: _repairBusy
+                    ? t('Починка...', 'Repairing...')
+                    : t('Починить', 'Repair'),
+                height: 40,
+                radius: 12,
+                hoverRadius: 16,
+                onTap: (_integrityBusy || _repairBusy)
+                    ? () {}
+                    : () => unawaited(_repair()),
+                textStyle: const TextStyle(
+                  color: _white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (failed.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: _card,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: _line),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  t(
+                    'Проблемы ($issues):',
+                    'Problems ($issues):',
+                  ),
+                  style: const TextStyle(
+                    color: Color(0xFFEAB308),
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                ...failed.map((item) {
+                  final title = (item['title'] ?? item['id'] ?? '').toString();
+                  final detail = (item['detail'] ?? '').toString();
+                  final fixable = item['fixable'] == true;
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: Text(
+                      '• $title: $detail'
+                      '${fixable ? '' : t(' (нужна переустановка)', ' (reinstall required)')}',
+                      style: const TextStyle(
+                        color: Color(0xFFBDBDBD),
+                        fontSize: 10.5,
+                        height: 1.3,
+                      ),
+                    ),
+                  );
+                }),
+              ],
+            ),
+          ),
+        ] else if (report != null) ...[
+          const SizedBox(height: 8),
+          _statusLine(
+            const Color(0xFF22C55E),
+            t('Все компоненты на месте', 'All components are in place'),
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final note = _note;
+    final (autostartColor, autostartText) = _autostartStatus();
+    final (dnsColor, dnsText) = _dnsStatus();
+    final (serviceColor, serviceText) = _serviceStatus();
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -4502,7 +5657,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         side: const BorderSide(color: _line),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 400, maxHeight: 430),
+        constraints: const BoxConstraints(maxWidth: 420, maxHeight: 640),
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: SingleChildScrollView(
@@ -4551,6 +5706,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   value: widget.autoStart,
                   onChanged: widget.onAutoStartChanged,
                 ),
+                _statusLine(autostartColor, autostartText),
                 Container(height: 1, color: _line),
                 _SettingsToggle(
                   label: t(
@@ -4572,12 +5728,16 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 Container(height: 1, color: _line),
                 _SettingsToggle(
                   label: t(
-                    'Защита DNS (1.1.1.1 + DoH)',
-                    'DNS protection (1.1.1.1 + DoH)',
+                    'Защита DNS (DoH)',
+                    'DNS protection (DoH)',
                   ),
                   value: widget.dnsProtection,
                   onChanged: widget.onDnsProtectionChanged,
                 ),
+                _statusLine(dnsColor, dnsText),
+                _dnsProviderDropdown(),
+                if (_selectedProvider == 'custom') _customDnsFields(),
+                const SizedBox(height: 10),
                 Container(height: 1, color: _line),
                 _SettingsToggle(
                   label: t(
@@ -4587,6 +5747,58 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   value: widget.autoRestartNetwork,
                   onChanged: widget.onAutoRestartNetworkChanged,
                 ),
+                const SizedBox(height: 6),
+                _statusLine(serviceColor, serviceText),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: SpringButton(
+                        label: t('Экспорт настроек', 'Export settings'),
+                        height: 40,
+                        radius: 12,
+                        hoverRadius: 16,
+                        background: Colors.transparent,
+                        hoverBackground: const Color(0xFF1C1C1C),
+                        borderColor: _lineHover,
+                        hoverBorderColor: _lineHover,
+                        onTap: _backupBusy
+                            ? () {}
+                            : () => unawaited(_exportBackup()),
+                        textStyle: const TextStyle(
+                          color: _white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        hoverTextColor: _white,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SpringButton(
+                        label: t('Импорт настроек', 'Import settings'),
+                        height: 40,
+                        radius: 12,
+                        hoverRadius: 16,
+                        background: Colors.transparent,
+                        hoverBackground: const Color(0xFF1C1C1C),
+                        borderColor: _lineHover,
+                        hoverBorderColor: _lineHover,
+                        onTap: _backupBusy
+                            ? () {}
+                            : () => unawaited(_importBackup()),
+                        textStyle: const TextStyle(
+                          color: _white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        hoverTextColor: _white,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                _integritySection(),
                 const SizedBox(height: 14),
                 SpringButton(
                   label: _listsBusy
@@ -4859,6 +6071,104 @@ class _LanguageConfirmDialogState extends State<_LanguageConfirmDialog> {
                   fontWeight: FontWeight.w800,
                   letterSpacing: 0.5,
                 ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ConfirmDialog extends StatelessWidget {
+  const _ConfirmDialog({
+    required this.title,
+    required this.message,
+    required this.confirmLabel,
+  });
+
+  final String title;
+  final String message;
+  final String confirmLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Padding(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  color: _white,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                message,
+                style: const TextStyle(
+                  color: _muted,
+                  fontSize: 11.5,
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: SpringButton(
+                      label: t('Отмена', 'Cancel'),
+                      height: 44,
+                      radius: 14,
+                      hoverRadius: 18,
+                      background: Colors.transparent,
+                      hoverBackground: const Color(0xFF1C1C1C),
+                      borderColor: _lineHover,
+                      hoverBorderColor: _lineHover,
+                      onTap: () => Navigator.of(context).pop(false),
+                      textStyle: const TextStyle(
+                        color: _muted,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      hoverTextColor: _white,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SpringButton(
+                      label: confirmLabel,
+                      height: 44,
+                      radius: 14,
+                      hoverRadius: 18,
+                      background: _white,
+                      hoverBackground: const Color(0xFFEDEDED),
+                      borderColor: _white,
+                      hoverBorderColor: _white,
+                      onTap: () => Navigator.of(context).pop(true),
+                      textStyle: const TextStyle(
+                        color: _bg,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
@@ -7485,13 +8795,15 @@ class _UpdateChecker {
   static const Duration _timeout = Duration(seconds: 8);
   static const String _releasesUrl = 'https://github.com/$_appRepo/releases';
 
-  // Зеркала GitHub на случай недоступности прямого соединения.
+  // Зеркала GitHub используются ТОЛЬКО как альтернативный канал загрузки
+  // файла, уже описанного в доверенном ответе api.github.com, и только при
+  // наличии SHA-256 из этого ответа. Метаданные релиза через сторонние
+  // прокси не запрашиваются.
   static const List<String> _gitHubMirrors = [
     'https://gh-proxy.com/',
     'https://ghfast.top/',
     'https://ghproxy.net/',
   ];
-  static const List<String> _apiMirrors = ['https://gh-proxy.com/'];
 
   static List<String> _mirrorCandidates(String url) {
     final result = <String>[url];
@@ -7500,11 +8812,7 @@ class _UpdateChecker {
       return result;
     }
     final host = uri.host.toLowerCase();
-    if (host == 'api.github.com') {
-      for (final mirror in _apiMirrors) {
-        result.add('$mirror$url');
-      }
-    } else if (host == 'github.com' ||
+    if (host == 'github.com' ||
         host == 'raw.githubusercontent.com' ||
         host == 'codeload.github.com') {
       for (final mirror in _gitHubMirrors) {
@@ -7515,9 +8823,11 @@ class _UpdateChecker {
   }
 
   static Future<_UpdateInfo> check() async {
-    final endpoints = _mirrorCandidates(
+    // Метаданные релиза берём только напрямую с api.github.com: ответ
+    // стороннего зеркала не может считаться доверенным источником.
+    final endpoints = <String>[
       'https://api.github.com/repos/$_appRepo/releases/latest',
-    );
+    ];
     String? lastError;
     for (final endpoint in endpoints) {
       final client = HttpClient()
@@ -7676,9 +8986,9 @@ class _UpdateChecker {
     final value = (digest ?? '').toString().trim();
     const prefix = 'sha256:';
     if (value.toLowerCase().startsWith(prefix)) {
-      final hash = value.substring(prefix.length).trim();
-      if (hash.length == 64) {
-        return hash.toLowerCase();
+      final hash = value.substring(prefix.length).trim().toLowerCase();
+      if (RegExp(r'^[0-9a-f]{64}$').hasMatch(hash)) {
+        return hash;
       }
     }
     return null;
@@ -7745,9 +9055,19 @@ class _UpdateChecker {
       }
     }
 
+    final hasDigest = expectedSha256 != null && expectedSha256.isNotEmpty;
     const maxBytes = 300 * 1024 * 1024;
     Object? lastError;
-    for (final candidate in _mirrorCandidates(url)) {
+    var skippedMirrorsWithoutDigest = false;
+    final candidates = _mirrorCandidates(url);
+    for (var index = 0; index < candidates.length; index++) {
+      final candidate = candidates[index];
+      // Зеркало допустимо только для файла, контрольная сумма которого
+      // получена из доверенного ответа GitHub.
+      if (index > 0 && !hasDigest) {
+        skippedMirrorsWithoutDigest = true;
+        continue;
+      }
       final client = HttpClient()
         ..connectionTimeout = _timeout
         ..findProxy = ((_) => 'DIRECT');
@@ -7841,6 +9161,14 @@ class _UpdateChecker {
       } finally {
         client.close(force: true);
       }
+    }
+    if (skippedMirrorsWithoutDigest && lastError == null) {
+      throw FormatException(
+        t(
+          'GitHub не сообщил контрольную сумму — загрузка через зеркало запрещена',
+          'GitHub did not provide a checksum — download via mirror is not allowed',
+        ),
+      );
     }
     if (lastError is FormatException) {
       throw lastError;

@@ -8,8 +8,13 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,11 +25,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	pathpkg "path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -33,7 +40,7 @@ const (
 	defaultListenAddress = "127.0.0.1:17890"
 
 	engineDirName = "troll_obhodfot"
-	coreVersion   = "1.4.0"
+	coreVersion   = "1.5.0"
 
 	winwsImage    = "winws2.exe"
 	legacyImage   = "winws.exe"
@@ -47,11 +54,20 @@ const (
 	runRegistryValue  = "obhodfot"
 	coreAutostartTask = "obhodfot-core"
 
-	cloudflareDNS1   = "1.1.1.1"
-	cloudflareDNS2   = "1.0.0.1"
-	cloudflareDNS1v6 = "2606:4700:4700::1111"
-	cloudflareDNS2v6 = "2606:4700:4700::1001"
-	dohTemplate      = "https://cloudflare-dns.com/dns-query"
+	apiTokenHeader = "X-Obhodfot-Token"
+	apiTokenFile   = "core.token"
+
+	backupFormatVersion = 1
+	backupMaxBytes      = 32 << 20
+	backupMaxEntries    = 1000
+	backupMaxTotalBytes = 64 << 20
+	backupMaxFileBytes  = 2 << 20
+
+	dnsProviderCloudflare = "cloudflare"
+	dnsProviderGoogle     = "google"
+	dnsProviderQuad9      = "quad9"
+	dnsProviderAdGuard    = "adguard"
+	dnsProviderCustom     = "custom"
 )
 
 var (
@@ -95,6 +111,15 @@ var (
 	autoMu     sync.Mutex
 	autoState  = emptyAutotestState()
 	autoCancel chan struct{}
+	autoSkip   chan struct{}
+
+	// apiToken — случайный токен сессии, который core.exe пишет в
+	// %LOCALAPPDATA%\obhodfot\core.token. Без него локальный API недоступен.
+	apiToken atomic.Value
+
+	dnsStateMu    sync.Mutex
+	dnsStateAt    time.Time
+	dnsStateCache dnsStateInfo
 )
 
 // ---------------------------------------------------------------------------
@@ -312,9 +337,24 @@ type Settings struct {
 	AutostartBypass    bool     `json:"autostart_bypass"`
 	MinimizeToTray     bool     `json:"minimize_to_tray"`
 	DNSProtection      bool     `json:"dns_protection"`
+	DNSProvider        string   `json:"dns_provider"`
+	DNSCustomPrimary   string   `json:"dns_custom_primary"`
+	DNSCustomSecondary string   `json:"dns_custom_secondary"`
+	DNSCustomDoH       string   `json:"dns_custom_doh"`
 	AutoRestartNetwork bool     `json:"auto_restart_network"`
 	LastProfile        string   `json:"last_profile"`
 	PinnedProfiles     []string `json:"pinned_profiles"`
+}
+
+func defaultSettings() Settings {
+	return Settings{
+		AutostartWindows:   true,
+		AutostartBypass:    true,
+		MinimizeToTray:     true,
+		DNSProvider:        dnsProviderCloudflare,
+		AutoRestartNetwork: true,
+		PinnedProfiles:     []string{},
+	}
 }
 
 // normalizePinnedProfiles оставляет только валидные имена .bat без дублей.
@@ -337,13 +377,7 @@ func normalizePinnedProfiles(raw []string) []string {
 }
 
 func loadSettings() Settings {
-	defaults := Settings{
-		AutostartWindows:   true,
-		AutostartBypass:    true,
-		MinimizeToTray:     true,
-		AutoRestartNetwork: true,
-		PinnedProfiles:     []string{},
-	}
+	defaults := defaultSettings()
 	data, err := os.ReadFile(settingsFile)
 	if err != nil {
 		return defaults
@@ -365,6 +399,9 @@ func loadSettings() Settings {
 		if _, ok := raw["autostart_bypass"]; !ok {
 			parsed.AutostartBypass = true
 		}
+		if _, ok := raw["minimize_to_tray"]; !ok {
+			parsed.MinimizeToTray = true
+		}
 	}
 	parsed.LastProfile = strings.TrimSpace(parsed.LastProfile)
 	if parsed.LastProfile != "" {
@@ -375,6 +412,12 @@ func loadSettings() Settings {
 		}
 	}
 	parsed.PinnedProfiles = normalizePinnedProfiles(parsed.PinnedProfiles)
+	if !isKnownDNSProvider(parsed.DNSProvider) {
+		parsed.DNSProvider = dnsProviderCloudflare
+	}
+	parsed.DNSCustomPrimary = strings.TrimSpace(parsed.DNSCustomPrimary)
+	parsed.DNSCustomSecondary = strings.TrimSpace(parsed.DNSCustomSecondary)
+	parsed.DNSCustomDoH = strings.TrimSpace(parsed.DNSCustomDoH)
 	return parsed
 }
 
@@ -387,9 +430,6 @@ func currentSettings() Settings {
 // writeSettingsLocked атомарно пишет настройки в settings.json.
 // Вызывать только с захваченным settingsMu.
 func writeSettingsLocked(next Settings) error {
-	if !engineFound() {
-		return errors.New("движок troll_obhodfot не найден")
-	}
 	if next.PinnedProfiles == nil {
 		next.PinnedProfiles = []string{}
 	}
@@ -637,7 +677,7 @@ func detectAppExe() string {
 }
 
 // ---------------------------------------------------------------------------
-// DNS (Cloudflare 1.1.1.1 / DoH)
+// DNS (популярные провайдеры + свой сервер + DoH)
 // ---------------------------------------------------------------------------
 
 type netAdapter struct {
@@ -648,8 +688,175 @@ type netAdapter struct {
 type dnsReport struct {
 	Interfaces []string `json:"interfaces"`
 	Method     string   `json:"method"`
+	Servers    []string `json:"servers,omitempty"`
 	DOH        bool     `json:"doh"`
 	Warnings   []string `json:"warnings,omitempty"`
+}
+
+type dnsProviderSpec struct {
+	ID   string
+	Name string
+	IPv4 []string
+	IPv6 []string
+	DoH  string
+}
+
+var dnsProviders = []dnsProviderSpec{
+	{
+		ID:   dnsProviderCloudflare,
+		Name: "Cloudflare",
+		IPv4: []string{"1.1.1.1", "1.0.0.1"},
+		IPv6: []string{"2606:4700:4700::1111", "2606:4700:4700::1001"},
+		DoH:  "https://cloudflare-dns.com/dns-query",
+	},
+	{
+		ID:   dnsProviderGoogle,
+		Name: "Google",
+		IPv4: []string{"8.8.8.8", "8.8.4.4"},
+		IPv6: []string{"2001:4860:4860::8888", "2001:4860:4860::8844"},
+		DoH:  "https://dns.google/dns-query",
+	},
+	{
+		ID:   dnsProviderQuad9,
+		Name: "Quad9",
+		IPv4: []string{"9.9.9.9", "149.112.112.112"},
+		IPv6: []string{"2620:fe::fe", "2620:fe::9"},
+		DoH:  "https://dns.quad9.net/dns-query",
+	},
+	{
+		ID:   dnsProviderAdGuard,
+		Name: "AdGuard",
+		IPv4: []string{"94.140.14.14", "94.140.15.15"},
+		IPv6: []string{"2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"},
+		DoH:  "https://dns.adguard-dns.com/dns-query",
+	},
+	{
+		ID:   dnsProviderCustom,
+		Name: "Custom",
+	},
+}
+
+func isKnownDNSProvider(id string) bool {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == "" {
+		return false
+	}
+	for _, provider := range dnsProviders {
+		if provider.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func dnsProviderByID(id string) dnsProviderSpec {
+	id = strings.ToLower(strings.TrimSpace(id))
+	for _, provider := range dnsProviders {
+		if provider.ID == id {
+			return provider
+		}
+	}
+	return dnsProviders[0]
+}
+
+// dnsConfig — итоговый набор серверов для применения к адаптерам.
+type dnsConfig struct {
+	Provider string
+	IPv4     []string
+	IPv6     []string
+	DoH      string
+}
+
+// resolveDNSConfig считает конфигурацию DNS из настроек. Для custom-режима
+// проверяет корректность IP-адресов и DoH-шаблона.
+func resolveDNSConfig(settings Settings) (dnsConfig, error) {
+	provider := strings.ToLower(strings.TrimSpace(settings.DNSProvider))
+	if provider == "" {
+		provider = dnsProviderCloudflare
+	}
+	if !isKnownDNSProvider(provider) {
+		return dnsConfig{}, fmt.Errorf("неизвестный DNS-провайдер: %s", settings.DNSProvider)
+	}
+	spec := dnsProviderByID(provider)
+	if provider != dnsProviderCustom {
+		cfg := dnsConfig{
+			Provider: provider,
+			IPv4:     append([]string{}, spec.IPv4...),
+			IPv6:     append([]string{}, spec.IPv6...),
+			DoH:      spec.DoH,
+		}
+		return cfg, nil
+	}
+
+	primary := strings.TrimSpace(settings.DNSCustomPrimary)
+	secondary := strings.TrimSpace(settings.DNSCustomSecondary)
+	doh := strings.TrimSpace(settings.DNSCustomDoH)
+	if primary == "" {
+		return dnsConfig{}, errors.New("укажите основной DNS-сервер")
+	}
+	cfg := dnsConfig{Provider: dnsProviderCustom, DoH: doh}
+	for index, raw := range []string{primary, secondary} {
+		if raw == "" {
+			continue
+		}
+		ip := net.ParseIP(raw)
+		if ip == nil {
+			if index == 0 {
+				return dnsConfig{}, fmt.Errorf("некорректный основной DNS-сервер: %s", raw)
+			}
+			return dnsConfig{}, fmt.Errorf("некорректный дополнительный DNS-сервер: %s", raw)
+		}
+		normalized := ip.String()
+		if ip.To4() != nil {
+			cfg.IPv4 = append(cfg.IPv4, normalized)
+		} else {
+			cfg.IPv6 = append(cfg.IPv6, normalized)
+		}
+	}
+	if len(cfg.IPv4) == 0 && len(cfg.IPv6) == 0 {
+		return dnsConfig{}, errors.New("не указан ни один DNS-сервер")
+	}
+	if doh != "" {
+		parsed, err := url.Parse(doh)
+		if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" {
+			return dnsConfig{}, errors.New("DoH-адрес должен начинаться с https://")
+		}
+	}
+	return cfg, nil
+}
+
+// normalizeDNSSettings приводит поля DNS к каноническому виду.
+// validateCustom=true — строгая проверка custom-серверов (при включении).
+func normalizeDNSSettings(next *Settings, validateCustom bool) error {
+	provider := strings.ToLower(strings.TrimSpace(next.DNSProvider))
+	if provider == "" {
+		provider = dnsProviderCloudflare
+	}
+	if !isKnownDNSProvider(provider) {
+		return fmt.Errorf("неизвестный DNS-провайдер: %s", next.DNSProvider)
+	}
+	next.DNSProvider = provider
+	next.DNSCustomPrimary = strings.TrimSpace(next.DNSCustomPrimary)
+	next.DNSCustomSecondary = strings.TrimSpace(next.DNSCustomSecondary)
+	next.DNSCustomDoH = strings.TrimSpace(next.DNSCustomDoH)
+	if validateCustom && provider == dnsProviderCustom {
+		if _, err := resolveDNSConfig(*next); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dnsConfigKey(cfg dnsConfig) string {
+	return strings.Join(append(append([]string{cfg.Provider, cfg.DoH}, cfg.IPv4...), cfg.IPv6...), "|")
+}
+
+func dnsConfigFromSettings(settings Settings) (dnsConfig, string) {
+	cfg, err := resolveDNSConfig(settings)
+	if err != nil {
+		return dnsConfig{Provider: settings.DNSProvider}, ""
+	}
+	return cfg, dnsConfigKey(cfg)
 }
 
 // runPowerShell запускает скрытый PowerShell. Вывод возвращается как есть.
@@ -851,10 +1058,73 @@ func cleanDNSServers(values []string) []string {
 	return result
 }
 
-// enableDNS ставит Cloudflare DNS на все активные интерфейсы и, если ОС
-// умеет (Windows 11), включает DoH через netsh dns add encryption.
-func enableDNS() (dnsReport, error) {
+// applyAdapterDNS применяет DNS-серверы к одному интерфейсу через netsh,
+// а при неудаче — через PowerShell.
+func applyAdapterDNS(adapter netAdapter, cfg dnsConfig) (string, error) {
+	v4OK := len(cfg.IPv4) == 0
+	v6OK := len(cfg.IPv6) == 0
+
+	if len(cfg.IPv4) > 0 {
+		if _, err := runNetsh(
+			"interface", "ipv4", "set", "dnsservers",
+			"name="+adapter.Name,
+			"source=static",
+			"address="+cfg.IPv4[0],
+			"register=primary",
+			"validate=no",
+		); err == nil {
+			v4OK = true
+			for index, server := range cfg.IPv4[1:] {
+				_, _ = runNetsh("interface", "ipv4", "add", "dnsservers",
+					"name="+adapter.Name, "address="+server,
+					"index="+strconv.Itoa(index+2), "validate=no")
+			}
+		}
+	}
+	if len(cfg.IPv6) > 0 {
+		if _, err := runNetsh(
+			"interface", "ipv6", "set", "dnsservers",
+			"name="+adapter.Name,
+			"source=static",
+			"address="+cfg.IPv6[0],
+			"register=primary",
+			"validate=no",
+		); err == nil {
+			v6OK = true
+			for index, server := range cfg.IPv6[1:] {
+				_, _ = runNetsh("interface", "ipv6", "add", "dnsservers",
+					"name="+adapter.Name, "address="+server,
+					"index="+strconv.Itoa(index+2), "validate=no")
+			}
+		}
+	}
+	if v4OK && v6OK {
+		return "netsh", nil
+	}
+
+	servers := append(append([]string{}, cfg.IPv4...), cfg.IPv6...)
+	if len(servers) == 0 {
+		return "", errors.New("не указаны DNS-серверы")
+	}
+	quoted := make([]string, 0, len(servers))
+	for _, server := range servers {
+		quoted = append(quoted, "'"+server+"'")
+	}
+	script := fmt.Sprintf(
+		`Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses @(%s)`,
+		adapter.Index, strings.Join(quoted, ","),
+	)
+	if _, err := runPowerShell(script); err != nil {
+		return "", err
+	}
+	return "powershell", nil
+}
+
+// enableDNSWithConfig применяет выбранного DNS-провайдера ко всем активным
+// интерфейсам и, если задан DoH-шаблон и ОС умеет (Windows 11), включает DoH.
+func enableDNSWithConfig(cfg dnsConfig) (dnsReport, error) {
 	report := dnsReport{Interfaces: []string{}, Method: "netsh"}
+	report.Servers = append(append([]string{}, cfg.IPv4...), cfg.IPv6...)
 	adapters, err := activeAdapters()
 	if err != nil {
 		return report, fmt.Errorf("не удалось получить список сетевых интерфейсов: %v", err)
@@ -868,56 +1138,35 @@ func enableDNS() (dnsReport, error) {
 
 	var failures []string
 	for _, adapter := range adapters {
-		applied := false
-		if _, err := runNetsh(
-			"interface", "ipv4", "set", "dnsservers",
-			"name="+adapter.Name,
-			"source=static",
-			"address="+cloudflareDNS1,
-			"register=primary",
-			"validate=no",
-		); err == nil {
-			_, _ = runNetsh("interface", "ipv4", "add", "dnsservers",
-				"name="+adapter.Name, "address="+cloudflareDNS2, "index=2", "validate=no")
-			_, _ = runNetsh("interface", "ipv6", "set", "dnsservers",
-				"name="+adapter.Name, "source=static", "address="+cloudflareDNS1v6,
-				"register=primary", "validate=no")
-			_, _ = runNetsh("interface", "ipv6", "add", "dnsservers",
-				"name="+adapter.Name, "address="+cloudflareDNS2v6, "index=2", "validate=no")
-			applied = true
-		} else {
-			script := fmt.Sprintf(
-				`Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses @('%s','%s','%s','%s')`,
-				adapter.Index, cloudflareDNS1, cloudflareDNS2, cloudflareDNS1v6, cloudflareDNS2v6,
-			)
-			if _, psErr := runPowerShell(script); psErr == nil {
-				applied = true
-				report.Method = "powershell"
-			} else {
-				failures = append(failures, fmt.Sprintf("%s: %v", adapter.Name, psErr))
-			}
+		method, applyErr := applyAdapterDNS(adapter, cfg)
+		if applyErr != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", adapter.Name, applyErr))
+			continue
 		}
-		if applied {
-			report.Interfaces = append(report.Interfaces, adapter.Name)
+		if method == "powershell" {
+			report.Method = "powershell"
 		}
+		report.Interfaces = append(report.Interfaces, adapter.Name)
 	}
 
 	dohOK := 0
-	for _, server := range []string{cloudflareDNS1, cloudflareDNS2, cloudflareDNS1v6, cloudflareDNS2v6} {
-		if _, err := runNetsh(
-			"dns", "add", "encryption",
-			"server="+server,
-			"dohtemplate="+dohTemplate,
-			"autoupgrade=yes",
-			"udpfallback=no",
-		); err == nil {
-			dohOK++
+	if cfg.DoH != "" {
+		for _, server := range report.Servers {
+			if _, err := runNetsh(
+				"dns", "add", "encryption",
+				"server="+server,
+				"dohtemplate="+cfg.DoH,
+				"autoupgrade=yes",
+				"udpfallback=no",
+			); err == nil {
+				dohOK++
+			}
 		}
-	}
-	report.DOH = dohOK > 0
-	if dohOK == 0 {
-		report.Warnings = append(report.Warnings,
-			"DoH-профиль недоступен (нужна Windows 11) — включён быстрый DNS 1.1.1.1")
+		report.DOH = dohOK > 0
+		if dohOK == 0 {
+			report.Warnings = append(report.Warnings,
+				"DoH-профиль недоступен (нужна Windows 11) — используется обычный DNS")
+		}
 	}
 	if len(report.Interfaces) == 0 {
 		return report, fmt.Errorf("не удалось применить DNS: %s", strings.Join(failures, "; "))
@@ -925,12 +1174,42 @@ func enableDNS() (dnsReport, error) {
 	if len(failures) > 0 {
 		report.Warnings = append(report.Warnings, failures...)
 	}
+	invalidateDNSStateCache()
 	return report, nil
 }
 
-// removeDoHProfiles удаляет DoH-профили Cloudflare, добавленные защитой.
-func removeDoHProfiles() {
-	for _, server := range []string{cloudflareDNS1, cloudflareDNS2, cloudflareDNS1v6, cloudflareDNS2v6} {
+func enableDNS() (dnsReport, error) {
+	cfg, err := resolveDNSConfig(currentSettings())
+	if err != nil {
+		return dnsReport{Interfaces: []string{}, Method: "netsh"}, err
+	}
+	return enableDNSWithConfig(cfg)
+}
+
+// removeDoHProfiles удаляет DoH-профили известных серверов и extra-адресов.
+func removeDoHProfiles(extra ...string) {
+	seen := map[string]bool{}
+	servers := make([]string, 0, 16)
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		servers = append(servers, value)
+	}
+	for _, provider := range dnsProviders {
+		for _, server := range provider.IPv4 {
+			add(server)
+		}
+		for _, server := range provider.IPv6 {
+			add(server)
+		}
+	}
+	for _, server := range extra {
+		add(server)
+	}
+	for _, server := range servers {
 		_, _ = runNetsh("dns", "delete", "encryption", "server="+server)
 	}
 }
@@ -939,13 +1218,19 @@ func removeDoHProfiles() {
 // серверы провайдера или автоматические от DHCP.
 func disableDNS() (dnsReport, error) {
 	report := dnsReport{Interfaces: []string{}, Method: "netsh"}
+	extraServers := []string{}
+	if cfg, err := resolveDNSConfig(currentSettings()); err == nil {
+		extraServers = append(extraServers, cfg.IPv4...)
+		extraServers = append(extraServers, cfg.IPv6...)
+	}
 
 	// 1. Есть снимок исходного состояния — возвращаем его один в один.
 	if restored := restoreDNSBackup(); len(restored) > 0 {
-		removeDoHProfiles()
+		removeDoHProfiles(extraServers...)
 		_ = os.Remove(dnsBackupFile)
 		report.Interfaces = append(report.Interfaces, restored...)
 		report.Method = "restore"
+		invalidateDNSStateCache()
 		return report, nil
 	}
 
@@ -984,7 +1269,8 @@ func disableDNS() (dnsReport, error) {
 		}
 	}
 
-	removeDoHProfiles()
+	removeDoHProfiles(extraServers...)
+	invalidateDNSStateCache()
 
 	if len(report.Interfaces) == 0 {
 		return report, fmt.Errorf("не удалось вернуть DNS на DHCP: %s", strings.Join(failures, "; "))
@@ -992,13 +1278,193 @@ func disableDNS() (dnsReport, error) {
 	return report, nil
 }
 
-// dnsActiveNow — быстрая проверка реального состояния DNS через ipconfig.
-func dnsActiveNow() bool {
-	out, err := hiddenCommand("ipconfig", "/all").Output()
-	if err != nil {
-		return currentSettings().DNSProtection
+// ---------------------------------------------------------------------------
+// Реальное состояние DNS (для индикатора в настройках)
+// ---------------------------------------------------------------------------
+
+type dnsStateInfo struct {
+	State     string   `json:"state"` // active | partial | inactive | unknown
+	Active    bool     `json:"active"`
+	Provider  string   `json:"provider,omitempty"`
+	Servers   []string `json:"servers,omitempty"`
+	Expected  []string `json:"expected,omitempty"`
+	Protected int      `json:"protected_adapters"`
+	Total     int      `json:"total_adapters"`
+	CheckedAt string   `json:"checked_at,omitempty"`
+	Error     string   `json:"error,omitempty"`
+}
+
+type dnsAdapterState struct {
+	Name string   `json:"name"`
+	IPv4 []string `json:"ipv4"`
+	IPv6 []string `json:"ipv6"`
+}
+
+func invalidateDNSStateCache() {
+	dnsStateMu.Lock()
+	dnsStateAt = time.Time{}
+	dnsStateMu.Unlock()
+}
+
+// parseAdapterDNSPayload разбирает base64(JSON) со списком адаптеров и их DNS.
+func parseAdapterDNSPayload(encoded string) ([]dnsAdapterState, error) {
+	encoded = strings.TrimSpace(encoded)
+	if encoded == "" {
+		return nil, errors.New("пустой ответ PowerShell")
 	}
-	return strings.Contains(string(out), cloudflareDNS1)
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("base64: %v", err)
+	}
+	text := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
+	if text == "" || text == "null" {
+		return nil, nil
+	}
+	var parsed []dnsAdapterState
+	if strings.HasPrefix(text, "[") {
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return nil, err
+		}
+	} else {
+		var single dnsAdapterState
+		if err := json.Unmarshal(raw, &single); err != nil {
+			return nil, err
+		}
+		parsed = append(parsed, single)
+	}
+	result := make([]dnsAdapterState, 0, len(parsed))
+	for _, adapter := range parsed {
+		name := strings.TrimSpace(adapter.Name)
+		if name == "" {
+			continue
+		}
+		clean := func(values []string) []string {
+			out := make([]string, 0, len(values))
+			seen := map[string]bool{}
+			for _, value := range values {
+				value = strings.TrimSpace(value)
+				if value == "" || seen[strings.ToLower(value)] {
+					continue
+				}
+				seen[strings.ToLower(value)] = true
+				out = append(out, value)
+			}
+			return out
+		}
+		result = append(result, dnsAdapterState{
+			Name: name,
+			IPv4: clean(adapter.IPv4),
+			IPv6: clean(adapter.IPv6),
+		})
+	}
+	return result, nil
+}
+
+func queryAdapterDNS() ([]dnsAdapterState, error) {
+	script := `$ErrorActionPreference='SilentlyContinue';` +
+		`$items = foreach ($a in (Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' })) {` +
+		`$v4 = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv4).ServerAddresses | Where-Object { $_ });` +
+		`$v6 = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -AddressFamily IPv6).ServerAddresses | Where-Object { $_ });` +
+		`[pscustomobject]@{ name=$a.Name; ipv4=$v4; ipv6=$v6 } };` +
+		`$json = ConvertTo-Json -InputObject @($items) -Compress;` +
+		`[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))`
+	out, err := runPowerShell(script)
+	if err != nil {
+		return nil, err
+	}
+	return parseAdapterDNSPayload(out)
+}
+
+func adapterDNSProtected(adapter dnsAdapterState, expected map[string]bool) bool {
+	servers := append(append([]string{}, adapter.IPv4...), adapter.IPv6...)
+	if len(servers) == 0 {
+		return false
+	}
+	for _, server := range servers {
+		if !expected[strings.ToLower(strings.TrimSpace(server))] {
+			return false
+		}
+	}
+	return true
+}
+
+func detectDNSState() dnsStateInfo {
+	settings := currentSettings()
+	info := dnsStateInfo{
+		State:     "unknown",
+		Provider:  settings.DNSProvider,
+		Servers:   []string{},
+		Expected:  []string{},
+		CheckedAt: time.Now().Format(time.RFC3339),
+	}
+	cfg, err := resolveDNSConfig(settings)
+	if err != nil {
+		info.Error = err.Error()
+		return info
+	}
+	info.Provider = cfg.Provider
+	info.Expected = append(append([]string{}, cfg.IPv4...), cfg.IPv6...)
+	expected := map[string]bool{}
+	for _, server := range info.Expected {
+		expected[strings.ToLower(strings.TrimSpace(server))] = true
+	}
+
+	adapters, err := queryAdapterDNS()
+	if err != nil {
+		info.Error = err.Error()
+		return info
+	}
+	info.Total = len(adapters)
+	if len(adapters) == 0 {
+		info.Error = "нет активных сетевых интерфейсов"
+		return info
+	}
+
+	observed := map[string]bool{}
+	for _, adapter := range adapters {
+		if adapterDNSProtected(adapter, expected) {
+			info.Protected++
+		}
+		for _, server := range append(append([]string{}, adapter.IPv4...), adapter.IPv6...) {
+			if !observed[server] {
+				observed[server] = true
+				info.Servers = append(info.Servers, server)
+			}
+		}
+	}
+	sort.Strings(info.Servers)
+	switch {
+	case info.Protected == info.Total:
+		info.State = "active"
+		info.Active = true
+	case info.Protected > 0:
+		info.State = "partial"
+	default:
+		info.State = "inactive"
+	}
+	return info
+}
+
+func detectDNSStateCached() dnsStateInfo {
+	dnsStateMu.Lock()
+	defer dnsStateMu.Unlock()
+	if !dnsStateAt.IsZero() && time.Since(dnsStateAt) < 4*time.Second {
+		return dnsStateCache
+	}
+	info := detectDNSState()
+	// Ошибку не кэшируем надолго, чтобы индикатор быстро восстановился.
+	if info.State != "unknown" {
+		dnsStateCache = info
+		dnsStateAt = time.Now()
+		return info
+	}
+	return info
+}
+
+// dnsActiveNow — реальная проверка: все активные адаптеры используют
+// DNS-серверы выбранного в настройках провайдера.
+func dnsActiveNow() bool {
+	return detectDNSStateCached().Active
 }
 
 // ---------------------------------------------------------------------------
@@ -1404,6 +1870,7 @@ type autotestResult struct {
 	Passed    int             `json:"passed"`
 	Total     int             `json:"total"`
 	LatencyMs int             `json:"latency_ms"`
+	Skipped   bool            `json:"skipped,omitempty"`
 	Checks    []autotestCheck `json:"checks,omitempty"`
 	Error     string          `json:"error,omitempty"`
 }
@@ -1413,6 +1880,7 @@ type autotestState struct {
 	Current       string           `json:"current"`
 	CurrentIndex  int              `json:"current_index"`
 	TotalProfiles int              `json:"total_profiles"`
+	Skipped       int              `json:"skipped"`
 	Results       []autotestResult `json:"results"`
 	Best          string           `json:"best"`
 	BestLatency   int              `json:"best_latency"`
@@ -1463,15 +1931,24 @@ func beginAutotest() error {
 	autoState = autotestState{
 		Running:   true,
 		Results:   []autotestResult{},
+		Skipped:   0,
 		StartedAt: time.Now().Format(time.RFC3339),
 		Message:   "Автоподбор запущен",
 	}
 	cancel := make(chan struct{})
 	autoCancel = cancel
+	autoSkip = nil
 	autoMu.Unlock()
 
 	go runAutotest(cancel)
 	return nil
+}
+
+func closeAutotestSkipLocked() {
+	if autoSkip != nil {
+		close(autoSkip)
+		autoSkip = nil
+	}
 }
 
 func finishAutotest(best string, latency int, message string, failure error) {
@@ -1489,6 +1966,7 @@ func finishAutotest(best string, latency int, message string, failure error) {
 		}
 		state.FinishedAt = time.Now().Format(time.RFC3339)
 		autoCancel = nil
+		closeAutotestSkipLocked()
 	})
 	logLine("autotest finished: best=%q latency=%d err=%v", best, latency, failure)
 }
@@ -1537,17 +2015,30 @@ func runAutotest(cancel <-chan struct{}) {
 			break
 		}
 
+		skip := make(chan struct{})
 		mutateAutotest(func(state *autotestState) {
 			state.Current = name
 			state.CurrentIndex = index
 			state.Message = fmt.Sprintf("Тест: %s (%d/%d)", name, index+1, len(names))
+			autoSkip = skip
 		})
 		logLine("autotest: testing %s", name)
-		result := testProfileOnce(name)
+		result := testProfileOnce(name, skip, cancel)
+		select {
+		case <-cancel:
+			cancelled = true
+		default:
+		}
 		mutateAutotest(func(state *autotestState) {
 			state.Results = append(state.Results, result)
+			if result.Skipped {
+				state.Skipped++
+			}
 		})
-		if result.Passed > 0 && (!hasBest || betterAutotestResult(result, best)) {
+		if cancelled {
+			break
+		}
+		if !result.Skipped && result.Passed > 0 && (!hasBest || betterAutotestResult(result, best)) {
 			best = result
 			hasBest = true
 		}
@@ -1560,6 +2051,10 @@ func runAutotest(cancel <-chan struct{}) {
 	}
 	if !hasBest {
 		restorePreviousProfile(previous)
+		if snapshotAutotest().Skipped > 0 {
+			finishAutotest("", 0, "Все профили пропущены", errors.New("все профили пропущены"))
+			return
+		}
 		finishAutotest("", 0, "", errors.New("ни один профиль не открыл проверяемые ресурсы"))
 		return
 	}
@@ -1573,9 +2068,58 @@ func runAutotest(cancel <-chan struct{}) {
 	finishAutotest(best.Profile, best.LatencyMs, message, applyErr)
 }
 
-func testProfileOnce(name string) autotestResult {
+// autotestInterrupted сообщает, был ли текущий тест пропущен или отменён.
+func autotestInterrupted(skip, cancel <-chan struct{}) (skipped, cancelled bool) {
+	select {
+	case <-skip:
+		return true, false
+	case <-cancel:
+		return false, true
+	default:
+	}
+	select {
+	case <-skip:
+		return true, false
+	case <-cancel:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// waitAutotest ждёт паузу, но прерывается при пропуске или отмене.
+func waitAutotest(d time.Duration, skip, cancel <-chan struct{}) (skipped, cancelled bool) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-skip:
+		return true, false
+	case <-cancel:
+		return false, true
+	case <-timer.C:
+		return false, false
+	}
+}
+
+func testProfileOnce(name string, skip, cancel <-chan struct{}) autotestResult {
 	result := autotestResult{Profile: name, Checks: []autotestCheck{}}
 	batPath := filepath.Join(profilesDir, name)
+	markSkipped := func() autotestResult {
+		result.Skipped = true
+		result.Error = "пропущен"
+		result.Total = len(autotestURLs)
+		opMu.Lock()
+		killEngineLocked()
+		opMu.Unlock()
+		return result
+	}
+
+	if skipped, _ := autotestInterrupted(skip, cancel); skipped {
+		result.Skipped = true
+		result.Error = "пропущен"
+		result.Total = len(autotestURLs)
+		return result
+	}
 
 	opMu.Lock()
 	if !killEngineLocked() {
@@ -1585,6 +2129,10 @@ func testProfileOnce(name string) autotestResult {
 		return result
 	}
 	time.Sleep(120 * time.Millisecond)
+	if skipped, _ := autotestInterrupted(skip, cancel); skipped {
+		opMu.Unlock()
+		return markSkipped()
+	}
 	_, startErr := launchProfile(batPath)
 	opMu.Unlock()
 
@@ -1595,16 +2143,23 @@ func testProfileOnce(name string) autotestResult {
 	}
 
 	// Даём winws2.exe 500 мс, затем до 1 секунды ждём появления процесса.
-	time.Sleep(500 * time.Millisecond)
+	if skipped, _ := waitAutotest(500*time.Millisecond, skip, cancel); skipped {
+		return markSkipped()
+	}
 	if !isEngineRunningNow() {
 		for i := 0; i < 5; i++ {
-			time.Sleep(200 * time.Millisecond)
+			if skipped, _ := waitAutotest(200*time.Millisecond, skip, cancel); skipped {
+				return markSkipped()
+			}
 			if isEngineRunningNow() {
 				break
 			}
 		}
 	}
 	if !isEngineRunningNow() {
+		if skipped, _ := autotestInterrupted(skip, cancel); skipped {
+			return markSkipped()
+		}
 		opMu.Lock()
 		killEngineLocked()
 		opMu.Unlock()
@@ -1616,7 +2171,13 @@ func testProfileOnce(name string) autotestResult {
 		return result
 	}
 
-	result.Checks = runConnectivityChecks()
+	result.Checks = runConnectivityChecks(skip, cancel)
+	if skipped, _ := autotestInterrupted(skip, cancel); skipped {
+		result.Checks = []autotestCheck{}
+		result.Passed = 0
+		result.LatencyMs = 0
+		return markSkipped()
+	}
 	totalLatency := 0
 	okCount := 0
 	for _, check := range result.Checks {
@@ -1640,8 +2201,22 @@ func testProfileOnce(name string) autotestResult {
 	return result
 }
 
-func runConnectivityChecks() []autotestCheck {
+func runConnectivityChecks(skip, cancel <-chan struct{}) []autotestCheck {
 	results := make([]autotestCheck, len(autotestURLs))
+	ctx, cancelCtx := context.WithCancel(context.Background())
+	defer cancelCtx()
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		select {
+		case <-skip:
+			cancelCtx()
+		case <-cancel:
+			cancelCtx()
+		case <-watchDone:
+		}
+	}()
+
 	transport := &http.Transport{
 		Proxy:                 nil,
 		ForceAttemptHTTP2:     true,
@@ -1666,7 +2241,11 @@ func runConnectivityChecks() []autotestCheck {
 		go func(index int, url string) {
 			defer wg.Done()
 			started := time.Now()
-			response, err := client.Get(url)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			var response *http.Response
+			if err == nil {
+				response, err = client.Do(req)
+			}
 			latency := int(time.Since(started).Milliseconds())
 			if latency < 1 {
 				latency = 1
@@ -3443,12 +4022,15 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		settings := currentSettings()
+		dnsState := detectDNSStateCached()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
 			"settings":             settings,
 			"autostart_registered": autostartRegistered(),
 			"autostart_target":     detectAppExe(),
-			"dns_active":           dnsActiveNow(),
+			"core_autostart":       coreAutostartRegistered(),
+			"dns_active":           dnsState.Active,
+			"dns_state":            dnsState,
 			"run_key":              runRegistryKey,
 			"settings_file":        settingsFile,
 		})
@@ -3466,10 +4048,6 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
 		return
 	}
-	if !engineFound() {
-		writeError(w, http.StatusInternalServerError, "движок troll_obhodfot не найден")
-		return
-	}
 
 	current := currentSettings()
 	next := request.Settings
@@ -3484,71 +4062,151 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	} else {
 		next.LastProfile = ""
 	}
+	if err := normalizeDNSSettings(&next, next.DNSProtection); err != nil {
+		writeError(w, http.StatusBadRequest, "DNS: "+err.Error())
+		return
+	}
 
-	warnings := []string{}
-	dnsApplied := dnsReport{Interfaces: []string{}, Method: "unchanged"}
-
-	// Автозапуск: reg add / reg delete в HKCU текущего пользователя.
+	// Проверяем автозапуск до любых изменений в системе.
+	autostartTarget := ""
 	if next.AutostartWindows {
-		target := strings.TrimSpace(request.AppPath)
-		if target == "" {
-			target = detectAppExe()
+		autostartTarget = strings.TrimSpace(request.AppPath)
+		if autostartTarget == "" {
+			autostartTarget = detectAppExe()
 		}
-		if strings.EqualFold(filepath.Base(target), "core.exe") {
+		if strings.EqualFold(filepath.Base(autostartTarget), "core.exe") {
 			writeError(w, http.StatusBadRequest, "для автозапуска нужен obhodfot.exe, а не core.exe")
 			return
 		}
-		if err := setAutostart(target); err != nil {
-			writeError(w, http.StatusInternalServerError, "автозапуск: "+err.Error())
+		if !fileExists(autostartTarget) {
+			writeError(w, http.StatusBadRequest, "не удалось определить путь к obhodfot.exe для автозапуска")
 			return
-		}
-		if err := registerCoreAutostart(); err != nil {
-			warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
-		}
-	} else if current.AutostartWindows || autostartRegistered() || coreAutostartRegistered() {
-		if err := removeAutostart(); err != nil {
-			writeError(w, http.StatusInternalServerError, "автозапуск: "+err.Error())
-			return
-		}
-		if err := removeCoreAutostart(); err != nil {
-			warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
 		}
 	}
 
-	// DNS: при включении — Cloudflare + DoH, при выключении — DHCP.
+	oldCfg, oldKey := dnsConfigFromSettings(current)
+	newCfg, newKey := dnsConfigFromSettings(next)
+	needDNSApply := false
+	dnsAction := "none"
 	if next.DNSProtection != current.DNSProtection {
+		needDNSApply = true
 		if next.DNSProtection {
-			report, err := enableDNS()
+			dnsAction = "enable"
+		} else {
+			dnsAction = "disable"
+		}
+	} else if next.DNSProtection && oldKey != newKey {
+		needDNSApply = true
+		dnsAction = "reapply"
+	}
+
+	warnings := []string{}
+	autostartChanged := false
+	applyAutostartChange := func() error {
+		if next.AutostartWindows {
+			if err := setAutostart(autostartTarget); err != nil {
+				return err
+			}
+			autostartChanged = true
+			if err := registerCoreAutostart(); err != nil {
+				warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
+			}
+			return nil
+		}
+		if current.AutostartWindows || autostartRegistered() || coreAutostartRegistered() {
+			if err := removeAutostart(); err != nil {
+				return err
+			}
+			autostartChanged = true
+			if err := removeCoreAutostart(); err != nil {
+				warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
+			}
+		}
+		return nil
+	}
+	restoreAutostart := func() {
+		if !autostartChanged {
+			return
+		}
+		if current.AutostartWindows {
+			target := detectAppExe()
+			if !strings.EqualFold(filepath.Base(target), "core.exe") {
+				_ = setAutostart(target)
+			}
+			_ = registerCoreAutostart()
+		} else {
+			_ = removeAutostart()
+			_ = removeCoreAutostart()
+		}
+	}
+
+	dnsApplied := dnsReport{Interfaces: []string{}, Method: "unchanged"}
+	restoreDNS := func() {
+		if !needDNSApply {
+			return
+		}
+		if current.DNSProtection {
+			if _, err := enableDNSWithConfig(oldCfg); err != nil {
+				logLine("settings rollback DNS failed: %v", err)
+			}
+		} else if _, err := disableDNS(); err != nil {
+			logLine("settings rollback DNS failed: %v", err)
+		}
+		invalidateDNSStateCache()
+	}
+
+	if err := applyAutostartChange(); err != nil {
+		writeError(w, http.StatusInternalServerError, "автозапуск: "+err.Error())
+		return
+	}
+
+	if needDNSApply {
+		if dnsAction == "disable" {
+			report, err := disableDNS()
 			if err != nil {
-				_, _ = disableDNS()
+				restoreAutostart()
+				writeError(w, http.StatusInternalServerError, "DNS: "+err.Error())
+				return
+			}
+			dnsApplied = report
+		} else {
+			if dnsAction == "reapply" {
+				// При смене провайдера убираем старые DoH-профили.
+				removeDoHProfiles()
+			}
+			report, err := enableDNSWithConfig(newCfg)
+			if err != nil {
+				restoreAutostart()
+				if current.DNSProtection {
+					restoreDNS()
+				} else {
+					_, _ = disableDNS()
+				}
 				writeError(w, http.StatusInternalServerError, "DNS: "+err.Error())
 				return
 			}
 			dnsApplied = report
 			warnings = append(warnings, report.Warnings...)
-		} else {
-			report, err := disableDNS()
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "DNS: "+err.Error())
-				return
-			}
-			dnsApplied = report
 		}
 	}
 
 	if err := storeSettings(next); err != nil {
+		restoreDNS()
+		restoreAutostart()
 		writeError(w, http.StatusInternalServerError, "не удалось сохранить настройки: "+err.Error())
 		return
 	}
+	invalidateDNSStateCache()
 
-	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v net_restart=%v",
-		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.AutoRestartNetwork)
+	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v provider=%s net_restart=%v",
+		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.DNSProvider, next.AutoRestartNetwork)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                        true,
 		"settings":                  next,
 		"warnings":                  warnings,
 		"dns":                       dnsApplied,
+		"dns_state":                 detectDNSStateCached(),
 		"autostart_registered":      autostartRegistered(),
 		"core_autostart_registered": coreAutostartRegistered(),
 	})
@@ -3634,6 +4292,7 @@ func handleAutotestStatus(w http.ResponseWriter, r *http.Request) {
 		"current":        state.Current,
 		"current_index":  state.CurrentIndex,
 		"total_profiles": state.TotalProfiles,
+		"skipped":        state.Skipped,
 		"results":        state.Results,
 		"best":           state.Best,
 		"best_latency":   state.BestLatency,
@@ -3656,6 +4315,7 @@ func handleAutotestCancel(w http.ResponseWriter, r *http.Request) {
 	if running {
 		autoState.Message = "Остановка автоподбора..."
 		autoCancel = nil
+		closeAutotestSkipLocked()
 	}
 	autoMu.Unlock()
 
@@ -3668,18 +4328,894 @@ func handleAutotestCancel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func handleAutotestSkip(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+
+	autoMu.Lock()
+	running := autoState.Running
+	current := autoState.Current
+	hasSkip := autoSkip != nil
+	if running && hasSkip {
+		closeAutotestSkipLocked()
+		if current != "" {
+			autoState.Message = "Пропуск: " + current
+		}
+	}
+	autoMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"running": running,
+		"skipped": running && hasSkip,
+		"current": current,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Резервная копия: экспорт и импорт профилей + настроек в один .zip
+// ---------------------------------------------------------------------------
+
+type backupRequest struct {
+	Path string `json:"path"`
+}
+
+type backupManifest struct {
+	Format     string   `json:"format"`
+	Version    int      `json:"version"`
+	AppVersion string   `json:"app_version"`
+	CreatedAt  string   `json:"created_at"`
+	Profiles   []string `json:"profiles"`
+}
+
+func saveSettingsExact(next Settings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	return writeSettingsLocked(next)
+}
+
+func handleBackupExport(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var request backupRequest
+	if err := decodeJSON(r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
+		return
+	}
+	rawPath := strings.TrimSpace(request.Path)
+	if rawPath == "" {
+		writeError(w, http.StatusBadRequest, "не указан путь для сохранения архива")
+		return
+	}
+	target := filepath.Clean(rawPath)
+	ext := strings.ToLower(filepath.Ext(target))
+	if ext == "" {
+		target += ".zip"
+	} else if ext != ".zip" {
+		writeError(w, http.StatusBadRequest, "архив резервной копии должен иметь расширение .zip")
+		return
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "некорректный путь: "+err.Error())
+		return
+	}
+	target = abs
+	if info, err := os.Stat(target); err == nil && info.IsDir() {
+		writeError(w, http.StatusBadRequest, "указан каталог вместо файла архива")
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось создать каталог: "+err.Error())
+		return
+	}
+
+	names := listProfileNames()
+	manifest := backupManifest{
+		Format:     "obhodfot-backup",
+		Version:    backupFormatVersion,
+		AppVersion: coreVersion,
+		CreatedAt:  time.Now().Format(time.RFC3339),
+		Profiles:   append([]string{}, names...),
+	}
+	manifestRaw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	settingsRaw, err := json.MarshalIndent(currentSettings(), "", "  ")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	writeEntry := func(name string, data []byte) error {
+		header := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		header.Modified = time.Now()
+		writer, err := zw.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+		_, err = writer.Write(data)
+		return err
+	}
+	if err := writeEntry("manifest.json", manifestRaw); err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось собрать архив: "+err.Error())
+		return
+	}
+	if err := writeEntry("settings.json", settingsRaw); err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось собрать архив: "+err.Error())
+		return
+	}
+	for _, name := range names {
+		content, err := os.ReadFile(filepath.Join(profilesDir, name))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError,
+				fmt.Sprintf("не удалось прочитать профиль %s: %v", name, err))
+			return
+		}
+		if len(content) > backupMaxFileBytes {
+			writeError(w, http.StatusBadRequest,
+				fmt.Sprintf("профиль %s слишком большой для резервной копии", name))
+			return
+		}
+		if err := writeEntry("profiles/"+name, content); err != nil {
+			writeError(w, http.StatusInternalServerError, "не удалось собрать архив: "+err.Error())
+			return
+		}
+	}
+	if err := zw.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось собрать архив: "+err.Error())
+		return
+	}
+	if buf.Len() > backupMaxBytes {
+		writeError(w, http.StatusBadRequest, "архив резервной копии получился слишком большим")
+		return
+	}
+
+	if err := writeFileAtomic(target, buf.Bytes()); err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось сохранить архив: "+err.Error())
+		return
+	}
+	logLine("backup exported: %s profiles=%d bytes=%d", target, len(names), buf.Len())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"path":     target,
+		"profiles": len(names),
+		"bytes":    buf.Len(),
+	})
+}
+
+func handleBackupImport(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var request backupRequest
+	if err := decodeJSON(r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "некорректный JSON: "+err.Error())
+		return
+	}
+	path := strings.TrimSpace(request.Path)
+	if path == "" {
+		writeError(w, http.StatusBadRequest, "не указан путь к архиву резервной копии")
+		return
+	}
+	path = filepath.Clean(path)
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		writeError(w, http.StatusBadRequest, "файл резервной копии не найден")
+		return
+	}
+	if info.Size() > backupMaxBytes {
+		writeError(w, http.StatusBadRequest, "архив резервной копии слишком большой")
+		return
+	}
+
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "не удалось открыть архив: "+err.Error())
+		return
+	}
+	defer zr.Close()
+	if len(zr.File) > backupMaxEntries {
+		writeError(w, http.StatusBadRequest, "в архиве слишком много файлов")
+		return
+	}
+
+	var manifestRaw, settingsRaw []byte
+	hasManifest := false
+	hasSettings := false
+	profileContents := map[string][]byte{}
+	var totalBytes int64
+
+	for _, file := range zr.File {
+		name := strings.ReplaceAll(file.Name, "\\", "/")
+		name = strings.TrimPrefix(name, "./")
+		if name == "" {
+			continue
+		}
+		if strings.HasPrefix(name, "/") || strings.Contains(name, ":") {
+			writeError(w, http.StatusBadRequest, "недопустимый путь в архиве: "+file.Name)
+			return
+		}
+		clean := pathpkg.Clean(name)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			writeError(w, http.StatusBadRequest, "недопустимый путь в архиве: "+file.Name)
+			return
+		}
+		if file.FileInfo().IsDir() {
+			continue
+		}
+		if file.UncompressedSize64 > uint64(backupMaxFileBytes) {
+			writeError(w, http.StatusBadRequest, "файл в архиве слишком большой: "+clean)
+			return
+		}
+		rc, err := file.Open()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "не удалось прочитать архив: "+err.Error())
+			return
+		}
+		data, readErr := io.ReadAll(io.LimitReader(rc, backupMaxFileBytes+1))
+		_ = rc.Close()
+		if readErr != nil {
+			writeError(w, http.StatusBadRequest, "не удалось прочитать архив: "+readErr.Error())
+			return
+		}
+		if len(data) > backupMaxFileBytes {
+			writeError(w, http.StatusBadRequest, "файл в архиве слишком большой: "+clean)
+			return
+		}
+		totalBytes += int64(len(data))
+		if totalBytes > backupMaxTotalBytes {
+			writeError(w, http.StatusBadRequest, "распакованный архив слишком большой")
+			return
+		}
+
+		switch {
+		case clean == "manifest.json":
+			manifestRaw = data
+			hasManifest = true
+		case clean == "settings.json":
+			settingsRaw = data
+			hasSettings = true
+		case strings.HasPrefix(clean, "profiles/"):
+			base := strings.TrimPrefix(clean, "profiles/")
+			if base == "" || strings.Contains(base, "/") {
+				writeError(w, http.StatusBadRequest, "недопустимый профиль в архиве: "+base)
+				return
+			}
+			profileName, err := validateProfileName(base)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "некорректное имя профиля в архиве: "+base)
+				return
+			}
+			profileContents[profileName] = data
+		}
+	}
+	if !hasManifest {
+		writeError(w, http.StatusBadRequest, "в архиве нет manifest.json — это не резервная копия obhodfot")
+		return
+	}
+	var manifest backupManifest
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil || manifest.Format != "obhodfot-backup" {
+		writeError(w, http.StatusBadRequest, "некорректный manifest.json в архиве")
+		return
+	}
+	if manifest.Version <= 0 || manifest.Version > backupFormatVersion {
+		writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("неподдерживаемая версия резервной копии: %d", manifest.Version))
+		return
+	}
+	if len(profileContents) == 0 {
+		writeError(w, http.StatusBadRequest, "в архиве нет профилей")
+		return
+	}
+
+	current := currentSettings()
+	next := current
+	if hasSettings {
+		if err := json.Unmarshal(settingsRaw, &next); err != nil {
+			writeError(w, http.StatusBadRequest, "некорректный settings.json в архиве: "+err.Error())
+			return
+		}
+	}
+	next.LastProfile = strings.TrimSpace(next.LastProfile)
+	if next.LastProfile != "" {
+		if name, err := validateProfileName(next.LastProfile); err == nil {
+			next.LastProfile = name
+		} else {
+			next.LastProfile = ""
+		}
+	}
+	next.PinnedProfiles = normalizePinnedProfiles(next.PinnedProfiles)
+	keptPinned := make([]string, 0, len(next.PinnedProfiles))
+	for _, name := range next.PinnedProfiles {
+		if _, ok := profileContents[name]; ok {
+			keptPinned = append(keptPinned, name)
+		} else if fileExists(filepath.Join(profilesDir, name)) {
+			keptPinned = append(keptPinned, name)
+		}
+	}
+	next.PinnedProfiles = keptPinned
+	next.DNSProvider = strings.ToLower(strings.TrimSpace(next.DNSProvider))
+	if next.DNSProvider == "" {
+		next.DNSProvider = dnsProviderCloudflare
+	}
+	if err := normalizeDNSSettings(&next, next.DNSProtection); err != nil {
+		writeError(w, http.StatusBadRequest, "ошибка DNS в настройках архива: "+err.Error())
+		return
+	}
+
+	// Запоминаем текущие профили, чтобы откатить частичную запись.
+	oldProfiles := map[string][]byte{}
+	oldExisted := map[string]bool{}
+	for name := range profileContents {
+		target := filepath.Join(profilesDir, name)
+		if data, err := os.ReadFile(target); err == nil {
+			oldProfiles[name] = data
+			oldExisted[name] = true
+		}
+	}
+	rollbackProfiles := func() {
+		for name := range profileContents {
+			target := filepath.Join(profilesDir, name)
+			if oldExisted[name] {
+				_ = writeFileAtomic(target, oldProfiles[name])
+			} else {
+				_ = os.Remove(target)
+			}
+		}
+	}
+	if err := os.MkdirAll(profilesDir, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, "не удалось создать папку профилей: "+err.Error())
+		return
+	}
+	imported := make([]string, 0, len(profileContents))
+	for name, content := range profileContents {
+		if err := writeFileAtomic(filepath.Join(profilesDir, name), content); err != nil {
+			rollbackProfiles()
+			writeError(w, http.StatusInternalServerError,
+				fmt.Sprintf("не удалось записать профиль %s: %v", name, err))
+			return
+		}
+		imported = append(imported, name)
+	}
+	sort.Strings(imported)
+	if err := saveSettingsExact(next); err != nil {
+		rollbackProfiles()
+		writeError(w, http.StatusInternalServerError, "не удалось сохранить настройки: "+err.Error())
+		return
+	}
+
+	warnings := []string{}
+	// Применяем автозапуск к импортированным настройкам.
+	if next.AutostartWindows {
+		target := detectAppExe()
+		if strings.EqualFold(filepath.Base(target), "core.exe") {
+			warnings = append(warnings, "obhodfot.exe не найден — автозапуск не обновлён")
+		} else if err := setAutostart(target); err != nil {
+			warnings = append(warnings, "автозапуск: "+err.Error())
+		} else if err := registerCoreAutostart(); err != nil {
+			warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
+		}
+	} else {
+		if err := removeAutostart(); err != nil {
+			warnings = append(warnings, "автозапуск: "+err.Error())
+		}
+		if err := removeCoreAutostart(); err != nil {
+			warnings = append(warnings, "фоновый автозапуск core.exe: "+err.Error())
+		}
+	}
+
+	// Применяем DNS, если он включён в импортированных настройках или изменился.
+	_, oldKey := dnsConfigFromSettings(current)
+	newCfg, newKey := dnsConfigFromSettings(next)
+	if next.DNSProtection {
+		if !current.DNSProtection || oldKey != newKey {
+			if current.DNSProtection && oldKey != newKey {
+				removeDoHProfiles()
+			}
+			report, err := enableDNSWithConfig(newCfg)
+			if err != nil {
+				warnings = append(warnings, "DNS: "+err.Error())
+			} else {
+				warnings = append(warnings, report.Warnings...)
+			}
+		}
+	} else if current.DNSProtection {
+		if _, err := disableDNS(); err != nil {
+			warnings = append(warnings, "DNS: "+err.Error())
+		}
+	}
+	invalidateDNSStateCache()
+
+	logLine("backup imported: %s profiles=%d warnings=%d", path, len(imported), len(warnings))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"path":              path,
+		"profiles":          imported,
+		"profiles_imported": len(imported),
+		"settings":          next,
+		"warnings":          warnings,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Проверка целостности установки и починка
+// ---------------------------------------------------------------------------
+
+const maintrollProfileTemplate = `@echo off
+chcp 65001 > nul
+rem obhodfot core profile | author: hlepnik
+
+setlocal
+set "BIN=%~dp0..\bin\"
+set "LISTS=%~dp0..\lists\"
+set "LUA=%~dp0..\lua\"
+set "WINWS=%BIN%winws2.exe"
+
+rem stop a leftover instance so switching profiles never conflicts
+taskkill /F /IM winws2.exe > nul 2>&1
+taskkill /F /IM winws.exe > nul 2>&1
+
+cd /d "%BIN%"
+
+"%WINWS%" --wf-tcp-out=80,443,2053,2083,2087,2096,8443 ^
+--wf-udp-out=443,19294-19344,50000-50100 ^
+--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@"%LUA%obhodfot-wssize-compensate.lua" --lua-init=@"%LUA%obhodfot-wssize-retry.lua" ^
+--lua-init=@"%LUA%obhodfot-blobs.lua" ^
+--lua-init=@"%LUA%obhodfot-lib.lua" ^
+--lua-init=@"%LUA%obhodfot-antidpi.lua" ^
+--template=i ^
+--ipset-exclude="%LISTS%ipset-exclude.txt" ^
+--new ^
+--template=h ^
+--hostlist-exclude="%LISTS%list-exclude.txt" ^
+--import=i ^
+--new ^
+--name=GooglevideoWS ^
+--filter-tcp=443 ^
+--hostlist-domains=googlevideo.com ^
+--payload=all ^
+--in-range=-s1 ^
+--lua-desync=wssize_first_retry ^
+--lua-desync=wssize_compensate ^
+--in-range=x ^
+--lua-desync=wssize:wsize=1:scale=1 ^
+--payload=tls_client_hello ^
+--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero ^
+--new ^
+--name="Domain Quic" ^
+--filter-udp=443 ^
+--hostlist="%LISTS%list-general.txt" ^
+--import=h ^
+--payload=quic_initial ^
+--lua-desync=fake:blob=quic_google:repeats=6 ^
+--new ^
+--name="Discord Voice" ^
+--filter-udp=19294-19344,50000-50100 ^
+--filter-l7=discord,stun ^
+--payload=discord_ip_discovery,stun ^
+--lua-desync=fake:blob=ACTIVE_DISCORD:repeats=6 ^
+--new ^
+--name="Discord Media" ^
+--filter-tcp=2053,2083,2087,2096,8443 ^
+--hostlist-domains=discord.media ^
+--payload=tls_client_hello ^
+--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google ^
+--new ^
+--name="Youtube" ^
+--filter-tcp=443 ^
+--hostlist="%LISTS%list-google.txt" ^
+--payload=tls_client_hello ^
+--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google:ip_id=zero ^
+--new ^
+--name="AI TLS" ^
+--filter-tcp=443 ^
+--hostlist="%LISTS%list-ai.txt" ^
+--import=h ^
+--payload=tls_client_hello ^
+--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda ^
+--new ^
+--name="Domain TLS" ^
+--filter-tcp=80,443 ^
+--hostlist="%LISTS%list-general.txt" ^
+--import=h ^
+--payload=tls_client_hello,http_req ^
+--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda ^
+--new ^
+--name="IP Quic" ^
+--filter-udp=443 ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=h ^
+--payload=quic_initial ^
+--lua-desync=fake:blob=quic_google:repeats=6 ^
+--new ^
+--name="IP TLS" ^
+--filter-tcp=80,443,8443 ^
+--ipset="%LISTS%ipset-all.txt" ^
+--import=h ^
+--payload=tls_client_hello,http_req ^
+--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda
+
+exit /b %errorlevel%
+`
+
+type integrityItem struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Path     string `json:"path,omitempty"`
+	Required bool   `json:"required"`
+	OK       bool   `json:"ok"`
+	Fixable  bool   `json:"fixable"`
+	Detail   string `json:"detail,omitempty"`
+}
+
+type integrityReport struct {
+	Healthy   bool            `json:"healthy"`
+	CheckedAt string          `json:"checked_at"`
+	Issues    int             `json:"issues"`
+	Items     []integrityItem `json:"items"`
+}
+
+func dirHasFiles(dir string, exts ...string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if len(exts) == 0 {
+			count++
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(entry.Name()))
+		for _, allowed := range exts {
+			if ext == allowed {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
+func buildIntegrityReport() integrityReport {
+	report := integrityReport{
+		Healthy:   true,
+		CheckedAt: time.Now().Format(time.RFC3339),
+		Issues:    0,
+		Items:     []integrityItem{},
+	}
+	add := func(item integrityItem) {
+		if !item.OK {
+			report.Issues++
+			if item.Required {
+				report.Healthy = false
+			}
+		}
+		report.Items = append(report.Items, item)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		exe = ""
+	} else {
+		exe = filepath.Clean(exe)
+	}
+	add(integrityItem{
+		ID: "core_exe", Title: "core.exe", Path: exe,
+		Required: true, OK: exe != "" && fileExists(exe), Fixable: false,
+	})
+
+	appExe := detectAppExe()
+	appOK := fileExists(appExe) && strings.EqualFold(filepath.Base(appExe), "obhodfot.exe")
+	add(integrityItem{
+		ID: "app_exe", Title: "obhodfot.exe", Path: appExe,
+		Required: true, OK: appOK, Fixable: false,
+	})
+
+	engineOK := engineFound()
+	add(integrityItem{
+		ID: "engine", Title: "Движок troll_obhodfot", Path: engineRoot,
+		Required: true, OK: engineOK, Fixable: false,
+	})
+
+	binFiles := []struct{ id, title, name string }{
+		{"winws2", winwsImage, winwsImage},
+		{"windivert_dll", "WinDivert.dll", "WinDivert.dll"},
+		{"windivert_sys", "WinDivert64.sys", "WinDivert64.sys"},
+		{"cygwin1", "cygwin1.dll", "cygwin1.dll"},
+	}
+	for _, bin := range binFiles {
+		p := filepath.Join(binDir, bin.name)
+		add(integrityItem{
+			ID: bin.id, Title: bin.title, Path: p,
+			Required: true, OK: fileExists(p), Fixable: false,
+		})
+	}
+
+	luaRequired := []string{
+		"obhodfot-lib.lua",
+		"obhodfot-blobs.lua",
+		"obhodfot-antidpi.lua",
+		"obhodfot-wssize-compensate.lua",
+		"obhodfot-wssize-retry.lua",
+	}
+	missingLua := []string{}
+	for _, name := range luaRequired {
+		if !fileExists(filepath.Join(luaDir, name)) {
+			missingLua = append(missingLua, name)
+		}
+	}
+	luaDetail := "все файлы на месте"
+	if len(missingLua) > 0 {
+		luaDetail = "не хватает: " + strings.Join(missingLua, ", ")
+	}
+	add(integrityItem{
+		ID: "lua", Title: "Lua-скрипты", Path: luaDir,
+		Required: true, OK: len(missingLua) == 0, Fixable: false, Detail: luaDetail,
+	})
+
+	listRequired := []string{
+		"list-general.txt",
+		"list-google.txt",
+		"list-ai.txt",
+		"list-exclude.txt",
+		"ipset-all.txt",
+		"ipset-exclude.txt",
+	}
+	missingLists := []string{}
+	for _, name := range listRequired {
+		if !fileExists(filepath.Join(listsDir, name)) {
+			missingLists = append(missingLists, name)
+		}
+	}
+	listDetail := "все списки на месте"
+	if len(missingLists) > 0 {
+		listDetail = "не хватает: " + strings.Join(missingLists, ", ")
+	}
+	add(integrityItem{
+		ID: "lists", Title: "Списки доменов и IP", Path: listsDir,
+		Required: true, OK: len(missingLists) == 0, Fixable: false, Detail: listDetail,
+	})
+
+	profilesCount := dirHasFiles(profilesDir, ".bat")
+	add(integrityItem{
+		ID: "profiles_dir", Title: "Папка профилей", Path: profilesDir,
+		Required: true, OK: profilesCount > 0, Fixable: true,
+		Detail: fmt.Sprintf("профилей: %d", profilesCount),
+	})
+
+	maintrollPath := filepath.Join(profilesDir, systemProfile)
+	add(integrityItem{
+		ID: "maintroll", Title: systemProfile, Path: maintrollPath,
+		Required: true, OK: fileExists(maintrollPath), Fixable: true,
+	})
+
+	settingsOK := false
+	settingsDetail := "файл не найден"
+	if data, err := os.ReadFile(settingsFile); err == nil {
+		var parsed Settings
+		if json.Unmarshal(data, &parsed) == nil {
+			settingsOK = true
+			settingsDetail = "файл корректен"
+		} else {
+			settingsDetail = "файл повреждён: " + err.Error()
+		}
+	}
+	add(integrityItem{
+		ID: "settings", Title: "settings.json", Path: settingsFile,
+		Required: true, OK: settingsOK, Fixable: true, Detail: settingsDetail,
+	})
+
+	return report
+}
+
+func handleIntegrity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "требуется GET")
+		return
+	}
+	report := buildIntegrityReport()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"healthy": report.Healthy,
+		"report":  report,
+	})
+}
+
+func handleInstallRepair(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	repaired := []string{}
+	warnings := []string{}
+
+	for _, dir := range []string{engineRoot, binDir, profilesDir, listsDir, luaDir, cacheDir()} {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		info, err := os.Stat(dir)
+		if err == nil && info.IsDir() {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			warnings = append(warnings, fmt.Sprintf("не удалось создать каталог %s: %v", dir, err))
+			continue
+		}
+		repaired = append(repaired, "создан каталог "+dir)
+	}
+
+	settingsOK := false
+	if data, err := os.ReadFile(settingsFile); err == nil {
+		var parsed Settings
+		if json.Unmarshal(data, &parsed) == nil {
+			settingsOK = true
+		}
+	}
+	if !settingsOK {
+		settingsMu.Lock()
+		err := writeSettingsLocked(defaultSettings())
+		settingsMu.Unlock()
+		if err != nil {
+			warnings = append(warnings, "не удалось восстановить settings.json: "+err.Error())
+		} else {
+			repaired = append(repaired, "восстановлен settings.json по умолчанию")
+		}
+	}
+
+	maintrollPath := filepath.Join(profilesDir, systemProfile)
+	if !fileExists(maintrollPath) {
+		content := strings.ReplaceAll(maintrollProfileTemplate, "\n", "\r\n")
+		if err := writeFileAtomic(maintrollPath, []byte(content)); err != nil {
+			warnings = append(warnings, "не удалось восстановить "+systemProfile+": "+err.Error())
+		} else {
+			repaired = append(repaired, "восстановлен профиль "+systemProfile)
+		}
+	}
+
+	settings := currentSettings()
+	if settings.AutostartWindows {
+		target := detectAppExe()
+		if strings.EqualFold(filepath.Base(target), "core.exe") {
+			warnings = append(warnings, "obhodfot.exe не найден — автозапуск не восстановлен")
+		} else {
+			if !autostartRegistered() {
+				if err := setAutostart(target); err != nil {
+					warnings = append(warnings, "автозапуск: "+err.Error())
+				} else {
+					repaired = append(repaired, "восстановлен автозапуск obhodfot.exe")
+				}
+			}
+			if !coreAutostartRegistered() {
+				if err := registerCoreAutostart(); err != nil {
+					warnings = append(warnings, "задача core.exe: "+err.Error())
+				} else {
+					repaired = append(repaired, "восстановлена фоновая задача core.exe")
+				}
+			}
+		}
+	} else {
+		if autostartRegistered() {
+			if err := removeAutostart(); err == nil {
+				repaired = append(repaired, "удалён лишний автозапуск obhodfot.exe")
+			}
+		}
+		if coreAutostartRegistered() {
+			if err := removeCoreAutostart(); err == nil {
+				repaired = append(repaired, "удалена лишняя фоновая задача core.exe")
+			}
+		}
+	}
+
+	if settings.DNSProtection {
+		state := detectDNSState()
+		if !state.Active {
+			if !isAdmin() {
+				warnings = append(warnings, "для восстановления DNS нужны права администратора")
+			} else if report, err := enableDNS(); err != nil {
+				warnings = append(warnings, "DNS: "+err.Error())
+			} else {
+				repaired = append(repaired, "DNS применён заново")
+				warnings = append(warnings, report.Warnings...)
+			}
+		}
+	} else if fileExists(dnsBackupFile) || dnsActiveNow() {
+		if !isAdmin() {
+			warnings = append(warnings, "для возврата DNS нужны права администратора")
+		} else if _, err := disableDNS(); err != nil {
+			warnings = append(warnings, "DNS: "+err.Error())
+		} else {
+			repaired = append(repaired, "DNS возвращён на исходный")
+		}
+	}
+	invalidateDNSStateCache()
+
+	report := buildIntegrityReport()
+	remaining := []string{}
+	for _, item := range report.Items {
+		if !item.OK && item.Required {
+			remaining = append(remaining, item.Title)
+		}
+	}
+	logLine("install repair: repaired=%d warnings=%d remaining=%d",
+		len(repaired), len(warnings), len(remaining))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"repaired":  repaired,
+		"warnings":  warnings,
+		"remaining": remaining,
+		"healthy":   report.Healthy,
+		"integrity": report,
+	})
+}
+
 // ---------------------------------------------------------------------------
 // Защита локального API и авто-перезапуск при смене сети
 // ---------------------------------------------------------------------------
 
+func currentAPIToken() string {
+	value, _ := apiToken.Load().(string)
+	return value
+}
+
+func setAPIToken(token string) {
+	apiToken.Store(token)
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// initAPIToken генерирует случайный токен сессии и пишет его в файл
+// %LOCALAPPDATA%\obhodfot\core.token. UI читает файл и передаёт токен в
+// заголовке X-Obhodfot-Token.
+func initAPIToken() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(raw)
+	path := filepath.Join(cacheDir(), apiTokenFile)
+	if err := writeFileAtomic(path, []byte(token+"\n")); err != nil {
+		return "", err
+	}
+	setAPIToken(token)
+	return token, nil
+}
+
 // localGuard не пускает в loopback-API браузерные страницы (CSRF/DNS
-// rebinding) и требует JSON для POST-запросов.
+// rebinding), проверяет loopback-адрес клиента, токен сессии и требует
+// JSON для POST-запросов.
 func localGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		w.Header().Set("Cache-Control", "no-store")
+
+		remoteHost := r.RemoteAddr
+		if parsedHost, _, err := net.SplitHostPort(remoteHost); err == nil {
+			remoteHost = parsedHost
+		}
+		if !isLoopbackHost(remoteHost) {
+			writeError(w, http.StatusForbidden, "forbidden remote address")
+			return
+		}
 		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
 			writeError(w, http.StatusForbidden, "forbidden fetch site")
 			return
@@ -3688,8 +5224,7 @@ func localGuard(next http.Handler) http.Handler {
 		if parsedHost, _, err := net.SplitHostPort(host); err == nil {
 			host = parsedHost
 		}
-		host = strings.Trim(strings.ToLower(host), "[]")
-		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		if !isLoopbackHost(host) {
 			writeError(w, http.StatusForbidden, "forbidden host")
 			return
 		}
@@ -3697,12 +5232,19 @@ func localGuard(next http.Handler) http.Handler {
 			parsed, err := url.Parse(origin)
 			originHost := ""
 			if err == nil {
-				originHost = strings.ToLower(parsed.Hostname())
+				originHost = parsed.Hostname()
 			}
-			if originHost != "127.0.0.1" && originHost != "localhost" && originHost != "::1" {
+			if !isLoopbackHost(originHost) {
 				writeError(w, http.StatusForbidden, "forbidden origin")
 				return
 			}
+		}
+		expected := currentAPIToken()
+		provided := strings.TrimSpace(r.Header.Get(apiTokenHeader))
+		if expected == "" || len(provided) != len(expected) ||
+			subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			writeError(w, http.StatusUnauthorized, "некорректный или отсутствующий токен доступа")
+			return
 		}
 		if r.Method == http.MethodPost &&
 			!strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
@@ -3720,10 +5262,71 @@ func handleVersion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"version":      coreVersion,
-		"engine_found": engineFound(),
-		"is_admin":     isAdmin(),
+		"ok":            true,
+		"version":       coreVersion,
+		"engine_found":  engineFound(),
+		"is_admin":      isAdmin(),
+		"api_protected": true,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Реальное состояние системы для индикаторов в настройках
+// ---------------------------------------------------------------------------
+
+type autostartStateInfo struct {
+	Enabled        bool   `json:"enabled"`
+	Registered     bool   `json:"registered"`
+	Target         string `json:"target"`
+	CoreRegistered bool   `json:"core_registered"`
+}
+
+type serviceStateInfo struct {
+	APIRunning     bool   `json:"api_running"`
+	Version        string `json:"version"`
+	IsAdmin        bool   `json:"is_admin"`
+	EngineFound    bool   `json:"engine_found"`
+	EngineRunning  bool   `json:"engine_running"`
+	TaskRegistered bool   `json:"task_registered"`
+}
+
+type systemStatus struct {
+	DNS       dnsStateInfo       `json:"dns"`
+	Autostart autostartStateInfo `json:"autostart"`
+	Service   serviceStateInfo   `json:"service"`
+}
+
+func buildSystemStatus() systemStatus {
+	settings := currentSettings()
+	coreTask := coreAutostartRegistered()
+	return systemStatus{
+		DNS: detectDNSStateCached(),
+		Autostart: autostartStateInfo{
+			Enabled:        settings.AutostartWindows,
+			Registered:     autostartRegistered(),
+			Target:         detectAppExe(),
+			CoreRegistered: coreTask,
+		},
+		Service: serviceStateInfo{
+			APIRunning:     true,
+			Version:        coreVersion,
+			IsAdmin:        isAdmin(),
+			EngineFound:    engineFound(),
+			EngineRunning:  isEngineRunning(),
+			TaskRegistered: coreTask,
+		},
+	}
+}
+
+func handleSystemStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "требуется GET")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": buildSystemStatus(),
 	})
 }
 
@@ -3863,10 +5466,33 @@ func autoStartProfileOnStartup() {
 	}
 }
 
+// normalizeListenAddress пропускает только loopback-адреса. Явный
+// не-loopback адрес в OBHODFOT_ADDR отклоняется, чтобы API нельзя было
+// случайно выставить в сеть.
+func normalizeListenAddress(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultListenAddress, nil
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", fmt.Errorf("некорректный OBHODFOT_ADDR %q: %v", raw, err)
+	}
+	if !isLoopbackHost(host) {
+		return "", fmt.Errorf("OBHODFOT_ADDR должен быть loopback-адресом (127.0.0.1), получено %q", host)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber <= 0 || portNumber > 65535 {
+		return "", fmt.Errorf("некорректный порт в OBHODFOT_ADDR: %q", port)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 func main() {
-	listenAddress := strings.TrimSpace(os.Getenv("OBHODFOT_ADDR"))
-	if listenAddress == "" {
-		listenAddress = defaultListenAddress
+	listenAddress, err := normalizeListenAddress(os.Getenv("OBHODFOT_ADDR"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 
 	engineRoot = resolveEngineRoot()
@@ -3939,6 +5565,18 @@ func main() {
 	mux.HandleFunc("/autotest", handleAutotestStart)
 	mux.HandleFunc("/autotest/status", handleAutotestStatus)
 	mux.HandleFunc("/autotest/cancel", handleAutotestCancel)
+	mux.HandleFunc("/autotest/skip", handleAutotestSkip)
+	mux.HandleFunc("/system/status", handleSystemStatus)
+	mux.HandleFunc("/backup/export", handleBackupExport)
+	mux.HandleFunc("/backup/import", handleBackupImport)
+	mux.HandleFunc("/integrity", handleIntegrity)
+	mux.HandleFunc("/install/repair", handleInstallRepair)
+
+	if _, err := initAPIToken(); err != nil {
+		logLine("api token init failed: %v", err)
+		fmt.Fprintln(os.Stderr, "не удалось создать токен доступа: "+err.Error())
+		os.Exit(1)
+	}
 
 	listener, err := net.Listen("tcp", listenAddress)
 	if err != nil {

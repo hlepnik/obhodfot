@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -55,6 +56,138 @@ func TestValidateInstallDirRejectsRoot(t *testing.T) {
 	root := filepath.VolumeName(os.Getenv("SystemRoot")) + `\`
 	if err := validateInstallDir(root); err == nil {
 		t.Fatal("drive root must be rejected")
+	}
+}
+
+func TestParseDNSBackup(t *testing.T) {
+	raw := `[
+		{"name":" Ethernet ","static":false,"ipv4":["10.0.0.1"],"ipv6":[]},
+		{"name":"Wi-Fi","static":true,"ipv4":["192.168.1.1","not-an-ip","192.168.1.1"],"ipv6":["fe80::1"]},
+		{"name":"","static":true,"ipv4":["1.1.1.1"]},
+		{"name":"Bad","static":true,"ipv4":["bad"]}
+	]`
+	entries, err := parseDNSBackup([]byte(raw))
+	if err != nil {
+		t.Fatalf("parseDNSBackup: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 valid entries, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Name != "Ethernet" || entries[1].Name != "Wi-Fi" {
+		t.Fatalf("names not trimmed/validated: %+v", entries)
+	}
+	if len(entries[1].IPv4) != 1 || entries[1].IPv4[0] != "192.168.1.1" {
+		t.Fatalf("ipv4 not cleaned: %+v", entries[1].IPv4)
+	}
+
+	if _, err := parseDNSBackup([]byte("not json")); err == nil {
+		t.Fatal("expected error for invalid json")
+	}
+}
+
+func TestApplyDNSBackup(t *testing.T) {
+	var calls [][]string
+	run := func(args ...string) (string, error) {
+		calls = append(calls, append([]string{}, args...))
+		return "", nil
+	}
+	entries := []dnsBackupEntry{
+		{Name: "Ethernet", Static: false},
+		{Name: "Wi-Fi", Static: true, IPv4: []string{"192.168.1.1", "8.8.8.8"}, IPv6: []string{"2001:4860:4860::8888"}},
+	}
+	restored := applyDNSBackup(entries, run)
+	if len(restored) != 2 || restored[0] != "Ethernet" || restored[1] != "Wi-Fi" {
+		t.Fatalf("restored = %v", restored)
+	}
+	foundDHCP := false
+	foundStatic := false
+	foundAdd := false
+	for _, call := range calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "name=Ethernet source=dhcp") {
+			foundDHCP = true
+		}
+		if strings.Contains(joined, "set dnsservers name=Wi-Fi source=static address=192.168.1.1") {
+			foundStatic = true
+		}
+		if strings.Contains(joined, "add dnsservers name=Wi-Fi address=8.8.8.8 index=2") {
+			foundAdd = true
+		}
+	}
+	if !foundDHCP || !foundStatic || !foundAdd {
+		t.Fatalf("missing netsh calls: %v", calls)
+	}
+}
+
+func TestApplyDNSBackupSkipsFailed(t *testing.T) {
+	run := func(args ...string) (string, error) {
+		return "", os.ErrPermission
+	}
+	restored := applyDNSBackup([]dnsBackupEntry{{Name: "Ethernet"}}, run)
+	if len(restored) != 0 {
+		t.Fatalf("expected no restored interfaces, got %v", restored)
+	}
+}
+
+func TestCustomDNSServersFromSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	raw := `{"dns_custom_primary":"10.0.0.2","dns_custom_secondary":"bad"}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	servers := customDNSServersFromSettings(path)
+	if len(servers) != 1 || servers[0] != "10.0.0.2" {
+		t.Fatalf("servers = %v", servers)
+	}
+	if got := customDNSServersFromSettings(filepath.Join(t.TempDir(), "missing.json")); len(got) != 0 {
+		t.Fatalf("missing settings should yield nothing, got %v", got)
+	}
+}
+
+func TestRestoreDNS(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("LOCALAPPDATA", cache)
+	dir := filepath.Join(cache, appName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, dnsBackupName)
+	raw := `[{"name":"Ethernet","static":false,"ipv4":["10.0.0.1"]}]`
+	if err := os.WriteFile(backup, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"dns_custom_primary":"203.0.113.5"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRunner := netshRunner
+	defer func() { netshRunner = oldRunner }()
+	var calls []string
+	netshRunner = func(args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return "", nil
+	}
+
+	restored := restoreDNS(settingsPath)
+	if len(restored) != 1 || restored[0] != "Ethernet" {
+		t.Fatalf("restored = %v", restored)
+	}
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatalf("backup file must be removed, stat err = %v", err)
+	}
+	customRemoved := false
+	cloudflareRemoved := false
+	for _, call := range calls {
+		if strings.Contains(call, "dns delete encryption server=203.0.113.5") {
+			customRemoved = true
+		}
+		if strings.Contains(call, "dns delete encryption server=1.1.1.1") {
+			cloudflareRemoved = true
+		}
+	}
+	if !customRemoved || !cloudflareRemoved {
+		t.Fatalf("DoH profiles not removed: %v", calls)
 	}
 }
 

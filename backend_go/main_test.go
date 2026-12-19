@@ -1,0 +1,495 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestNormalizeListenAddress(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{"default", "", defaultListenAddress, false},
+		{"loopback", "127.0.0.1:17890", "127.0.0.1:17890", false},
+		{"localhost", "localhost:18000", "localhost:18000", false},
+		{"ipv6", "[::1]:17890", "[::1]:17890", false},
+		{"wildcard", ":17890", "", true},
+		{"all interfaces", "0.0.0.0:17890", "", true},
+		{"public ip", "192.168.1.10:17890", "", true},
+		{"bad port", "127.0.0.1:99999", "", true},
+		{"missing port", "127.0.0.1", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizeListenAddress(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost", "LOCALHOST"} {
+		if !isLoopbackHost(host) {
+			t.Errorf("expected %q to be loopback", host)
+		}
+	}
+	for _, host := range []string{"", "0.0.0.0", "192.168.1.1", "example.com", "localhost.evil"} {
+		if isLoopbackHost(host) {
+			t.Errorf("expected %q to be rejected", host)
+		}
+	}
+}
+
+func TestResolveDNSConfigProviders(t *testing.T) {
+	tests := []struct {
+		provider string
+		ipv4     string
+		ipv6     string
+		doh      string
+	}{
+		{dnsProviderCloudflare, "1.1.1.1", "2606:4700:4700::1111", "https://cloudflare-dns.com/dns-query"},
+		{dnsProviderGoogle, "8.8.8.8", "2001:4860:4860::8888", "https://dns.google/dns-query"},
+		{dnsProviderQuad9, "9.9.9.9", "2620:fe::fe", "https://dns.quad9.net/dns-query"},
+		{dnsProviderAdGuard, "94.140.14.14", "2a10:50c0::ad1:ff", "https://dns.adguard-dns.com/dns-query"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.provider, func(t *testing.T) {
+			cfg, err := resolveDNSConfig(Settings{DNSProvider: tc.provider})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if cfg.Provider != tc.provider {
+				t.Fatalf("provider = %q, want %q", cfg.Provider, tc.provider)
+			}
+			if len(cfg.IPv4) == 0 || cfg.IPv4[0] != tc.ipv4 {
+				t.Fatalf("ipv4 = %v, want first %s", cfg.IPv4, tc.ipv4)
+			}
+			if len(cfg.IPv6) == 0 || cfg.IPv6[0] != tc.ipv6 {
+				t.Fatalf("ipv6 = %v, want first %s", cfg.IPv6, tc.ipv6)
+			}
+			if cfg.DoH != tc.doh {
+				t.Fatalf("doh = %q, want %q", cfg.DoH, tc.doh)
+			}
+		})
+	}
+
+	// Пустой провайдер считается Cloudflare.
+	cfg, err := resolveDNSConfig(Settings{})
+	if err != nil || cfg.Provider != dnsProviderCloudflare {
+		t.Fatalf("empty provider: cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func TestResolveDNSConfigCustom(t *testing.T) {
+	valid := Settings{
+		DNSProvider:        dnsProviderCustom,
+		DNSCustomPrimary:   "10.0.0.1",
+		DNSCustomSecondary: "10.0.0.2",
+		DNSCustomDoH:       "https://dns.example.com/dns-query",
+	}
+	cfg, err := resolveDNSConfig(valid)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(cfg.IPv4) != 2 || cfg.IPv4[0] != "10.0.0.1" || cfg.IPv4[1] != "10.0.0.2" {
+		t.Fatalf("unexpected ipv4: %v", cfg.IPv4)
+	}
+	if cfg.DoH != valid.DNSCustomDoH {
+		t.Fatalf("unexpected doh: %q", cfg.DoH)
+	}
+
+	ipv6Only := Settings{DNSProvider: dnsProviderCustom, DNSCustomPrimary: "2001:db8::1"}
+	cfg, err = resolveDNSConfig(ipv6Only)
+	if err != nil {
+		t.Fatalf("ipv6 custom failed: %v", err)
+	}
+	if len(cfg.IPv6) != 1 || len(cfg.IPv4) != 0 {
+		t.Fatalf("unexpected custom v6 config: %+v", cfg)
+	}
+
+	invalid := []Settings{
+		{DNSProvider: dnsProviderCustom},
+		{DNSProvider: dnsProviderCustom, DNSCustomPrimary: "not-an-ip"},
+		{DNSProvider: dnsProviderCustom, DNSCustomPrimary: "1.1.1.1", DNSCustomSecondary: "300.1.1.1"},
+		{DNSProvider: dnsProviderCustom, DNSCustomPrimary: "1.1.1.1", DNSCustomDoH: "http://example.com/dns-query"},
+		{DNSProvider: "unknown", DNSCustomPrimary: "1.1.1.1"},
+	}
+	for _, settings := range invalid {
+		if _, err := resolveDNSConfig(settings); err == nil {
+			t.Errorf("expected error for %+v", settings)
+		}
+	}
+}
+
+func TestNormalizeDNSSettings(t *testing.T) {
+	next := Settings{}
+	if err := normalizeDNSSettings(&next, false); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if next.DNSProvider != dnsProviderCloudflare {
+		t.Fatalf("default provider = %q", next.DNSProvider)
+	}
+
+	next = Settings{DNSProvider: " GOOGLE "}
+	if err := normalizeDNSSettings(&next, true); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if next.DNSProvider != dnsProviderGoogle {
+		t.Fatalf("normalized provider = %q", next.DNSProvider)
+	}
+
+	// Невалидный custom не мешает сохранить настройки, пока защита выключена.
+	next = Settings{DNSProvider: dnsProviderCustom, DNSCustomPrimary: "bad"}
+	if err := normalizeDNSSettings(&next, false); err != nil {
+		t.Fatalf("custom should not be validated when disabled: %v", err)
+	}
+	if err := normalizeDNSSettings(&next, true); err == nil {
+		t.Fatal("expected validation error for enabled custom DNS")
+	}
+
+	next = Settings{DNSProvider: "bogus"}
+	if err := normalizeDNSSettings(&next, false); err == nil {
+		t.Fatal("expected error for unknown provider")
+	}
+}
+
+func TestParseAdapterDNSPayload(t *testing.T) {
+	payload := []map[string]any{
+		{"name": "Ethernet", "ipv4": []string{"1.1.1.1", " 1.1.1.1 ", "1.0.0.1"}, "ipv6": []string{"2606:4700:4700::1111"}},
+		{"name": "  ", "ipv4": []string{"8.8.8.8"}},
+	}
+	raw, _ := json.Marshal(payload)
+	adapters, err := parseAdapterDNSPayload(base64.StdEncoding.EncodeToString(raw))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(adapters) != 1 {
+		t.Fatalf("expected 1 adapter, got %d", len(adapters))
+	}
+	if adapters[0].Name != "Ethernet" || len(adapters[0].IPv4) != 2 || adapters[0].IPv4[0] != "1.1.1.1" {
+		t.Fatalf("unexpected adapter: %+v", adapters[0])
+	}
+
+	// Одиночный объект вместо массива.
+	single, _ := json.Marshal(map[string]any{"name": "Wi-Fi", "ipv4": []string{"9.9.9.9"}})
+	adapters, err = parseAdapterDNSPayload(base64.StdEncoding.EncodeToString(single))
+	if err != nil || len(adapters) != 1 || adapters[0].Name != "Wi-Fi" {
+		t.Fatalf("single object parse failed: adapters=%+v err=%v", adapters, err)
+	}
+
+	if adapters, err = parseAdapterDNSPayload(""); err == nil {
+		t.Fatalf("expected error for empty payload, got %+v", adapters)
+	}
+	if adapters, err = parseAdapterDNSPayload("!!!not-base64"); err == nil {
+		t.Fatalf("expected error for bad base64, got %+v", adapters)
+	}
+	if adapters, err = parseAdapterDNSPayload(base64.StdEncoding.EncodeToString([]byte("null"))); err != nil || len(adapters) != 0 {
+		t.Fatalf("null payload: adapters=%+v err=%v", adapters, err)
+	}
+}
+
+func TestAdapterDNSProtected(t *testing.T) {
+	expected := map[string]bool{"1.1.1.1": true, "1.0.0.1": true}
+	if !adapterDNSProtected(dnsAdapterState{IPv4: []string{"1.1.1.1", "1.0.0.1"}}, expected) {
+		t.Fatal("expected adapter to be protected")
+	}
+	if adapterDNSProtected(dnsAdapterState{IPv4: []string{"1.1.1.1", "8.8.8.8"}}, expected) {
+		t.Fatal("mixed servers must not be protected")
+	}
+	if adapterDNSProtected(dnsAdapterState{}, expected) {
+		t.Fatal("empty servers must not be protected")
+	}
+}
+
+func TestAutotestInterruptedAndWait(t *testing.T) {
+	skip := make(chan struct{})
+	cancel := make(chan struct{})
+	if skipped, cancelled := autotestInterrupted(skip, cancel); skipped || cancelled {
+		t.Fatal("open channels must not report interruption")
+	}
+	close(skip)
+	if skipped, cancelled := autotestInterrupted(skip, cancel); !skipped || cancelled {
+		t.Fatalf("expected skip, got skipped=%v cancelled=%v", skipped, cancelled)
+	}
+
+	cancel2 := make(chan struct{})
+	cancelledDone := make(chan bool, 1)
+	go func() {
+		_, c := waitAutotest(2*time.Second, make(chan struct{}), cancel2)
+		cancelledDone <- c
+	}()
+	close(cancel2)
+	select {
+	case cancelled := <-cancelledDone:
+		if !cancelled {
+			t.Fatal("expected waitAutotest to report cancel")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("waitAutotest did not react to cancel")
+	}
+}
+
+func setupTempEngine(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	engineRoot = filepath.Join(root, engineDirName)
+	binDir = filepath.Join(engineRoot, "bin")
+	profilesDir = filepath.Join(engineRoot, "profiles")
+	listsDir = filepath.Join(engineRoot, "lists")
+	luaDir = filepath.Join(engineRoot, "lua")
+	settingsFile = filepath.Join(engineRoot, "settings.json")
+	cacheRoot := filepath.Join(root, "cache")
+	_ = cacheRoot
+	for _, dir := range []string{binDir, profilesDir, listsDir, luaDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settingsMu.Lock()
+	appSettings = defaultSettings()
+	settingsMu.Unlock()
+	return root
+}
+
+func TestBackupExport(t *testing.T) {
+	root := setupTempEngine(t)
+	profileContent := "@echo off\r\necho test\r\n"
+	if err := os.WriteFile(filepath.Join(profilesDir, "test.bat"), []byte(profileContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, systemProfile), []byte("@echo off\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Не .zip должен отклоняться.
+	body, _ := json.Marshal(backupRequest{Path: filepath.Join(root, "backup.txt")})
+	req := httptest.NewRequest(http.MethodPost, "/backup/export", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handleBackupExport(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for .txt, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	target := filepath.Join(root, "backup.zip")
+	body, _ = json.Marshal(backupRequest{Path: target})
+	req = httptest.NewRequest(http.MethodPost, "/backup/export", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handleBackupExport(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	zr, err := zip.OpenReader(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	entries := map[string]string{}
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if _, err := buf.ReadFrom(rc); err != nil {
+			t.Fatal(err)
+		}
+		_ = rc.Close()
+		entries[f.Name] = buf.String()
+	}
+	if _, ok := entries["manifest.json"]; !ok {
+		t.Fatal("manifest.json missing")
+	}
+	if _, ok := entries["settings.json"]; !ok {
+		t.Fatal("settings.json missing")
+	}
+	if entries["profiles/test.bat"] != profileContent {
+		t.Fatalf("profile content mismatch: %q", entries["profiles/test.bat"])
+	}
+	var manifest backupManifest
+	if err := json.Unmarshal([]byte(entries["manifest.json"]), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Format != "obhodfot-backup" || manifest.Version != backupFormatVersion || manifest.AppVersion != coreVersion {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+}
+
+func writeTestZip(t *testing.T, path string, files map[string]string) {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackupImportRejectsBadArchives(t *testing.T) {
+	root := setupTempEngine(t)
+	if err := os.WriteFile(filepath.Join(profilesDir, "keep.bat"), []byte("@echo off\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validManifest := `{"format":"obhodfot-backup","version":1,"profiles":["a.bat"]}`
+	cases := []struct {
+		name  string
+		files map[string]string
+	}{
+		{
+			name:  "path traversal",
+			files: map[string]string{"manifest.json": validManifest, "profiles/../evil.bat": "@echo off"},
+		},
+		{
+			name:  "absolute path",
+			files: map[string]string{"manifest.json": validManifest, "/evil.bat": "@echo off"},
+		},
+		{
+			name:  "missing manifest",
+			files: map[string]string{"profiles/a.bat": "@echo off"},
+		},
+		{
+			name:  "wrong format",
+			files: map[string]string{"manifest.json": `{"format":"other","version":1}`, "profiles/a.bat": "@echo off"},
+		},
+		{
+			name:  "future version",
+			files: map[string]string{"manifest.json": `{"format":"obhodfot-backup","version":999}`, "profiles/a.bat": "@echo off"},
+		},
+		{
+			name:  "no profiles",
+			files: map[string]string{"manifest.json": validManifest},
+		},
+		{
+			name:  "bad profile name",
+			files: map[string]string{"manifest.json": validManifest, "profiles/bad.exe": "x"},
+		},
+		{
+			name:  "nested profile path",
+			files: map[string]string{"manifest.json": validManifest, "profiles/sub/a.bat": "@echo off"},
+		},
+		{
+			name:  "invalid settings",
+			files: map[string]string{"manifest.json": validManifest, "profiles/a.bat": "@echo off", "settings.json": "{not json"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := filepath.Join(root, "bad.zip")
+			writeTestZip(t, archive, tc.files)
+			body, _ := json.Marshal(backupRequest{Path: archive})
+			req := httptest.NewRequest(http.MethodPost, "/backup/import", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handleBackupImport(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// Профили в папке не должны были измениться.
+	if _, err := os.Stat(filepath.Join(profilesDir, "keep.bat")); err != nil {
+		t.Fatalf("existing profile disappeared: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(profilesDir, "a.bat")); err == nil {
+		t.Fatal("bad archive must not create profiles")
+	}
+}
+
+func TestIntegrityReport(t *testing.T) {
+	root := setupTempEngine(t)
+	_ = root
+	// Ничего не создаём, кроме каталогов: обязательные файлы отсутствуют.
+	report := buildIntegrityReport()
+	if report.Healthy {
+		t.Fatal("expected unhealthy report on empty engine")
+	}
+	byID := map[string]integrityItem{}
+	for _, item := range report.Items {
+		byID[item.ID] = item
+	}
+	if byID["winws2"].OK {
+		t.Fatal("winws2 should be missing")
+	}
+	if !byID["settings"].Fixable {
+		t.Fatal("settings should be fixable")
+	}
+
+	// Создаём минимальный комплект файлов.
+	for _, name := range []string{"winws2.exe", "WinDivert.dll", "WinDivert64.sys", "cygwin1.dll"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{
+		"obhodfot-lib.lua", "obhodfot-blobs.lua", "obhodfot-antidpi.lua",
+		"obhodfot-wssize-compensate.lua", "obhodfot-wssize-retry.lua",
+	} {
+		if err := os.WriteFile(filepath.Join(luaDir, name), []byte("--"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{
+		"list-general.txt", "list-google.txt", "list-ai.txt",
+		"list-exclude.txt", "ipset-all.txt", "ipset-exclude.txt",
+	} {
+		if err := os.WriteFile(filepath.Join(listsDir, name), []byte("example.com\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeFileAtomic(filepath.Join(profilesDir, systemProfile), []byte("@echo off\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(settingsFile, []byte(`{"dns_provider":"cloudflare"}`)); err != nil {
+		t.Fatal(err)
+	}
+	report = buildIntegrityReport()
+	byID = map[string]integrityItem{}
+	for _, item := range report.Items {
+		byID[item.ID] = item
+	}
+	for _, id := range []string{"engine", "winws2", "windivert_dll", "windivert_sys", "cygwin1", "lua", "lists", "profiles_dir", "maintroll", "settings"} {
+		if !byID[id].OK {
+			t.Errorf("expected %s to be OK, got %+v", id, byID[id])
+		}
+	}
+	if strings.TrimSpace(coreVersion) != "1.5.0" {
+		t.Fatalf("coreVersion = %q, want 1.5.0", coreVersion)
+	}
+}

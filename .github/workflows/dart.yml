@@ -26,3 +26,67 @@ jobs:
 
       - name: Run tests
         run: flutter test
+
+  go-core:
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: backend_go
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend_go/go.mod
+
+      - name: Vet core
+        run: go vet ./...
+
+      - name: Test core
+        run: go test ./...
+
+  go-uninstaller:
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: installer_flutter/uninstaller
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: installer_flutter/uninstaller/go.mod
+
+      - name: Vet uninstaller
+        run: go vet ./...
+
+      - name: Test uninstaller
+        run: go test ./...
+
+  installer:
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: installer_flutter
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze installer
+        run: flutter analyze
+
+      - name: Test installer
+        run: flutter test

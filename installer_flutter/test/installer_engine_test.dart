@@ -50,11 +50,8 @@ void main() {
       isTrue,
     );
     final api = InstallerEngine.mirrorCandidates(kApiLatest);
-    expect(api.length, 2);
-    expect(
-      api.last,
-      startsWith('https://gh-proxy.com/https://api.github.com/'),
-    );
+    expect(api.length, 1);
+    expect(api.single, kApiLatest);
   });
 
   test('sha256File проверяет контрольную сумму архива', () async {

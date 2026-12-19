@@ -4,11 +4,14 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -85,6 +88,7 @@ func main() {
 
 	if !opts.noSystem {
 		killProcesses()
+		restoreDNS(filepath.Join(dir, "settings.json"))
 		removeShortcuts()
 		removeAutostart()
 		removeDefenderExclusion(dir)
@@ -298,6 +302,206 @@ func removeAutostart() {
 
 func removeRegistryKey(key string) {
 	runHidden("reg.exe", "delete", key, "/f")
+}
+
+const dnsBackupName = "dns_backup.json"
+
+// dnsBackupEntry — копия структуры из backend_go/main.go: состояние DNS
+// интерфейсов до включения защиты.
+type dnsBackupEntry struct {
+	Name   string   `json:"name"`
+	Index  int      `json:"index"`
+	Static bool     `json:"static"`
+	IPv4   []string `json:"ipv4"`
+	IPv6   []string `json:"ipv6"`
+}
+
+// knownDoHServers — адреса популярных DNS-провайдеров, для которых
+// core.exe мог зарегистрировать DoH-профиль в Windows.
+var knownDoHServers = []string{
+	"1.1.1.1", "1.0.0.1",
+	"2606:4700:4700::1111", "2606:4700:4700::1001",
+	"8.8.8.8", "8.8.4.4",
+	"2001:4860:4860::8888", "2001:4860:4860::8844",
+	"9.9.9.9", "149.112.112.112",
+	"2620:fe::fe", "2620:fe::9",
+	"94.140.14.14", "94.140.15.15",
+	"2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff",
+}
+
+// netshRunner — переменная для подмены в тестах.
+var netshRunner = func(args ...string) (string, error) {
+	return runHidden("netsh.exe", args...)
+}
+
+func dnsBackupPath() string {
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		return ""
+	}
+	return filepath.Join(base, appName, dnsBackupName)
+}
+
+func cleanIPList(values []string) []string {
+	seen := map[string]bool{}
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || seen[value] || net.ParseIP(value) == nil {
+			continue
+		}
+		seen[value] = true
+		result = append(result, value)
+	}
+	return result
+}
+
+func parseDNSBackup(data []byte) ([]dnsBackupEntry, error) {
+	var entries []dnsBackupEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, err
+	}
+	valid := make([]dnsBackupEntry, 0, len(entries))
+	for _, entry := range entries {
+		entry.Name = strings.TrimSpace(entry.Name)
+		if entry.Name == "" {
+			continue
+		}
+		entry.IPv4 = cleanIPList(entry.IPv4)
+		entry.IPv6 = cleanIPList(entry.IPv6)
+		if !entry.Static {
+			valid = append(valid, entry)
+			continue
+		}
+		if len(entry.IPv4) == 0 {
+			continue
+		}
+		valid = append(valid, entry)
+	}
+	return valid, nil
+}
+
+// applyDNSBackup возвращает интерфейсам сохранённые DNS-серверы.
+func applyDNSBackup(
+	entries []dnsBackupEntry,
+	run func(args ...string) (string, error),
+) []string {
+	restored := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			continue
+		}
+		if !entry.Static || len(entry.IPv4) == 0 {
+			if _, err := run("interface", "ipv4", "set", "dnsservers",
+				"name="+name, "source=dhcp"); err != nil {
+				continue
+			}
+			_, _ = run("interface", "ipv6", "set", "dnsservers",
+				"name="+name, "source=dhcp")
+			restored = append(restored, name)
+			continue
+		}
+		servers := cleanIPList(entry.IPv4)
+		if len(servers) == 0 {
+			continue
+		}
+		if _, err := run("interface", "ipv4", "set", "dnsservers",
+			"name="+name, "source=static", "address="+servers[0],
+			"register=primary", "validate=no"); err != nil {
+			continue
+		}
+		for index, server := range servers[1:] {
+			_, _ = run("interface", "ipv4", "add", "dnsservers",
+				"name="+name, "address="+server,
+				"index="+strconv.Itoa(index+2), "validate=no")
+		}
+		if v6 := cleanIPList(entry.IPv6); len(v6) > 0 {
+			if _, err := run("interface", "ipv6", "set", "dnsservers",
+				"name="+name, "source=static", "address="+v6[0],
+				"register=primary", "validate=no"); err == nil {
+				for index, server := range v6[1:] {
+					_, _ = run("interface", "ipv6", "add", "dnsservers",
+						"name="+name, "address="+server,
+						"index="+strconv.Itoa(index+2), "validate=no")
+				}
+			}
+		}
+		restored = append(restored, name)
+	}
+	return restored
+}
+
+// customDNSServersFromSettings читает пользовательские DNS-серверы из
+// settings.json, чтобы удалить их DoH-профили при деинсталляции.
+func customDNSServersFromSettings(settingsPath string) []string {
+	if strings.TrimSpace(settingsPath) == "" {
+		return nil
+	}
+	data, err := os.ReadFile(settingsPath)
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		Primary   string `json:"dns_custom_primary"`
+		Secondary string `json:"dns_custom_secondary"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil
+	}
+	return cleanIPList([]string{parsed.Primary, parsed.Secondary})
+}
+
+func removeDoHProfiles(extra ...string) {
+	seen := map[string]bool{}
+	servers := make([]string, 0, len(knownDoHServers)+len(extra))
+	for _, server := range append(append([]string{}, knownDoHServers...), extra...) {
+		server = strings.TrimSpace(server)
+		if server == "" || seen[server] {
+			continue
+		}
+		seen[server] = true
+		servers = append(servers, server)
+	}
+	for _, server := range servers {
+		if _, err := netshRunner("dns", "delete", "encryption", "server="+server); err != nil {
+			logf("doh delete %s: %v", server, err)
+		}
+	}
+}
+
+// restoreDNS возвращает DNS-настройки, сохранённые core.exe перед включением
+// защиты, удаляет DoH-профили и файл резервной копии.
+func restoreDNS(settingsPath string) []string {
+	path := dnsBackupPath()
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		logf("dns backup read failed: %v", err)
+		return nil
+	}
+	entries, parseErr := parseDNSBackup(data)
+	var restored []string
+	if parseErr != nil {
+		logf("dns backup parse failed: %v", parseErr)
+	} else {
+		restored = applyDNSBackup(entries, netshRunner)
+		if len(restored) == 0 {
+			logf("dns restore: no interfaces restored")
+		} else {
+			logf("dns restored: %v", restored)
+		}
+	}
+	removeDoHProfiles(customDNSServersFromSettings(settingsPath)...)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		logf("dns backup remove failed: %v", err)
+	}
+	return restored
 }
 
 func removeCache() {
