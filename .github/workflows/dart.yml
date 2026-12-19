@@ -40,6 +40,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: backend_go/go.mod
+          cache: false
 
       - name: Vet core
         run: go vet ./...
@@ -60,6 +61,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: installer_flutter/uninstaller/go.mod
+          cache: false
 
       - name: Vet uninstaller
         run: go vet ./...
