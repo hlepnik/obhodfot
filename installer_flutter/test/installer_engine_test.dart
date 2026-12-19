@@ -54,6 +54,55 @@ void main() {
     expect(api.single, kApiLatest);
   });
 
+  test('parseExpandedAssetsHtml разбирает ассеты и SHA-256', () {
+    const html = '''
+<ul>
+  <li data-view-component="true" class="Box-row d-flex">
+    <a href="/hlepnik/obhodfot/releases/download/1.5/obhodfot-1.5-windows-x64.zip" rel="nofollow">
+      <span class="text-bold">obhodfot-1.5-windows-x64.zip</span>
+    </a>
+    <span>sha256:0b94aea9367cdb562c95bc202e956693847d352213f6ff32ba13033637032788</span>
+  </li>
+  <li data-view-component="true" class="Box-row d-flex">
+    <a href="/hlepnik/obhodfot/releases/download/1.5/obhodfot-setup.exe" rel="nofollow">
+      <span class="text-bold">obhodfot-setup.exe</span>
+    </a>
+    <span>sha256:4fc4778c8af28997463eaad49efc96bfd1e4362cef61a28e7f7552de6e97bba6</span>
+  </li>
+  <li data-view-component="true" class="Box-row d-flex">
+    <a href="/evil/repo/releases/download/1.5/evil.zip" rel="nofollow">evil</a>
+    <span>sha256:0000000000000000000000000000000000000000000000000000000000000000</span>
+  </li>
+</ul>
+''';
+    final assets = InstallerEngine.parseExpandedAssetsHtml(html, '1.5');
+    expect(assets.length, 2);
+    expect(assets[0]['name'], 'obhodfot-1.5-windows-x64.zip');
+    expect(
+      assets[0]['browser_download_url'],
+      'https://github.com/hlepnik/obhodfot/releases/download/1.5/'
+      'obhodfot-1.5-windows-x64.zip',
+    );
+    expect(
+      assets[0]['digest'],
+      'sha256:0b94aea9367cdb562c95bc202e956693847d352213f6ff32ba13033637032788',
+    );
+    expect(assets[1]['name'], 'obhodfot-setup.exe');
+    expect(
+      assets[1]['digest'],
+      'sha256:4fc4778c8af28997463eaad49efc96bfd1e4362cef61a28e7f7552de6e97bba6',
+    );
+  });
+
+  test('parseExpandedAssetsHtml отклоняет чужой тег и чужие ссылки', () {
+    const html = '''
+<li class="Box-row"><a href="/hlepnik/obhodfot/releases/download/9.9/x.zip">x</a>
+<span>sha256:1111111111111111111111111111111111111111111111111111111111111111</span></li>
+''';
+    expect(InstallerEngine.parseExpandedAssetsHtml(html, '1.5'), isEmpty);
+    expect(InstallerEngine.parseExpandedAssetsHtml(html, '../1.5'), isEmpty);
+  });
+
   test('sha256File проверяет контрольную сумму архива', () async {
     final dir = Directory.systemTemp.createTempSync('obhodfot-sha-test-');
     addTearDown(() {

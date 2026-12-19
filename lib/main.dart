@@ -706,11 +706,7 @@ class _CoreApi {
   }
 
   Future<Map<String, dynamic>?> integrity() {
-    return _request(
-      'GET',
-      '/integrity',
-      timeout: const Duration(seconds: 15),
-    );
+    return _request('GET', '/integrity', timeout: const Duration(seconds: 15));
   }
 
   Future<Map<String, dynamic>?> repairInstall() {
@@ -2514,9 +2510,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final defaultLine = save && defaultName != null && defaultName.isNotEmpty
         ? "\$dialog.FileName = '${psQuote(defaultName)}'\n"
         : '';
-    final overwriteLine = save
-        ? '\$dialog.OverwritePrompt = \$true\n'
-        : '';
+    final overwriteLine = save ? '\$dialog.OverwritePrompt = \$true\n' : '';
     final script =
         '''
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -2717,7 +2711,10 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final warnings = response?['warnings'];
     final remaining = response?['remaining'];
     String joinList(Object? raw) => raw is List
-        ? raw.whereType<String>().where((item) => item.trim().isNotEmpty).join(', ')
+        ? raw
+              .whereType<String>()
+              .where((item) => item.trim().isNotEmpty)
+              .join(', ')
         : '';
     final repairedText = joinList(repaired);
     final warningsText = joinList(warnings);
@@ -2738,9 +2735,7 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       );
     }
     if (parts.isEmpty) {
-      parts.add(
-        t('Всё уже в порядке', 'Everything is already in order'),
-      );
+      parts.add(t('Всё уже в порядке', 'Everything is already in order'));
     }
     final text = parts.join(' • ');
     if (mounted) {
@@ -4417,10 +4412,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                               child: Text(
                                 widget.autoCurrent != null
                                     ? '${widget.autoCurrent}'
-                                    : t(
-                                        'Подготовка...',
-                                        'Preparing...',
-                                      ),
+                                    : t('Подготовка...', 'Preparing...'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -5256,10 +5248,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 'Проверка пройдена: все компоненты на месте',
                 'Check passed: all components are in place',
               )
-            : t(
-                'Найдено проблем: $issues',
-                'Issues found: $issues',
-              );
+            : t('Найдено проблем: $issues', 'Issues found: $issues');
       }
     });
   }
@@ -5337,7 +5326,10 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         return (
           const Color(0xFFEAB308),
           error.isNotEmpty
-              ? t('Не удалось проверить DNS: $error', 'Could not check DNS: $error')
+              ? t(
+                  'Не удалось проверить DNS: $error',
+                  'Could not check DNS: $error',
+                )
               : t('Состояние DNS неизвестно', 'DNS state is unknown'),
         );
     }
@@ -5365,10 +5357,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     if (registered || coreRegistered) {
       return (
         const Color(0xFFEAB308),
-        t(
-          'Зарегистрирован частично',
-          'Partially registered',
-        ),
+        t('Зарегистрирован частично', 'Partially registered'),
       );
     }
     return (
@@ -5389,7 +5378,9 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     final taskRegistered = state['task_registered'] == true;
     final parts = <String>[
       'core.exe v$version',
-      admin ? t('права администратора', 'administrator') : t('без прав администратора', 'not administrator'),
+      admin
+          ? t('права администратора', 'administrator')
+          : t('без прав администратора', 'not administrator'),
       engineRunning
           ? t('движок работает', 'engine running')
           : (engineFound
@@ -5400,7 +5391,10 @@ class _SettingsDialogState extends State<_SettingsDialog> {
           : t('нет задачи автозапуска', 'no autostart task'),
     ];
     final healthy = admin && engineFound;
-    return (healthy ? const Color(0xFF22C55E) : const Color(0xFFEAB308), parts.join(' • '));
+    return (
+      healthy ? const Color(0xFF22C55E) : const Color(0xFFEAB308),
+      parts.join(' • '),
+    );
   }
 
   List<Map<String, dynamic>> _failedIntegrityItems() {
@@ -5432,10 +5426,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
             child: Container(
               width: 7,
               height: 7,
-              decoration: BoxDecoration(
-                color: color,
-                shape: BoxShape.circle,
-              ),
+              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
             ),
           ),
           const SizedBox(width: 8),
@@ -5485,7 +5476,9 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 ),
               )
               .toList(),
-          onChanged: _dnsBusy ? null : (value) => unawaited(_selectProvider(value)),
+          onChanged: _dnsBusy
+              ? null
+              : (value) => unawaited(_selectProvider(value)),
         ),
       ),
     );
@@ -5498,7 +5491,10 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         const SizedBox(height: 8),
         _AppTextField(
           controller: _primaryController,
-          hint: t('Основной DNS (например 1.1.1.1)', 'Primary DNS (e.g. 1.1.1.1)'),
+          hint: t(
+            'Основной DNS (например 1.1.1.1)',
+            'Primary DNS (e.g. 1.1.1.1)',
+          ),
           mono: true,
         ),
         const SizedBox(height: 8),
@@ -5557,7 +5553,9 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 hoverBackground: const Color(0xFF1C1C1C),
                 borderColor: _lineHover,
                 hoverBorderColor: _lineHover,
-                onTap: _integrityBusy ? () {} : () => unawaited(_checkIntegrity()),
+                onTap: _integrityBusy
+                    ? () {}
+                    : () => unawaited(_checkIntegrity()),
                 textStyle: const TextStyle(
                   color: _white,
                   fontSize: 11.5,
@@ -5600,10 +5598,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  t(
-                    'Проблемы ($issues):',
-                    'Problems ($issues):',
-                  ),
+                  t('Проблемы ($issues):', 'Problems ($issues):'),
                   style: const TextStyle(
                     color: Color(0xFFEAB308),
                     fontSize: 10.5,
@@ -5727,10 +5722,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 ),
                 Container(height: 1, color: _line),
                 _SettingsToggle(
-                  label: t(
-                    'Защита DNS (DoH)',
-                    'DNS protection (DoH)',
-                  ),
+                  label: t('Защита DNS (DoH)', 'DNS protection (DoH)'),
                   value: widget.dnsProtection,
                   onChanged: widget.onDnsProtectionChanged,
                 ),
@@ -8865,108 +8857,7 @@ class _UpdateChecker {
           lastError = t('некорректный ответ GitHub', 'invalid GitHub response');
           continue;
         }
-        final tag = decoded['tag_name'];
-        final htmlUrl = decoded['html_url'];
-        final notes = decoded['body'];
-        final latest = tag is String
-            ? tag.trim().replaceFirst(RegExp(r'^[vV]'), '')
-            : null;
-
-        // Ищем ZIP-архив приложения (обновление без установщика) и
-        // установщик .exe как резервный вариант.
-        String? archiveUrl;
-        String? archiveName;
-        int? archiveSize;
-        String? archiveSha256;
-        String? setupUrl;
-        String? setupName;
-        int? setupSize;
-        String? setupSha256;
-        final rawAssets = decoded['assets'];
-        if (rawAssets is List) {
-          final zips = <Map<dynamic, dynamic>>[];
-          final exes = <Map<dynamic, dynamic>>[];
-          for (final asset in rawAssets) {
-            if (asset is! Map) {
-              continue;
-            }
-            final name = (asset['name'] ?? '').toString().toLowerCase();
-            if (name.endsWith('.zip')) {
-              zips.add(asset);
-            } else if (name.endsWith('.exe')) {
-              exes.add(asset);
-            }
-          }
-          int zipScore(Map<dynamic, dynamic> asset) {
-            final name = (asset['name'] ?? '').toString().toLowerCase();
-            var score = 0;
-            if (name.contains('windows')) score += 20;
-            if (name.contains('x64') || name.contains('win64')) score += 10;
-            if (name.contains('obhodfot')) score += 5;
-            if (name.contains('setup') || name.contains('portable')) score -= 5;
-            return score;
-          }
-
-          zips.sort((a, b) => zipScore(b).compareTo(zipScore(a)));
-          for (final asset in zips) {
-            final link = (asset['browser_download_url'] ?? '')
-                .toString()
-                .trim();
-            final name = (asset['name'] ?? '').toString().trim();
-            final size = (asset['size'] as num?)?.toInt();
-            if (!_validAssetUrl(link) || name.isEmpty) {
-              continue;
-            }
-            if (size != null &&
-                (size < 1024 * 1024 || size > 300 * 1024 * 1024)) {
-              continue;
-            }
-            archiveUrl = link;
-            archiveName = name;
-            archiveSize = size;
-            archiveSha256 = _parseSha256(asset['digest']);
-            break;
-          }
-
-          exes.sort((a, b) {
-            final an = (a['name'] ?? '').toString().toLowerCase();
-            final bn = (b['name'] ?? '').toString().toLowerCase();
-            final aSetup = an.contains('setup') ? 0 : 1;
-            final bSetup = bn.contains('setup') ? 0 : 1;
-            return aSetup.compareTo(bSetup);
-          });
-          for (final asset in exes) {
-            final link = (asset['browser_download_url'] ?? '')
-                .toString()
-                .trim();
-            if (!_validAssetUrl(link)) {
-              continue;
-            }
-            setupUrl = link;
-            setupName = (asset['name'] ?? '').toString().trim();
-            setupSize = (asset['size'] as num?)?.toInt();
-            setupSha256 = _parseSha256(asset['digest']);
-            break;
-          }
-        }
-
-        final pageUrl = (htmlUrl is String && _validReleasePage(htmlUrl.trim()))
-            ? htmlUrl.trim()
-            : _releasesUrl;
-        return _UpdateInfo(
-          current: _appVersion,
-          latest: latest,
-          url: pageUrl,
-          notes: notes is String ? notes.trim() : '',
-          setupUrl: setupUrl,
-          setupName: setupName,
-          setupSize: setupSize,
-          setupSha256: setupSha256,
-          archiveUrl: archiveUrl,
-          archiveName: archiveName,
-          archiveSize: archiveSize,
-          archiveSha256: archiveSha256,
-        );
+        return _infoFromData(decoded);
       } catch (error) {
         lastError = error is TimeoutException
             ? t('таймаут соединения с GitHub', 'GitHub connection timed out')
@@ -8975,11 +8866,235 @@ class _UpdateChecker {
         client.close(force: true);
       }
     }
+    // Анонимный api.github.com ограничен 60 запросами в час на IP и часто
+    // отвечает 403. Тогда берём те же метаданные с официальной страницы
+    // релиза github.com (тег из редиректа /releases/latest + SHA-256 из
+    // expanded_assets) — без сторонних прокси.
+    final htmlInfo = await _checkFromReleasePage();
+    if (htmlInfo != null) {
+      return htmlInfo;
+    }
     return _UpdateInfo(
       current: _appVersion,
       url: _releasesUrl,
       error: lastError ?? t('нет связи с GitHub', 'no connection to GitHub'),
     );
+  }
+
+  static _UpdateInfo _infoFromData(Map<dynamic, dynamic> decoded) {
+    final tag = decoded['tag_name'];
+    final htmlUrl = decoded['html_url'];
+    final notes = decoded['body'];
+    final latest = tag is String
+        ? tag.trim().replaceFirst(RegExp(r'^[vV]'), '')
+        : null;
+
+    // Ищем ZIP-архив приложения (обновление без установщика) и
+    // установщик .exe как резервный вариант.
+    String? archiveUrl;
+    String? archiveName;
+    int? archiveSize;
+    String? archiveSha256;
+    String? setupUrl;
+    String? setupName;
+    int? setupSize;
+    String? setupSha256;
+    final rawAssets = decoded['assets'];
+    if (rawAssets is List) {
+      final zips = <Map<dynamic, dynamic>>[];
+      final exes = <Map<dynamic, dynamic>>[];
+      for (final asset in rawAssets) {
+        if (asset is! Map) {
+          continue;
+        }
+        final name = (asset['name'] ?? '').toString().toLowerCase();
+        if (name.endsWith('.zip')) {
+          zips.add(asset);
+        } else if (name.endsWith('.exe')) {
+          exes.add(asset);
+        }
+      }
+      int zipScore(Map<dynamic, dynamic> asset) {
+        final name = (asset['name'] ?? '').toString().toLowerCase();
+        var score = 0;
+        if (name.contains('windows')) score += 20;
+        if (name.contains('x64') || name.contains('win64')) score += 10;
+        if (name.contains('obhodfot')) score += 5;
+        if (name.contains('setup') || name.contains('portable')) score -= 5;
+        return score;
+      }
+
+      zips.sort((a, b) => zipScore(b).compareTo(zipScore(a)));
+      for (final asset in zips) {
+        final link = (asset['browser_download_url'] ?? '').toString().trim();
+        final name = (asset['name'] ?? '').toString().trim();
+        final size = (asset['size'] as num?)?.toInt();
+        if (!_validAssetUrl(link) || name.isEmpty) {
+          continue;
+        }
+        if (size != null && (size < 1024 * 1024 || size > 300 * 1024 * 1024)) {
+          continue;
+        }
+        archiveUrl = link;
+        archiveName = name;
+        archiveSize = size;
+        archiveSha256 = _parseSha256(asset['digest']);
+        break;
+      }
+
+      exes.sort((a, b) {
+        final an = (a['name'] ?? '').toString().toLowerCase();
+        final bn = (b['name'] ?? '').toString().toLowerCase();
+        final aSetup = an.contains('setup') ? 0 : 1;
+        final bSetup = bn.contains('setup') ? 0 : 1;
+        return aSetup.compareTo(bSetup);
+      });
+      for (final asset in exes) {
+        final link = (asset['browser_download_url'] ?? '').toString().trim();
+        if (!_validAssetUrl(link)) {
+          continue;
+        }
+        setupUrl = link;
+        setupName = (asset['name'] ?? '').toString().trim();
+        setupSize = (asset['size'] as num?)?.toInt();
+        setupSha256 = _parseSha256(asset['digest']);
+        break;
+      }
+    }
+
+    final pageUrl = (htmlUrl is String && _validReleasePage(htmlUrl.trim()))
+        ? htmlUrl.trim()
+        : _releasesUrl;
+    return _UpdateInfo(
+      current: _appVersion,
+      latest: latest,
+      url: pageUrl,
+      notes: notes is String ? notes.trim() : '',
+      setupUrl: setupUrl,
+      setupName: setupName,
+      setupSize: setupSize,
+      setupSha256: setupSha256,
+      archiveUrl: archiveUrl,
+      archiveName: archiveName,
+      archiveSize: archiveSize,
+      archiveSha256: archiveSha256,
+    );
+  }
+
+  static String? _tagFromRedirects(List<RedirectInfo> redirects) {
+    final parts = _appRepo.split('/');
+    for (final redirect in redirects.reversed) {
+      final uri = Uri.tryParse(redirect.location.toString().trim());
+      if (uri == null || uri.host.toLowerCase() != 'github.com') continue;
+      final segments = uri.pathSegments
+          .where((segment) => segment.isNotEmpty)
+          .toList();
+      if (segments.length < 5) continue;
+      if (segments[0] != parts[0] || segments[1] != parts[1]) continue;
+      if (segments[2] != 'releases' || segments[3] != 'tag') continue;
+      final tag = segments[4];
+      if (RegExp(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$').hasMatch(tag)) {
+        return tag;
+      }
+    }
+    return null;
+  }
+
+  static List<Map<String, dynamic>> _parseExpandedAssetsHtml(
+    String html,
+    String tag,
+  ) {
+    if (!RegExp(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$').hasMatch(tag)) {
+      return const [];
+    }
+    final assets = <Map<String, dynamic>>[];
+    final itemPattern = RegExp(
+      r'<li\b[^>]*class="[^"]*\bBox-row\b[^"]*"[^>]*>([\s\S]*?)</li>',
+      caseSensitive: false,
+    );
+    final hrefPattern = RegExp(
+      r'href="(/[^"]+/releases/download/[^"]+)"',
+      caseSensitive: false,
+    );
+    final digestPattern = RegExp(
+      r'sha256:([0-9a-fA-F]{64})',
+      caseSensitive: false,
+    );
+    final seen = <String>{};
+    for (final item in itemPattern.allMatches(html)) {
+      final block = item.group(1) ?? '';
+      final hrefMatch = hrefPattern.firstMatch(block);
+      if (hrefMatch == null) continue;
+      final href = hrefMatch.group(1)!.replaceAll('&amp;', '&');
+      final uri = Uri.tryParse('https://github.com$href');
+      if (uri == null || !_validAssetUrl(uri.toString())) continue;
+      final segments = uri.pathSegments
+          .where((segment) => segment.isNotEmpty)
+          .toList();
+      if (segments.length < 6 || segments[4] != tag) continue;
+      final name = segments.sublist(5).join('/');
+      if (name.isEmpty || !seen.add(name)) continue;
+      final digestMatch = digestPattern.firstMatch(block);
+      final hash = digestMatch?.group(1)?.toLowerCase();
+      assets.add(<String, dynamic>{
+        'name': name,
+        'browser_download_url': uri.toString(),
+        'size': null,
+        'digest': hash == null ? null : 'sha256:$hash',
+      });
+    }
+    return assets;
+  }
+
+  static Future<_UpdateInfo?> _checkFromReleasePage() async {
+    final client = HttpClient()
+      ..connectionTimeout = _timeout
+      ..findProxy = ((_) => 'DIRECT');
+    try {
+      final latestUri = Uri.parse(
+        'https://github.com/$_appRepo/releases/latest',
+      );
+      final request = await client.getUrl(latestUri).timeout(_timeout);
+      request.headers.set(HttpHeaders.userAgentHeader, 'obhodfot/$_appVersion');
+      request.headers.set(HttpHeaders.acceptHeader, 'text/html');
+      final response = await request.close().timeout(_timeout);
+      await response.drain<void>().timeout(_timeout);
+      if (response.statusCode != 200) {
+        return null;
+      }
+      final tag = _tagFromRedirects(response.redirects);
+      if (tag == null) {
+        return null;
+      }
+      final assetsUri = Uri.parse(
+        'https://github.com/$_appRepo/releases/expanded_assets/'
+        '${Uri.encodeComponent(tag)}',
+      );
+      final assetsRequest = await client.getUrl(assetsUri).timeout(_timeout);
+      assetsRequest.headers.set(
+        HttpHeaders.userAgentHeader,
+        'obhodfot/$_appVersion',
+      );
+      assetsRequest.headers.set(HttpHeaders.acceptHeader, 'text/html');
+      final assetsResponse = await assetsRequest.close().timeout(_timeout);
+      final body = await assetsResponse
+          .transform(utf8.decoder)
+          .join()
+          .timeout(_timeout);
+      if (assetsResponse.statusCode != 200) {
+        return null;
+      }
+      return _infoFromData(<String, dynamic>{
+        'tag_name': tag,
+        'html_url': 'https://github.com/$_appRepo/releases/tag/$tag',
+        'body': '',
+        'assets': _parseExpandedAssetsHtml(body, tag),
+      });
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   static String? _parseSha256(Object? digest) {

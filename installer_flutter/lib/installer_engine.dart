@@ -15,6 +15,7 @@ import 'l10n.dart';
 const String kRepo = 'hlepnik/obhodfot';
 const String kRepoUrl = 'https://github.com/$kRepo';
 const String kApiLatest = 'https://api.github.com/repos/$kRepo/releases/latest';
+const String kReleasesLatestUrl = 'https://github.com/$kRepo/releases/latest';
 const String kMainArchive =
     'https://codeload.github.com/$kRepo/zip/refs/heads/main';
 const String kDefaultInstallDir = r'C:\Program Files\obhodfot';
@@ -24,8 +25,9 @@ const String kInstallMarker = '.obhodfot_install';
 
 // Зеркала GitHub для случаев, когда прямой доступ к release-assets
 // недоступен (например, без VPN). Метаданные релиза запрашиваются только
-// напрямую с api.github.com. Зеркало допустимо только для загрузки файла,
-// SHA-256 которого получен из доверенного ответа GitHub API.
+// напрямую с GitHub (api.github.com, а при rate-limit — страница релиза
+// github.com). Зеркало допустимо только для загрузки файла, SHA-256
+// которого получен из доверенного ответа GitHub.
 const List<String> kGitHubMirrors = [
   'https://gh-proxy.com/',
   'https://ghfast.top/',
@@ -260,8 +262,143 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     return null;
   }
 
+  /// Резервный источник метаданных релиза: страница GitHub без API.
+  /// Нужен, потому что анонимный api.github.com ограничен 60 запросами в
+  /// час на IP и часто отвечает 403 (особенно при общем NAT). Страница
+  /// релиза github.com отдаёт те же данные: тег из редиректа
+  /// /releases/latest и список ассетов с SHA-256 на expanded_assets.
+  Future<Map<String, dynamic>?> _fetchReleaseHtml() async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 8)
+      ..userAgent = 'obhodfot-setup/1.5'
+      ..findProxy = ((_) => 'DIRECT');
+    try {
+      final request = await client
+          .getUrl(Uri.parse(kReleasesLatestUrl))
+          .timeout(const Duration(seconds: 10));
+      request.headers.set(HttpHeaders.acceptHeader, 'text/html');
+      final response = await request.close().timeout(
+        const Duration(seconds: 12),
+      );
+      await response.drain<void>().timeout(const Duration(seconds: 12));
+      if (response.statusCode != 200) {
+        log('release page: HTTP ${response.statusCode}');
+        return null;
+      }
+
+      final tag = _extractTagFromRedirects(response.redirects);
+      if (tag == null) {
+        log('release page: no release tag in redirects');
+        return null;
+      }
+
+      final assetsUri = Uri.parse(
+        'https://github.com/$kRepo/releases/expanded_assets/'
+        '${Uri.encodeComponent(tag)}',
+      );
+      final assetsRequest = await client
+          .getUrl(assetsUri)
+          .timeout(const Duration(seconds: 10));
+      assetsRequest.headers.set(HttpHeaders.acceptHeader, 'text/html');
+      final assetsResponse = await assetsRequest.close().timeout(
+        const Duration(seconds: 12),
+      );
+      final body = await assetsResponse
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
+      if (assetsResponse.statusCode != 200) {
+        log('release assets page: HTTP ${assetsResponse.statusCode}');
+        return null;
+      }
+      final assets = parseExpandedAssetsHtml(body, tag);
+      log('release page: $tag, assets=${assets.length}');
+      return <String, dynamic>{
+        'tag_name': tag,
+        'html_url': 'https://github.com/$kRepo/releases/tag/$tag',
+        'assets': assets,
+      };
+    } catch (e) {
+      log('release page error: $e');
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static String? _extractTagFromRedirects(List<RedirectInfo> redirects) {
+    for (final redirect in redirects.reversed) {
+      final uri = Uri.tryParse(redirect.location.toString().trim());
+      if (uri == null || uri.host.toLowerCase() != 'github.com') continue;
+      final segments = uri.pathSegments
+          .where((segment) => segment.isNotEmpty)
+          .toList();
+      final repoParts = kRepo.split('/');
+      if (segments.length < 5) continue;
+      if (segments[0] != repoParts[0] || segments[1] != repoParts[1]) continue;
+      if (segments[2] != 'releases' || segments[3] != 'tag') continue;
+      final tag = segments[4];
+      if (_validReleaseTag(tag)) return tag;
+    }
+    return null;
+  }
+
+  static bool _validReleaseTag(String tag) {
+    return RegExp(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$').hasMatch(tag);
+  }
+
+  /// Разбирает HTML страницы `expanded_assets/<tag>` в список ассетов с
+  /// полями name / browser_download_url / size / digest (как у GitHub API).
+  static List<Map<String, dynamic>> parseExpandedAssetsHtml(
+    String html,
+    String tag,
+  ) {
+    if (!_validReleaseTag(tag)) return const [];
+    final assets = <Map<String, dynamic>>[];
+    final itemPattern = RegExp(
+      r'<li\b[^>]*class="[^"]*\bBox-row\b[^"]*"[^>]*>([\s\S]*?)</li>',
+      caseSensitive: false,
+    );
+    final hrefPattern = RegExp(
+      r'href="(/[^"]+/releases/download/[^"]+)"',
+      caseSensitive: false,
+    );
+    final digestPattern = RegExp(
+      r'sha256:([0-9a-fA-F]{64})',
+      caseSensitive: false,
+    );
+    final seen = <String>{};
+    for (final item in itemPattern.allMatches(html)) {
+      final block = item.group(1) ?? '';
+      final hrefMatch = hrefPattern.firstMatch(block);
+      if (hrefMatch == null) continue;
+      final href = hrefMatch.group(1)!.replaceAll('&amp;', '&');
+      final uri = Uri.tryParse('https://github.com$href');
+      if (uri == null || !_validReleaseAssetUrl(uri.toString())) continue;
+      final segments = uri.pathSegments
+          .where((segment) => segment.isNotEmpty)
+          .toList();
+      // /<owner>/<repo>/releases/download/<tag>/<name>
+      if (segments.length < 6 || segments[4] != tag) continue;
+      final name = segments.sublist(5).join('/');
+      if (name.isEmpty || !seen.add(name)) continue;
+      final digestMatch = digestPattern.firstMatch(block);
+      final hash = digestMatch?.group(1)?.toLowerCase();
+      assets.add(<String, dynamic>{
+        'name': name,
+        'browser_download_url': uri.toString(),
+        'size': null,
+        'digest': hash == null ? null : 'sha256:$hash',
+      });
+    }
+    return assets;
+  }
+
   Future<AppRelease> resolveRelease() async {
-    final data = await _fetchReleaseJson();
+    // 1) api.github.com, 2) при 403/rate-limit — страница релиза github.com.
+    // Оба источника — официальный GitHub, сторонние прокси для метаданных
+    // не используются.
+    final data = await _fetchReleaseJson() ?? await _fetchReleaseHtml();
     if (data != null) {
       final tag = (data['tag_name'] ?? '').toString().trim();
       final htmlUrl = (data['html_url'] ?? kRepoUrl).toString();
