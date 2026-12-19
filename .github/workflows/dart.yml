@@ -84,6 +84,18 @@ jobs:
           channel: stable
           cache: true
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: installer_flutter/uninstaller/go.mod
+          cache: false
+
+      - name: Build uninstaller asset
+        shell: pwsh
+        working-directory: installer_flutter/uninstaller
+        run: |
+          New-Item -ItemType Directory -Force -Path ../assets | Out-Null
+          go build -trimpath -ldflags="-s -w -H windowsgui" -o ../assets/uninstall_obhodfot.exe .
+
       - name: Install dependencies
         run: flutter pub get
 
