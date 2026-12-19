@@ -40,7 +40,7 @@ const (
 	defaultListenAddress = "127.0.0.1:17890"
 
 	engineDirName = "troll_obhodfot"
-	coreVersion   = "1.5.0"
+	coreVersion   = "1.5.1"
 
 	winwsImage    = "winws2.exe"
 	legacyImage   = "winws.exe"

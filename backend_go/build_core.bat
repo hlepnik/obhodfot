@@ -33,7 +33,9 @@ if errorlevel 1 (
     exit /b 1
 )
 
-go build -trimpath -ldflags "-s -w" -o core.exe .
+rem -H windowsgui: core.exe работает в фоне без консольного окна
+rem (задача планировщика/автозапуск не должны показывать окно cmd).
+go build -trimpath -ldflags "-s -w -H windowsgui" -o core.exe .
 if errorlevel 1 (
     echo [ОШИБКА] Не удалось собрать core.exe.
     pause

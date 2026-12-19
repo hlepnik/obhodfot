@@ -36,7 +36,7 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
-const String _appVersion = '1.5.0';
+const String _appVersion = '1.5.1';
 const String _appRepo = 'hlepnik/obhodfot';
 
 Future<void> main() async {

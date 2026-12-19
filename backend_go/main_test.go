@@ -489,7 +489,7 @@ func TestIntegrityReport(t *testing.T) {
 			t.Errorf("expected %s to be OK, got %+v", id, byID[id])
 		}
 	}
-	if strings.TrimSpace(coreVersion) != "1.5.0" {
-		t.Fatalf("coreVersion = %q, want 1.5.0", coreVersion)
+	if strings.TrimSpace(coreVersion) != "1.5.1" {
+		t.Fatalf("coreVersion = %q, want 1.5.1", coreVersion)
 	}
 }
