@@ -790,6 +790,7 @@ class _HomeScreenState extends State<_HomeScreen>
   String _dnsCustomSecondary = '';
   String _dnsCustomDoH = '';
   bool _autoRestartNetwork = true;
+  bool _telegramFix = true;
   bool _settingsLoaded = false;
   bool _autoBypassStarted = false;
   String? _lastProfile;
@@ -797,6 +798,7 @@ class _HomeScreenState extends State<_HomeScreen>
   Map<String, dynamic>? _dnsState;
   Map<String, dynamic>? _autostartState;
   Map<String, dynamic>? _serviceState;
+  Map<String, dynamic>? _telegramHostsState;
 
   // Защита от спама модальных окон и повторных запусков процессов.
   bool _isDialogOpen = false;
@@ -1445,6 +1447,8 @@ class _HomeScreenState extends State<_HomeScreen>
     _dnsCustomDoH = doh is String ? doh : '';
     // Поле появилось в 1.3.0: для старых settings.json считаем включённым.
     _autoRestartNetwork = raw['auto_restart_network'] != false;
+    // Исправление Telegram (hosts + MTProto) включено по умолчанию.
+    _telegramFix = raw['telegram_fix'] != false;
     final last = raw['last_profile'];
     _lastProfile = last is String && last.trim().isNotEmpty
         ? last.trim()
@@ -1466,6 +1470,10 @@ class _HomeScreenState extends State<_HomeScreen>
       final dnsState = response['dns_state'];
       if (dnsState is Map) {
         _dnsState = Map<String, dynamic>.from(dnsState);
+      }
+      final telegramHosts = response['telegram_hosts'];
+      if (telegramHosts is Map) {
+        _telegramHostsState = Map<String, dynamic>.from(telegramHosts);
       }
     });
     unawaited(_updateTrayMenu());
@@ -1498,6 +1506,10 @@ class _HomeScreenState extends State<_HomeScreen>
       if (service is Map) {
         _serviceState = Map<String, dynamic>.from(service);
       }
+      final telegram = raw['telegram'];
+      if (telegram is Map) {
+        _telegramHostsState = Map<String, dynamic>.from(telegram);
+      }
     });
     _settingsDialogSetState?.call(() {});
   }
@@ -1513,6 +1525,7 @@ class _HomeScreenState extends State<_HomeScreen>
       'dns_custom_secondary': _dnsCustomSecondary,
       'dns_custom_doh': _dnsCustomDoH,
       'auto_restart_network': _autoRestartNetwork,
+      'telegram_fix': _telegramFix,
       'last_profile': _lastProfile ?? '',
       'app_path': Platform.resolvedExecutable,
     });
@@ -1535,6 +1548,12 @@ class _HomeScreenState extends State<_HomeScreen>
     final dnsState = response?['dns_state'];
     if (dnsState is Map) {
       setState(() => _dnsState = Map<String, dynamic>.from(dnsState));
+    }
+    final telegramHosts = response?['telegram_hosts'];
+    if (telegramHosts is Map) {
+      setState(
+        () => _telegramHostsState = Map<String, dynamic>.from(telegramHosts),
+      );
     }
     final warnings = response?['warnings'];
     final warningText = warnings is List
@@ -1627,6 +1646,7 @@ class _HomeScreenState extends State<_HomeScreen>
         'tray': _minimizeToTray,
         'dns': _dnsProtection,
         'network': _autoRestartNetwork,
+        'telegram': _telegramFix,
       }[key];
 
       setState(() => _setSettingValue(key, value));
@@ -1667,6 +1687,10 @@ class _HomeScreenState extends State<_HomeScreen>
           'Перезапуск обхода при смене сети',
           'Restart bypass on network change',
         ),
+        'telegram': t(
+          'Исправление Telegram (hosts + MTProto)',
+          'Telegram fix (hosts + MTProto)',
+        ),
       };
       final label = labels[key] ?? t('Настройка', 'Setting');
       final ok = await _pushSettings(
@@ -1696,6 +1720,8 @@ class _HomeScreenState extends State<_HomeScreen>
       _dnsProtection = value;
     } else if (key == 'network') {
       _autoRestartNetwork = value;
+    } else if (key == 'telegram') {
+      _telegramFix = value;
     }
   }
 
@@ -3801,7 +3827,9 @@ try {
               dnsState: _dnsState,
               autostartState: _autostartState,
               serviceState: _serviceState,
+              telegramHostsState: _telegramHostsState,
               autoRestartNetwork: _autoRestartNetwork,
+              telegramFix: _telegramFix,
               note: _settingsNote,
               onAutoStartChanged: (value) {
                 setDialogState(() {});
@@ -3837,6 +3865,12 @@ try {
                 setDialogState(() {});
                 unawaited(
                   _changeSetting('network', value).then((_) => refresh()),
+                );
+              },
+              onTelegramFixChanged: (value) {
+                setDialogState(() {});
+                unawaited(
+                  _changeSetting('telegram', value).then((_) => refresh()),
                 );
               },
               onUpdateLists: _updateLists,
@@ -4973,12 +5007,14 @@ class _SettingsDialog extends StatefulWidget {
     required this.dnsCustomSecondary,
     required this.dnsCustomDoH,
     required this.autoRestartNetwork,
+    required this.telegramFix,
     required this.onAutoStartChanged,
     required this.onRunOnOpenChanged,
     required this.onMinimizeToTrayChanged,
     required this.onDnsProtectionChanged,
     required this.onDnsConfigChanged,
     required this.onAutoRestartNetworkChanged,
+    required this.onTelegramFixChanged,
     required this.onUpdateLists,
     required this.onOptimize,
     required this.onExportBackup,
@@ -4988,6 +5024,7 @@ class _SettingsDialog extends StatefulWidget {
     this.dnsState,
     this.autostartState,
     this.serviceState,
+    this.telegramHostsState,
     this.note,
   });
 
@@ -5000,9 +5037,11 @@ class _SettingsDialog extends StatefulWidget {
   final String dnsCustomSecondary;
   final String dnsCustomDoH;
   final bool autoRestartNetwork;
+  final bool telegramFix;
   final Map<String, dynamic>? dnsState;
   final Map<String, dynamic>? autostartState;
   final Map<String, dynamic>? serviceState;
+  final Map<String, dynamic>? telegramHostsState;
   final ValueChanged<bool> onAutoStartChanged;
   final ValueChanged<bool> onRunOnOpenChanged;
   final ValueChanged<bool> onMinimizeToTrayChanged;
@@ -5015,6 +5054,7 @@ class _SettingsDialog extends StatefulWidget {
   )
   onDnsConfigChanged;
   final ValueChanged<bool> onAutoRestartNetworkChanged;
+  final ValueChanged<bool> onTelegramFixChanged;
   final Future<String> Function() onUpdateLists;
   final Future<String> Function() onOptimize;
   final Future<String> Function() onExportBackup;
@@ -5335,6 +5375,53 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     }
   }
 
+  (Color, String) _telegramStatus() {
+    if (!widget.telegramFix) {
+      return (
+        _mutedDim,
+        t('Исправление Telegram выключено', 'Telegram fix is disabled'),
+      );
+    }
+    final state = widget.telegramHostsState;
+    if (state == null) {
+      return (_muted, t('Проверка состояния...', 'Checking state...'));
+    }
+    final active = state['active'] == true;
+    final admin = state['admin'] == true;
+    final error = (state['error'] ?? '').toString().trim();
+    final ip = (state['ip'] ?? '149.154.167.220').toString();
+    if (active) {
+      return (
+        const Color(0xFF22C55E),
+        t(
+          'Telegram Web/API исправлен: hosts → $ip, правило MTProto добавлено',
+          'Telegram Web/API fixed: hosts → $ip, MTProto rule added',
+        ),
+      );
+    }
+    if (!admin) {
+      return (
+        const Color(0xFFEAB308),
+        t(
+          'Нужны права администратора для записи hosts',
+          'Administrator rights are required to update hosts',
+        ),
+      );
+    }
+    return (
+      const Color(0xFFEAB308),
+      error.isNotEmpty
+          ? t(
+              'Hosts для Telegram не применён: $error',
+              'Telegram hosts not applied: $error',
+            )
+          : t(
+              'Hosts для Telegram не применён — нажмите «Починить»',
+              'Telegram hosts not applied — click "Repair"',
+            ),
+    );
+  }
+
   (Color, String) _autostartStatus() {
     if (!widget.autoStart) {
       return (_mutedDim, t('Автозапуск выключен', 'Autostart is off'));
@@ -5642,6 +5729,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     final note = _note;
     final (autostartColor, autostartText) = _autostartStatus();
     final (dnsColor, dnsText) = _dnsStatus();
+    final (telegramColor, telegramText) = _telegramStatus();
     final (serviceColor, serviceText) = _serviceStatus();
     return Dialog(
       backgroundColor: _bg,
@@ -5739,6 +5827,17 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   value: widget.autoRestartNetwork,
                   onChanged: widget.onAutoRestartNetworkChanged,
                 ),
+                const SizedBox(height: 10),
+                Container(height: 1, color: _line),
+                _SettingsToggle(
+                  label: t(
+                    'Исправление Telegram (hosts + MTProto)',
+                    'Telegram fix (hosts + MTProto)',
+                  ),
+                  value: widget.telegramFix,
+                  onChanged: widget.onTelegramFixChanged,
+                ),
+                _statusLine(telegramColor, telegramText),
                 const SizedBox(height: 6),
                 _statusLine(serviceColor, serviceText),
                 const SizedBox(height: 6),
@@ -6461,8 +6560,57 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     slug: 'telegram',
     status: 'partial',
     group: 0,
-    domains: <String>['telegram.org', 't.me', 'tdesktop.com'],
-    checks: <String>['https://telegram.org/', 'https://t.me/'],
+    domains: <String>[
+      'telegram.org',
+      'www.telegram.org',
+      'web.telegram.org',
+      'api.telegram.org',
+      'desktop.telegram.org',
+      'macos.telegram.org',
+      'my.telegram.org',
+      'core.telegram.org',
+      'oauth.telegram.org',
+      'td.telegram.org',
+      't.me',
+      'www.t.me',
+      'telegram.me',
+      'www.telegram.me',
+      'telegram.dog',
+      'www.telegram.dog',
+      'telegram.space',
+      'www.telegram.space',
+      'telesco.pe',
+      'www.telesco.pe',
+      'cdn.telesco.pe',
+      'cdn1.telesco.pe',
+      'cdn2.telesco.pe',
+      'cdn3.telesco.pe',
+      'cdn4.telesco.pe',
+      'cdn5.telesco.pe',
+      'cdn6.telesco.pe',
+      'tg.dev',
+      'www.tg.dev',
+      'oauth.tg.dev',
+      'venus.web.telegram.org',
+      'venus-1.web.telegram.org',
+      'vesta.web.telegram.org',
+      'vesta-1.web.telegram.org',
+      'kws2.web.telegram.org',
+      'kws2-1.web.telegram.org',
+      'kws4.web.telegram.org',
+      'kws4-1.web.telegram.org',
+      'zws2.web.telegram.org',
+      'zws2-1.web.telegram.org',
+      'zws4.web.telegram.org',
+      'zws4-1.web.telegram.org',
+      'tdesktop.com',
+    ],
+    checks: <String>[
+      'https://telegram.org/',
+      'https://web.telegram.org/',
+      'https://api.telegram.org/',
+      'https://t.me/',
+    ],
   ),
   _ServiceEntry(
     name: 'SoundCloud',

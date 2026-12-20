@@ -191,6 +191,87 @@ func TestRestoreDNS(t *testing.T) {
 	}
 }
 
+func TestRemoveTelegramHostsBlock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts")
+	original := "# user comment\r\n127.0.0.1 localhost\r\n10.0.0.5 myhost\r\n"
+	block := hostsBlockBegin + "\r\n" +
+		"# Managed by obhodfot 1.5. Do not edit this block manually.\r\n" +
+		"149.154.167.220 telegram.org\r\n" +
+		"149.154.167.220 web.telegram.org\r\n" +
+		hostsBlockEnd + "\r\n"
+	if err := os.WriteFile(path, []byte(original+block), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := removeTelegramHostsBlock(path)
+	if err != nil {
+		t.Fatalf("removeTelegramHostsBlock: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected hosts file to change")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != original {
+		t.Fatalf("hosts after cleanup:\n%q\nwant:\n%q", string(data), original)
+	}
+	if strings.Contains(string(data), hostsBlockBegin) || strings.Contains(string(data), "149.154.167.220") {
+		t.Fatalf("managed block still present:\n%s", string(data))
+	}
+
+	changed, err = removeTelegramHostsBlock(path)
+	if err != nil || changed {
+		t.Fatalf("second cleanup must be a no-op: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestRemoveTelegramHostsBlockMissingOrClean(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts")
+	changed, err := removeTelegramHostsBlock(path)
+	if err != nil || changed {
+		t.Fatalf("missing hosts: changed=%v err=%v", changed, err)
+	}
+	clean := "127.0.0.1 localhost\r\n"
+	if err := os.WriteFile(path, []byte(clean), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = removeTelegramHostsBlock(path)
+	if err != nil || changed {
+		t.Fatalf("clean hosts: changed=%v err=%v", changed, err)
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != clean {
+		t.Fatalf("clean hosts modified: %q", string(data))
+	}
+}
+
+func TestRemoveTelegramHostsBlockWithoutEndMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts")
+	original := "127.0.0.1 localhost\n"
+	truncated := original + hostsBlockBegin + "\n149.154.167.220 telegram.org\n"
+	if err := os.WriteFile(path, []byte(truncated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := removeTelegramHostsBlock(path)
+	if err != nil || !changed {
+		t.Fatalf("truncated block: changed=%v err=%v", changed, err)
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != original {
+		t.Fatalf("truncated block removal: %q, want %q", string(data), original)
+	}
+}
+
+func TestDefaultHostsPath(t *testing.T) {
+	t.Setenv("SystemRoot", `D:\Win`)
+	want := filepath.Join(`D:\Win`, "System32", "drivers", "etc", "hosts")
+	if got := defaultHostsPath(); got != want {
+		t.Fatalf("defaultHostsPath = %q, want %q", got, want)
+	}
+}
+
 func TestRemoveDirWithRetries(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "data", "nested"), 0o755); err != nil {

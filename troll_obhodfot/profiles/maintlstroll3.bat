@@ -93,6 +93,12 @@ cd /d "%BIN%"
 --lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google ^
 --payload=http_req ^
 --lua-desync=fake:blob=tls_sferum:tcp_seq=10000000:tcp_ack=-66000:repeats=8 ^
---lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google
+--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=tls_google ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%

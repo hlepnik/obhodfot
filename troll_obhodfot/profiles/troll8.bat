@@ -87,6 +87,12 @@ cd /d "%BIN%"
 --payload=tls_client_hello ^
 --lua-desync=fake:blob=fake_default_tls:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6 ^
 --payload=http_req ^
---lua-desync=fake:blob=tls_sferum:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6
+--lua-desync=fake:blob=tls_sferum:tcp_seq=2:tcp_ack=-66000:tcp_ts_up:repeats=6 ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%

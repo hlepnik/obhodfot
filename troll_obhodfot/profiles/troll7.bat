@@ -84,6 +84,12 @@ cd /d "%BIN%"
 --filter-tcp=80,443,8443 ^
 --ipset="%LISTS%ipset-all.txt" ^
 --import=h ^
---lua-desync=syndata
+--lua-desync=syndata ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%

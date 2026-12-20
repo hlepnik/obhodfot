@@ -261,6 +261,7 @@ func setupTempEngine(t *testing.T) string {
 	listsDir = filepath.Join(engineRoot, "lists")
 	luaDir = filepath.Join(engineRoot, "lua")
 	settingsFile = filepath.Join(engineRoot, "settings.json")
+	hostsFile = filepath.Join(root, "hosts")
 	cacheRoot := filepath.Join(root, "cache")
 	_ = cacheRoot
 	for _, dir := range []string{binDir, profilesDir, listsDir, luaDir} {
@@ -429,6 +430,180 @@ func TestBackupImportRejectsBadArchives(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(profilesDir, "a.bat")); err == nil {
 		t.Fatal("bad archive must not create profiles")
+	}
+}
+
+func TestTelegramHostsFileApplyRemove(t *testing.T) {
+	setupTempEngine(t)
+	path := hostsFile
+	original := "# user comment\r\n127.0.0.1 localhost\r\n10.0.0.5 myhost\r\n"
+	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := applyTelegramHostsFile(path)
+	if err != nil {
+		t.Fatalf("applyTelegramHostsFile: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected hosts file to change")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.HasPrefix(text, original) {
+		t.Fatalf("existing hosts content changed:\n%s", text)
+	}
+	if !strings.Contains(text, hostsBlockBegin) || !strings.Contains(text, hostsBlockEnd) {
+		t.Fatalf("managed markers missing:\n%s", text)
+	}
+	if !strings.Contains(text, telegramHostsIP+" web.telegram.org") ||
+		!strings.Contains(text, telegramHostsIP+" kws2.web.telegram.org") {
+		t.Fatalf("telegram mappings missing:\n%s", text)
+	}
+	if count := strings.Count(text, telegramHostsIP+" "); count != len(telegramHostsDomains) {
+		t.Fatalf("mapping count = %d, want %d", count, len(telegramHostsDomains))
+	}
+	if !telegramHostsActiveIn(data) {
+		t.Fatal("hosts block must be detected as active")
+	}
+
+	changed, err = applyTelegramHostsFile(path)
+	if err != nil || changed {
+		t.Fatalf("second apply must be a no-op: changed=%v err=%v", changed, err)
+	}
+
+	changed, err = removeTelegramHostsFile(path)
+	if err != nil {
+		t.Fatalf("removeTelegramHostsFile: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected hosts file to change on remove")
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != original {
+		t.Fatalf("hosts content after remove:\n%q\nwant:\n%q", string(data), original)
+	}
+	if telegramHostsActiveIn(data) {
+		t.Fatal("hosts block must not be active after remove")
+	}
+	changed, err = removeTelegramHostsFile(path)
+	if err != nil || changed {
+		t.Fatalf("second remove must be a no-op: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestTelegramHostsFileMissing(t *testing.T) {
+	setupTempEngine(t)
+	path := hostsFile
+	changed, err := removeTelegramHostsFile(path)
+	if err != nil || changed {
+		t.Fatalf("remove missing hosts: changed=%v err=%v", changed, err)
+	}
+	changed, err = applyTelegramHostsFile(path)
+	if err != nil || !changed {
+		t.Fatalf("apply to missing hosts: changed=%v err=%v", changed, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !telegramHostsActiveIn(data) {
+		t.Fatal("hosts block must be active in new file")
+	}
+}
+
+func TestEnsureTelegramMTProtoRule(t *testing.T) {
+	content := "@echo off\r\nrem test\r\n--name=IP ^\r\n--lua-desync=fake\r\n\r\nexit /b %errorlevel%\r\n"
+	updated, changed := ensureTelegramMTProtoRule(content)
+	if !changed {
+		t.Fatal("expected rule to be added")
+	}
+	if !strings.Contains(updated, "--filter-l7=mtproto") ||
+		!strings.Contains(updated, "--payload=mtproto_initial") ||
+		!strings.Contains(updated, `--name="Telegram MTProto"`) {
+		t.Fatalf("rule missing:\n%s", updated)
+	}
+	if strings.Index(updated, "--filter-l7=mtproto") > strings.Index(updated, "exit /b") {
+		t.Fatalf("rule must be before exit:\n%s", updated)
+	}
+	if !strings.Contains(updated, "--lua-desync=fake ^\r\n--new ^\r\n") {
+		t.Fatalf("previous winws2 line must end with continuation caret:\n%s", updated)
+	}
+	if !strings.Contains(updated, "\r\n--new ^\r\n") {
+		t.Fatalf("CRLF line endings must be preserved:\n%s", updated)
+	}
+	again, changed := ensureTelegramMTProtoRule(updated)
+	if changed || again != updated {
+		t.Fatal("second patch must be a no-op")
+	}
+}
+
+func TestTelegramHostsBlockWithoutEndMarker(t *testing.T) {
+	original := "127.0.0.1 localhost\n"
+	truncated := original + hostsBlockBegin + "\n149.154.167.220 telegram.org\n"
+	stripped, changed := stripTelegramHostsBlock([]byte(truncated))
+	if !changed {
+		t.Fatal("expected truncated block to be stripped")
+	}
+	if string(stripped) != original {
+		t.Fatalf("stripped = %q, want %q", string(stripped), original)
+	}
+}
+
+func TestMaintrollTemplateAndListsCoverTelegram(t *testing.T) {
+	if !strings.Contains(maintrollProfileTemplate, "--filter-l7=mtproto") ||
+		!strings.Contains(maintrollProfileTemplate, "--payload=mtproto_initial") {
+		t.Fatal("maintroll template must include Telegram MTProto rule")
+	}
+	if !strings.Contains(maintrollProfileTemplate, "tls_4pda ^\n--new ^\n--name=\"Telegram MTProto\"") {
+		t.Fatal("MTProto rule must continue the winws2 command via caret")
+	}
+	for _, domain := range []string{"web.telegram.org", "kws2.web.telegram.org", "api.telegram.org", "tdesktop.com"} {
+		if !strings.Contains(strings.Join(blockedGeneralDomains, "\n"), domain) {
+			t.Fatalf("blockedGeneralDomains missing %s", domain)
+		}
+	}
+}
+
+func TestTelegramFixSettingDefault(t *testing.T) {
+	setupTempEngine(t)
+	if !defaultSettings().TelegramFix {
+		t.Fatal("telegram_fix must be enabled by default")
+	}
+	if err := os.WriteFile(settingsFile, []byte(`{"dns_provider":"cloudflare"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !loadSettings().TelegramFix {
+		t.Fatal("old settings.json without telegram_fix must enable it")
+	}
+	if err := os.WriteFile(settingsFile, []byte(`{"telegram_fix":false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if loadSettings().TelegramFix {
+		t.Fatal("explicit telegram_fix=false must be respected")
+	}
+}
+
+func TestSettingsRequestTelegramFixField(t *testing.T) {
+	var req settingsRequest
+	if err := json.Unmarshal([]byte(`{"autostart_windows":true}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.TelegramFix != nil {
+		t.Fatalf("missing field must decode as nil, got %v", *req.TelegramFix)
+	}
+	req = settingsRequest{}
+	if err := json.Unmarshal([]byte(`{"telegram_fix":false}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.TelegramFix == nil || *req.TelegramFix {
+		t.Fatalf("telegram_fix=false not decoded: %+v", req.TelegramFix)
 	}
 }
 

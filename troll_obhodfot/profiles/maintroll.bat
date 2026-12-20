@@ -90,6 +90,12 @@ cd /d "%BIN%"
 --ipset="%LISTS%ipset-all.txt" ^
 --import=h ^
 --payload=tls_client_hello,http_req ^
---lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda
+--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%

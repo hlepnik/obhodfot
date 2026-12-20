@@ -73,6 +73,12 @@ cd /d "%BIN%"
 --ipset="%LISTS%ipset-all.txt" ^
 --import=h ^
 --payload=quic_initial ^
---lua-desync=fake:blob=quic_google:repeats=6
+--lua-desync=fake:blob=quic_google:repeats=6 ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%

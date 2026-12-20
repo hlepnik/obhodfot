@@ -105,6 +105,12 @@ cd /d "%BIN%"
 --lua-desync=hostfakesplit:host=mail.ru:tcp_ts=-600000:repeats=5 ^
 --payload=http_req ^
 --lua-desync=fake:blob=tls_sochi_park:tcp_ts=-600000:repeats=5 ^
---lua-desync=hostfakesplit:host=mail.ru:tcp_ts=-600000:repeats=5
+--lua-desync=hostfakesplit:host=mail.ru:tcp_ts=-600000:repeats=5 ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%

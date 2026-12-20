@@ -110,6 +110,12 @@ cd /d "%BIN%"
 --import=i ^
 --payload=tls_client_hello,http_req ^
 --lua-desync=fake:blob=tls_sferum:tcp_ts=-600000:repeats=4 ^
---lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2
+--lua-desync=multisplit:pos=1:seqovl=480:seqovl_pattern=stun2 ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%

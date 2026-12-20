@@ -68,6 +68,14 @@ const (
 	dnsProviderQuad9      = "quad9"
 	dnsProviderAdGuard    = "adguard"
 	dnsProviderCustom     = "custom"
+
+	// Telegrams Web/API в РФ блокируются по IP: DNS отдаёт недоступные
+	// адреса 149.154.167.99/50/51. Этот адрес Telegram остаётся доступен
+	// и обслуживает все веб-домены Telegram с корректными сертификатами.
+	telegramHostsIP   = "149.154.167.220"
+	hostsBlockBegin   = "# >>> obhodfot telegram >>>"
+	hostsBlockEnd     = "# <<< obhodfot telegram <<<"
+	hostsBlockComment = "# Managed by obhodfot 1.5. Do not edit this block manually."
 )
 
 var (
@@ -84,6 +92,13 @@ var (
 
 	// dnsBackupFile хранит DNS, которые были до включения защиты.
 	dnsBackupFile string
+
+	// hostsFile — системный файл hosts, куда добавляется управляемый блок
+	// для Telegram Web/API. В тестах подменяется на временный файл.
+	hostsFile string
+
+	hostsMu            sync.Mutex
+	telegramHostsError string
 
 	// opMu сериализует операции с процессами (start/stop/autotest/delete).
 	opMu sync.Mutex
@@ -342,6 +357,7 @@ type Settings struct {
 	DNSCustomSecondary string   `json:"dns_custom_secondary"`
 	DNSCustomDoH       string   `json:"dns_custom_doh"`
 	AutoRestartNetwork bool     `json:"auto_restart_network"`
+	TelegramFix        bool     `json:"telegram_fix"`
 	LastProfile        string   `json:"last_profile"`
 	PinnedProfiles     []string `json:"pinned_profiles"`
 }
@@ -353,6 +369,7 @@ func defaultSettings() Settings {
 		MinimizeToTray:     true,
 		DNSProvider:        dnsProviderCloudflare,
 		AutoRestartNetwork: true,
+		TelegramFix:        true,
 		PinnedProfiles:     []string{},
 	}
 }
@@ -401,6 +418,11 @@ func loadSettings() Settings {
 		}
 		if _, ok := raw["minimize_to_tray"]; !ok {
 			parsed.MinimizeToTray = true
+		}
+		// Поле появилось в 1.5.0 (Telegram fix): для старых settings.json
+		// считаем исправление включённым.
+		if _, ok := raw["telegram_fix"]; !ok {
+			parsed.TelegramFix = true
 		}
 	}
 	parsed.LastProfile = strings.TrimSpace(parsed.LastProfile)
@@ -1468,6 +1490,281 @@ func dnsActiveNow() bool {
 }
 
 // ---------------------------------------------------------------------------
+// Исправление Telegram: управляемый блок в системном hosts
+// ---------------------------------------------------------------------------
+
+// telegramHostsDomains — веб-домены Telegram и WebSocket-эндпоинты
+// Telegram Web. Все они обслуживаются адресом telegramHostsIP с валидными
+// сертификатами (список свежий с проверкой через TLS).
+var telegramHostsDomains = []string{
+	"telegram.org",
+	"www.telegram.org",
+	"web.telegram.org",
+	"api.telegram.org",
+	"desktop.telegram.org",
+	"macos.telegram.org",
+	"my.telegram.org",
+	"core.telegram.org",
+	"oauth.telegram.org",
+	"td.telegram.org",
+	"t.me",
+	"www.t.me",
+	"telegram.me",
+	"www.telegram.me",
+	"telegram.dog",
+	"www.telegram.dog",
+	"telegram.space",
+	"www.telegram.space",
+	"telesco.pe",
+	"www.telesco.pe",
+	"cdn.telesco.pe",
+	"cdn1.telesco.pe",
+	"cdn2.telesco.pe",
+	"cdn3.telesco.pe",
+	"cdn4.telesco.pe",
+	"cdn5.telesco.pe",
+	"cdn6.telesco.pe",
+	"tg.dev",
+	"www.tg.dev",
+	"oauth.tg.dev",
+	"venus.web.telegram.org",
+	"venus-1.web.telegram.org",
+	"vesta.web.telegram.org",
+	"vesta-1.web.telegram.org",
+	"kws2.web.telegram.org",
+	"kws2-1.web.telegram.org",
+	"kws4.web.telegram.org",
+	"kws4-1.web.telegram.org",
+	"zws2.web.telegram.org",
+	"zws2-1.web.telegram.org",
+	"zws4.web.telegram.org",
+	"zws4-1.web.telegram.org",
+}
+
+func defaultHostsPath() string {
+	root := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32", "drivers", "etc", "hosts")
+}
+
+func telegramHostsPath() string {
+	if strings.TrimSpace(hostsFile) != "" {
+		return hostsFile
+	}
+	return defaultHostsPath()
+}
+
+func hostsLineIsMarker(line, marker string) bool {
+	return strings.TrimSpace(strings.TrimSuffix(line, "\r")) == marker
+}
+
+// stripTelegramHostsBlock удаляет только управляемый блок obhodfot,
+// не затрагивая остальные записи и переводы строк файла hosts.
+func stripTelegramHostsBlock(data []byte) ([]byte, bool) {
+	lines := strings.Split(string(data), "\n")
+	begin, end := -1, -1
+	for index, line := range lines {
+		if begin < 0 {
+			if hostsLineIsMarker(line, hostsBlockBegin) {
+				begin = index
+			}
+			continue
+		}
+		if hostsLineIsMarker(line, hostsBlockEnd) {
+			end = index
+			break
+		}
+	}
+	if begin < 0 {
+		return data, false
+	}
+	if end < 0 {
+		end = len(lines) - 1
+		// Не съедаем завершающий перевод строки файла, если маркер конца
+		// потерян: пустая строка в конце не является частью блока.
+		if end >= 0 && lines[end] == "" {
+			end--
+		}
+	}
+	remaining := make([]string, 0, len(lines)-(end-begin+1))
+	remaining = append(remaining, lines[:begin]...)
+	remaining = append(remaining, lines[end+1:]...)
+	return []byte(strings.Join(remaining, "\n")), true
+}
+
+func buildTelegramHostsContent(existing []byte) []byte {
+	baseBytes, _ := stripTelegramHostsBlock(existing)
+	base := strings.TrimRight(string(baseBytes), "\r\n")
+	var builder strings.Builder
+	if base != "" {
+		builder.WriteString(base)
+		builder.WriteString("\r\n")
+	}
+	builder.WriteString(hostsBlockBegin)
+	builder.WriteString("\r\n")
+	builder.WriteString(hostsBlockComment)
+	builder.WriteString("\r\n")
+	for _, domain := range telegramHostsDomains {
+		builder.WriteString(telegramHostsIP)
+		builder.WriteByte(' ')
+		builder.WriteString(domain)
+		builder.WriteString("\r\n")
+	}
+	builder.WriteString(hostsBlockEnd)
+	builder.WriteString("\r\n")
+	return []byte(builder.String())
+}
+
+func telegramHostsActiveIn(data []byte) bool {
+	text := string(data)
+	begin := strings.Index(text, hostsBlockBegin)
+	end := strings.Index(text, hostsBlockEnd)
+	if begin < 0 || end < begin {
+		return false
+	}
+	block := text[begin:end]
+	return strings.Contains(block, telegramHostsIP+" web.telegram.org") &&
+		strings.Contains(block, telegramHostsIP+" telegram.org")
+}
+
+func applyTelegramHostsFile(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	next := buildTelegramHostsContent(data)
+	if err == nil && bytes.Equal(data, next) {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(path, next, 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func removeTelegramHostsFile(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	next, changed := stripTelegramHostsBlock(data)
+	if !changed {
+		return false, nil
+	}
+	if err := os.WriteFile(path, next, 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func flushDNSCache() {
+	_, _ = hiddenCommand("ipconfig", "/flushdns").CombinedOutput()
+}
+
+func setTelegramHostsError(err error) {
+	hostsMu.Lock()
+	if err == nil {
+		telegramHostsError = ""
+	} else {
+		telegramHostsError = err.Error()
+	}
+	hostsMu.Unlock()
+}
+
+func applyTelegramHosts() error {
+	hostsMu.Lock()
+	defer hostsMu.Unlock()
+	if !isAdmin() {
+		err := errors.New("нужны права администратора")
+		telegramHostsError = err.Error()
+		return err
+	}
+	changed, err := applyTelegramHostsFile(telegramHostsPath())
+	if err != nil {
+		telegramHostsError = err.Error()
+		return err
+	}
+	telegramHostsError = ""
+	if changed {
+		logLine("telegram hosts applied: %s (%d domains)", telegramHostsIP, len(telegramHostsDomains))
+		flushDNSCache()
+	}
+	return nil
+}
+
+func removeTelegramHosts() error {
+	hostsMu.Lock()
+	defer hostsMu.Unlock()
+	if !isAdmin() {
+		err := errors.New("нужны права администратора")
+		telegramHostsError = err.Error()
+		return err
+	}
+	changed, err := removeTelegramHostsFile(telegramHostsPath())
+	if err != nil {
+		telegramHostsError = err.Error()
+		return err
+	}
+	telegramHostsError = ""
+	if changed {
+		logLine("telegram hosts removed")
+		flushDNSCache()
+	}
+	return nil
+}
+
+type telegramHostsStateInfo struct {
+	Enabled bool   `json:"enabled"`
+	Active  bool   `json:"active"`
+	Admin   bool   `json:"admin"`
+	IP      string `json:"ip"`
+	Path    string `json:"path"`
+	Error   string `json:"error,omitempty"`
+}
+
+func detectTelegramHostsState() telegramHostsStateInfo {
+	path := telegramHostsPath()
+	state := telegramHostsStateInfo{
+		Enabled: currentSettings().TelegramFix,
+		Admin:   isAdmin(),
+		IP:      telegramHostsIP,
+		Path:    path,
+	}
+	if data, err := os.ReadFile(path); err == nil {
+		state.Active = telegramHostsActiveIn(data)
+	} else if !os.IsNotExist(err) {
+		state.Error = err.Error()
+	}
+	hostsMu.Lock()
+	lastError := telegramHostsError
+	hostsMu.Unlock()
+	if state.Error == "" && lastError != "" {
+		state.Error = lastError
+	}
+	return state
+}
+
+func syncTelegramHostsOnStartup() {
+	if currentSettings().TelegramFix {
+		if err := applyTelegramHosts(); err != nil {
+			logLine("startup telegram hosts apply failed: %v", err)
+		}
+		return
+	}
+	if err := removeTelegramHosts(); err != nil {
+		logLine("startup telegram hosts cleanup failed: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Списки доменов
 // ---------------------------------------------------------------------------
 
@@ -1494,7 +1791,7 @@ var aiDomains = []string{
 }
 
 // blockedGeneralDomains — то, что провайдер в РФ режет чаще всего.
-var blockedGeneralDomains = []string{
+var blockedGeneralDomains = append([]string{
 	// YouTube
 	"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
 	"youtube-nocookie.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com",
@@ -1506,9 +1803,16 @@ var blockedGeneralDomains = []string{
 	// соцсети
 	"x.com", "twitter.com", "t.co", "twimg.com",
 	"instagram.com", "cdninstagram.com", "facebook.com", "fbcdn.net",
-	"telegram.org", "t.me", "web.telegram.org",
 	// заблокированные медиа/сервисы
 	"rutracker.org", "nnmclub.to", "libgen.is", "z-lib.io",
+}, telegramListDomains()...)
+
+// telegramListDomains возвращает все веб-домены Telegram плюс tdesktop.com.
+func telegramListDomains() []string {
+	result := make([]string, 0, len(telegramHostsDomains)+1)
+	result = append(result, telegramHostsDomains...)
+	result = append(result, "tdesktop.com")
+	return result
 }
 
 // ruExcludeDomains — российские домены: их нельзя трогать, пинг должен быть 0.
@@ -1786,6 +2090,98 @@ func stripGameUDPPorts(content string) (string, bool) {
 	return patched, true
 }
 
+var telegramMTProtoRuleLines = []string{
+	`--new ^`,
+	`--name="Telegram MTProto" ^`,
+	`--filter-tcp=443 ^`,
+	`--filter-l7=mtproto ^`,
+	`--payload=mtproto_initial ^`,
+	`--lua-desync=fake:blob=0x00000000:repeats=3`,
+}
+
+// appendBatchContinuation добавляет символ продолжения команды "^" к
+// последней строке фрагмента, чтобы следующее правило winws2 осталось
+// частью того же вызова, а не отдельной командой cmd.exe.
+func appendBatchContinuation(before, eol string) string {
+	if before == "" {
+		return before
+	}
+	lines := strings.Split(before, eol)
+	last := len(lines) - 1
+	for last >= 0 && strings.TrimSpace(lines[last]) == "" {
+		last--
+	}
+	if last < 0 {
+		return before
+	}
+	line := strings.TrimRight(lines[last], " \t")
+	if !strings.HasSuffix(line, "^") {
+		lines[last] = line + " ^"
+	}
+	return strings.Join(lines, eol)
+}
+
+// ensureTelegramMTProtoRule добавляет в профиль правило обхода DPI для
+// MTProto (Telegram Desktop). Фильтр по l7 обязателен: в MTProto нет SNI,
+// поэтому hostlist для него не работает. Правило безопасно для остальных
+// профилей и не срабатывает на TLS/HTTP/QUIC.
+func ensureTelegramMTProtoRule(content string) (string, bool) {
+	lower := strings.ToLower(content)
+	if strings.Contains(lower, "--filter-l7=mtproto") {
+		return content, false
+	}
+	eol := "\n"
+	if strings.Contains(content, "\r\n") {
+		eol = "\r\n"
+	}
+	rule := strings.Join(telegramMTProtoRuleLines, eol)
+	idx := strings.LastIndex(lower, "exit /b")
+	if idx < 0 {
+		before := strings.TrimRight(content, " \t\r\n")
+		if before != "" {
+			before = appendBatchContinuation(before, eol) + eol
+		}
+		return before + rule + eol, true
+	}
+	before := appendBatchContinuation(strings.TrimRight(content[:idx], " \t\r\n"), eol)
+	after := content[idx:]
+	if before != "" {
+		before += eol
+	}
+	return before + rule + eol + eol + after, true
+}
+
+// patchProfilesTelegramMTProto добавляет правило MTProto во все профили,
+// где его ещё нет. Вызывать без удержания opMu (или из optimizePresets,
+// который уже держит opMu).
+func patchProfilesTelegramMTProto() []string {
+	patched := []string{}
+	for _, name := range listProfileNames() {
+		path := filepath.Join(profilesDir, name)
+		content := readProfileContent(path)
+		if strings.TrimSpace(content) == "" {
+			continue
+		}
+		updated, changed := ensureTelegramMTProtoRule(content)
+		if !changed {
+			continue
+		}
+		backup := path + ".bak"
+		if !fileExists(backup) {
+			_ = os.WriteFile(backup, []byte(content), 0o644)
+		}
+		if err := writeFileAtomic(path, []byte(normalizeProfileContent(updated))); err != nil {
+			logLine("telegram mtproto patch failed: %s: %v", name, err)
+			continue
+		}
+		patched = append(patched, name)
+	}
+	if len(patched) > 0 {
+		logLine("telegram mtproto rule added to: %s", strings.Join(patched, ", "))
+	}
+	return patched
+}
+
 func applyPresetToProfile(content string) (string, bool) {
 	lower := strings.ToLower(content)
 	if !strings.Contains(lower, "ai_games_ru") && !strings.Contains(lower, "preset: ai") {
@@ -1828,6 +2224,8 @@ func optimizePresets() (optimizeReport, error) {
 		}
 		report.Profiles++
 		patched, changed := stripGameUDPPorts(content)
+		patched, mtprotoChanged := ensureTelegramMTProtoRule(patched)
+		changed = changed || mtprotoChanged
 		if !changed {
 			continue
 		}
@@ -2500,6 +2898,14 @@ func launchProfile(batPath string) (*exec.Cmd, error) {
 func startProfileLocked(name string) (int, error) {
 	batPath := filepath.Join(profilesDir, name)
 
+	// Перед запуском обхода гарантируем hosts-исправление Telegram, если оно
+	// включено в настройках. Ошибка записи не мешает запуску профиля.
+	if currentSettings().TelegramFix {
+		if err := applyTelegramHosts(); err != nil {
+			logLine("telegram hosts apply before start failed: %v", err)
+		}
+	}
+
 	if !killEngineLocked() {
 		return 0, fmt.Errorf("не удалось остановить предыдущий %s", winwsImage)
 	}
@@ -2684,7 +3090,7 @@ var serviceCatalog = map[string]customServiceTemplate{
 	},
 	"telegram": {
 		Name:    "Telegram",
-		Domains: []string{"telegram.org", "t.me", "tdesktop.com"},
+		Domains: telegramListDomains(),
 	},
 	"soundcloud": {
 		Name:    "SoundCloud",
@@ -4005,6 +4411,9 @@ func handleShutdown(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(100 * time.Millisecond)
 		logLine("shutdown requested via API")
 		killEngine()
+		if err := removeTelegramHosts(); err != nil {
+			logLine("shutdown telegram hosts cleanup failed: %v", err)
+		}
 		os.Exit(0)
 	}()
 }
@@ -4015,7 +4424,8 @@ func handleShutdown(w http.ResponseWriter, r *http.Request) {
 
 type settingsRequest struct {
 	Settings
-	AppPath string `json:"app_path"`
+	AppPath     string `json:"app_path"`
+	TelegramFix *bool  `json:"telegram_fix"`
 }
 
 func handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -4031,6 +4441,7 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 			"core_autostart":       coreAutostartRegistered(),
 			"dns_active":           dnsState.Active,
 			"dns_state":            dnsState,
+			"telegram_hosts":       detectTelegramHostsState(),
 			"run_key":              runRegistryKey,
 			"settings_file":        settingsFile,
 		})
@@ -4051,6 +4462,12 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 	current := currentSettings()
 	next := request.Settings
+	// Старые версии UI могли не передавать telegram_fix — сохраняем текущее значение.
+	if request.TelegramFix != nil {
+		next.TelegramFix = *request.TelegramFix
+	} else {
+		next.TelegramFix = current.TelegramFix
+	}
 	// Закреплённые профили меняются только через /profiles/toggle-pin.
 	next.PinnedProfiles = append([]string{}, current.PinnedProfiles...)
 	next.LastProfile = strings.TrimSpace(next.LastProfile)
@@ -4198,8 +4615,18 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	invalidateDNSStateCache()
 
-	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v provider=%s net_restart=%v",
-		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.DNSProvider, next.AutoRestartNetwork)
+	// Применяем или снимаем hosts-исправление Telegram. Ошибка записи hosts
+	// не отменяет сохранение остальных настроек — показываем предупреждение.
+	if next.TelegramFix {
+		if err := applyTelegramHosts(); err != nil {
+			warnings = append(warnings, "Telegram hosts: "+err.Error())
+		}
+	} else if err := removeTelegramHosts(); err != nil {
+		warnings = append(warnings, "Telegram hosts: "+err.Error())
+	}
+
+	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v provider=%s telegram=%v net_restart=%v",
+		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.DNSProvider, next.TelegramFix, next.AutoRestartNetwork)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                        true,
@@ -4207,6 +4634,7 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		"warnings":                  warnings,
 		"dns":                       dnsApplied,
 		"dns_state":                 detectDNSStateCached(),
+		"telegram_hosts":            detectTelegramHostsState(),
 		"autostart_registered":      autostartRegistered(),
 		"core_autostart_registered": coreAutostartRegistered(),
 	})
@@ -4618,9 +5046,14 @@ func handleBackupImport(w http.ResponseWriter, r *http.Request) {
 	current := currentSettings()
 	next := current
 	if hasSettings {
+		var rawSettings map[string]json.RawMessage
+		_ = json.Unmarshal(settingsRaw, &rawSettings)
 		if err := json.Unmarshal(settingsRaw, &next); err != nil {
 			writeError(w, http.StatusBadRequest, "некорректный settings.json в архиве: "+err.Error())
 			return
+		}
+		if _, ok := rawSettings["telegram_fix"]; !ok {
+			next.TelegramFix = defaultSettings().TelegramFix
 		}
 	}
 	next.LastProfile = strings.TrimSpace(next.LastProfile)
@@ -4733,6 +5166,14 @@ func handleBackupImport(w http.ResponseWriter, r *http.Request) {
 	}
 	invalidateDNSStateCache()
 
+	if next.TelegramFix {
+		if err := applyTelegramHosts(); err != nil {
+			warnings = append(warnings, "Telegram hosts: "+err.Error())
+		}
+	} else if err := removeTelegramHosts(); err != nil {
+		warnings = append(warnings, "Telegram hosts: "+err.Error())
+	}
+
 	logLine("backup imported: %s profiles=%d warnings=%d", path, len(imported), len(warnings))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
@@ -4840,7 +5281,13 @@ cd /d "%BIN%"
 --ipset="%LISTS%ipset-all.txt" ^
 --import=h ^
 --payload=tls_client_hello,http_req ^
---lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda
+--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=tls_4pda ^
+--new ^
+--name="Telegram MTProto" ^
+--filter-tcp=443 ^
+--filter-l7=mtproto ^
+--payload=mtproto_initial ^
+--lua-desync=fake:blob=0x00000000:repeats=3
 
 exit /b %errorlevel%
 `
@@ -5140,6 +5587,35 @@ func handleInstallRepair(w http.ResponseWriter, r *http.Request) {
 	}
 	invalidateDNSStateCache()
 
+	// Синхронизируем hosts-исправление Telegram с настройкой.
+	if settings.TelegramFix {
+		if state := detectTelegramHostsState(); !state.Active {
+			if !isAdmin() {
+				warnings = append(warnings, "для hosts-исправления Telegram нужны права администратора")
+			} else if err := applyTelegramHosts(); err != nil {
+				warnings = append(warnings, "Telegram hosts: "+err.Error())
+			} else {
+				repaired = append(repaired, "Telegram hosts применён")
+			}
+		}
+	} else if detectTelegramHostsState().Active {
+		if !isAdmin() {
+			warnings = append(warnings, "для очистки hosts Telegram нужны права администратора")
+		} else if err := removeTelegramHosts(); err != nil {
+			warnings = append(warnings, "Telegram hosts: "+err.Error())
+		} else {
+			repaired = append(repaired, "Telegram hosts очищен")
+		}
+	}
+
+	// Добавляем правило MTProto во все профили, если его ещё нет.
+	opMu.Lock()
+	patched := patchProfilesTelegramMTProto()
+	opMu.Unlock()
+	if len(patched) > 0 {
+		repaired = append(repaired, "правило Telegram MTProto добавлено: "+strings.Join(patched, ", "))
+	}
+
 	report := buildIntegrityReport()
 	remaining := []string{}
 	for _, item := range report.Items {
@@ -5291,9 +5767,10 @@ type serviceStateInfo struct {
 }
 
 type systemStatus struct {
-	DNS       dnsStateInfo       `json:"dns"`
-	Autostart autostartStateInfo `json:"autostart"`
-	Service   serviceStateInfo   `json:"service"`
+	DNS       dnsStateInfo           `json:"dns"`
+	Autostart autostartStateInfo     `json:"autostart"`
+	Service   serviceStateInfo       `json:"service"`
+	Telegram  telegramHostsStateInfo `json:"telegram"`
 }
 
 func buildSystemStatus() systemStatus {
@@ -5315,6 +5792,7 @@ func buildSystemStatus() systemStatus {
 			EngineRunning:  isEngineRunning(),
 			TaskRegistered: coreTask,
 		},
+		Telegram: detectTelegramHostsState(),
 	}
 }
 
@@ -5506,6 +5984,7 @@ func main() {
 	engineLog = filepath.Join(cacheDir(), "engine.log")
 	settingsFile = filepath.Join(engineRoot, "settings.json")
 	dnsBackupFile = filepath.Join(cacheDir(), "dns_backup.json")
+	hostsFile = defaultHostsPath()
 	rotateLog()
 
 	appSettings = loadSettings()
@@ -5514,6 +5993,16 @@ func main() {
 	logLine("core starting, engine root: %s", engineRoot)
 	logLine("admin: %v, engine found: %v", isAdmin(), engineFound())
 	logLine("settings: %+v", currentSettings())
+
+	// Синхронизируем hosts-исправление Telegram с настройкой при старте:
+	// включено — гарантируем управляемый блок, выключено — убираем хвосты.
+	syncTelegramHostsOnStartup()
+
+	// Добавляем правило MTProto во все профили (включая профили, созданные
+	// в предыдущих версиях), чтобы Telegram Desktop не резался DPI.
+	opMu.Lock()
+	patchProfilesTelegramMTProto()
+	opMu.Unlock()
 
 	// Восстанавливаем активный профиль, только если процесс действительно жив.
 	activeProfile = loadState()
@@ -5608,6 +6097,9 @@ func main() {
 		<-signalChannel
 		logLine("termination signal received")
 		killEngine()
+		if err := removeTelegramHosts(); err != nil {
+			logLine("termination telegram hosts cleanup failed: %v", err)
+		}
 		os.Exit(0)
 	}()
 
@@ -5615,6 +6107,9 @@ func main() {
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logLine("server stopped: %v", err)
 		killEngine()
+		if cleanupErr := removeTelegramHosts(); cleanupErr != nil {
+			logLine("server stop telegram hosts cleanup failed: %v", cleanupErr)
+		}
 		os.Exit(1)
 	}
 }

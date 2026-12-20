@@ -26,6 +26,9 @@ const (
 	runKey        = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 	runValue      = "obhodfot"
 	coreTask      = "obhodfot-core"
+
+	hostsBlockBegin = "# >>> obhodfot telegram >>>"
+	hostsBlockEnd   = "# <<< obhodfot telegram <<<"
 )
 
 const (
@@ -89,6 +92,7 @@ func main() {
 	if !opts.noSystem {
 		killProcesses()
 		restoreDNS(filepath.Join(dir, "settings.json"))
+		removeTelegramHosts()
 		removeShortcuts()
 		removeAutostart()
 		removeDefenderExclusion(dir)
@@ -514,6 +518,85 @@ func removeCache() {
 		if err := removeDirWithRetries(dir); err != nil {
 			logf("cache remove failed: %v", err)
 		}
+	}
+}
+
+func defaultHostsPath() string {
+	root := strings.TrimSpace(os.Getenv("SystemRoot"))
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32", "drivers", "etc", "hosts")
+}
+
+func hostsLineIsMarker(line, marker string) bool {
+	return strings.TrimSpace(strings.TrimSuffix(line, "\r")) == marker
+}
+
+// stripTelegramHostsBlock удаляет только управляемый блок obhodfot из hosts,
+// сохраняя остальные записи пользователя.
+func stripTelegramHostsBlock(data []byte) ([]byte, bool) {
+	lines := strings.Split(string(data), "\n")
+	begin, end := -1, -1
+	for index, line := range lines {
+		if begin < 0 {
+			if hostsLineIsMarker(line, hostsBlockBegin) {
+				begin = index
+			}
+			continue
+		}
+		if hostsLineIsMarker(line, hostsBlockEnd) {
+			end = index
+			break
+		}
+	}
+	if begin < 0 {
+		return data, false
+	}
+	if end < 0 {
+		end = len(lines) - 1
+		// Не съедаем завершающий перевод строки файла, если маркер конца
+		// потерян: пустая строка в конце не является частью блока.
+		if end >= 0 && lines[end] == "" {
+			end--
+		}
+	}
+	remaining := make([]string, 0, len(lines)-(end-begin+1))
+	remaining = append(remaining, lines[:begin]...)
+	remaining = append(remaining, lines[end+1:]...)
+	return []byte(strings.Join(remaining, "\n")), true
+}
+
+// removeTelegramHostsBlock убирает управляемый блок Telegram из hosts и
+// сообщает, изменился ли файл. Используется в тестах с временным путём.
+func removeTelegramHostsBlock(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	next, changed := stripTelegramHostsBlock(data)
+	if !changed {
+		return false, nil
+	}
+	if err := os.WriteFile(path, next, 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func removeTelegramHosts() {
+	path := defaultHostsPath()
+	changed, err := removeTelegramHostsBlock(path)
+	if err != nil {
+		logf("telegram hosts cleanup failed: %v", err)
+		return
+	}
+	if changed {
+		runHidden("ipconfig.exe", "/flushdns")
+		logf("telegram hosts cleanup: removed managed block from %s", path)
 	}
 }
 
