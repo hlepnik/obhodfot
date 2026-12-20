@@ -225,7 +225,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     for (final endpoint in <String>[kApiLatest]) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 8)
-        ..userAgent = 'obhodfot-setup/1.5'
+        ..userAgent = 'obhodfot-setup/1.6'
         ..findProxy = ((_) => 'DIRECT');
       try {
         final request = await client
@@ -270,7 +270,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
   Future<Map<String, dynamic>?> _fetchReleaseHtml() async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
-      ..userAgent = 'obhodfot-setup/1.5'
+      ..userAgent = 'obhodfot-setup/1.6'
       ..findProxy = ((_) => 'DIRECT');
     try {
       final request = await client
@@ -996,7 +996,7 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'obhodfot-setup/1.5'
+      ..userAgent = 'obhodfot-setup/1.6'
       ..autoUncompress = false
       // Не зависим от системного прокси/VPN: прямое подключение, а при
       // недоступности сработают зеркала из kGitHubMirrors.
@@ -1522,7 +1522,7 @@ Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList '/c', ('ping
         displayVersion = displayVersion.substring(1);
       }
       if (!RegExp(r'^\d').hasMatch(displayVersion)) {
-        displayVersion = '1.5.0';
+        displayVersion = '1.6.0';
       }
 
       final script =
@@ -1769,26 +1769,27 @@ try {
       final dir = Directory(p.join(base, 'obhodfot'));
       final file = File(p.join(dir.path, 'ui.json'));
       final code = installerLanguage == InstallerLanguage.ru ? 'ru' : 'en';
-      var confirmed = false;
+      var data = <String, dynamic>{};
       if (await file.exists()) {
         try {
           final decoded = jsonDecode(await file.readAsString());
-          if (decoded is Map && decoded['language'] == code) {
-            confirmed = decoded['language_confirmed'] == true;
+          if (decoded is Map) {
+            data = Map<String, dynamic>.from(decoded);
           }
         } catch (_) {}
       }
+      // Сохраняем остальные поля (например, warning_accepted), чтобы
+      // установщик не сбрасывал принятые в приложении флаги.
+      data['language'] = code;
+      data['language_confirmed'] = true;
       await dir.create(recursive: true);
       final temp = File('${file.path}.tmp');
-      await temp.writeAsString(
-        jsonEncode({'language': code, 'language_confirmed': confirmed}),
-        flush: true,
-      );
+      await temp.writeAsString(jsonEncode(data), flush: true);
       if (await file.exists()) {
         await file.delete();
       }
       await temp.rename(file.path);
-      log('ui language saved: $code confirmed=$confirmed');
+      log('ui language saved: $code');
     } catch (e) {
       log('ui language save failed: $e');
     }

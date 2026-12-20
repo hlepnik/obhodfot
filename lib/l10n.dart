@@ -6,10 +6,9 @@ import 'package:flutter/foundation.dart';
 // ---------------------------------------------------------------------------
 // Локализация основного приложения.
 //
-// Язык по умолчанию — английский. При каждом запуске приложение просит
-// подтвердить язык (выбранный ранее уже подставлен); позже язык можно сменить
-// в настройках. Выбор хранится в %LOCALAPPDATA%\obhodfot\ui.json (тот же файл
-// использует установщик).
+// Язык по умолчанию — английский. Язык выбирается один раз (при первом
+// запуске или в установщике) и сохраняется; позже его можно сменить в
+// настройках. Выбор хранится в %LOCALAPPDATA%\obhodfot\ui.json.
 // ---------------------------------------------------------------------------
 
 enum AppLanguage { en, ru }
@@ -19,6 +18,9 @@ final ValueNotifier<AppLanguage> appLanguage = ValueNotifier<AppLanguage>(
 );
 
 bool languageConfirmed = false;
+
+/// Принято ли стартовое предупреждение (показывается один раз).
+bool warningAccepted = false;
 
 String t(String ru, String en) => appLanguage.value == AppLanguage.ru ? ru : en;
 
@@ -60,6 +62,7 @@ Future<void> loadUiPrefs() async {
       appLanguage.value = AppLanguage.en;
     }
     languageConfirmed = decoded['language_confirmed'] == true;
+    warningAccepted = decoded['warning_accepted'] == true;
   } catch (_) {
     // Повреждённый ui.json — используем значения по умолчанию.
   }
@@ -77,6 +80,7 @@ Future<void> saveUiPrefs() async {
       jsonEncode(<String, dynamic>{
         'language': appLanguageCode,
         'language_confirmed': languageConfirmed,
+        'warning_accepted': warningAccepted,
       }),
       flush: true,
     );
@@ -99,5 +103,13 @@ Future<void> setAppLanguage(AppLanguage language) async {
 Future<void> confirmAppLanguage(AppLanguage language) async {
   appLanguage.value = language;
   languageConfirmed = true;
+  await saveUiPrefs();
+}
+
+/// Первый запуск: сохраняем выбранный язык и подтверждение предупреждения.
+Future<void> completeFirstRun(AppLanguage language) async {
+  appLanguage.value = language;
+  languageConfirmed = true;
+  warningAccepted = true;
   await saveUiPrefs();
 }

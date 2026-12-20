@@ -36,8 +36,32 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
-const String _appVersion = '1.5.0';
+const String _appVersion = '1.6.0';
 const String _appRepo = 'hlepnik/obhodfot';
+const String _licenseUrl =
+    'https://github.com/hlepnik/obhodfot/blob/main/LICENSE';
+
+const String _mitLicenseText = '''MIT License
+
+Copyright (c) 2026 hlepnik
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.''';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -995,6 +1019,11 @@ class _HomeScreenState extends State<_HomeScreen>
     if (!mounted) {
       return;
     }
+    // Язык и предупреждение показываем только один раз: после подтверждения
+    // выбор сохраняется в ui.json и больше не спрашивается.
+    if (languageConfirmed && warningAccepted) {
+      return;
+    }
     unawaited(_showLanguageConfirmDialog());
   }
 
@@ -1008,8 +1037,10 @@ class _HomeScreenState extends State<_HomeScreen>
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
-        builder: (_) =>
-            const PopScope(canPop: false, child: _LanguageConfirmDialog()),
+        builder: (_) => PopScope(
+          canPop: false,
+          child: _FirstRunDialog(askLanguage: !languageConfirmed),
+        ),
       );
     } finally {
       _languageDialogOpen = false;
@@ -1900,10 +1931,14 @@ class _HomeScreenState extends State<_HomeScreen>
 
   Future<void> _hideToTray() async {
     try {
-      await windowManager.setSkipTaskbar(true);
-      await windowManager.hide();
+      await windowManager
+          .setSkipTaskbar(true)
+          .timeout(const Duration(seconds: 2));
+      await windowManager.hide().timeout(const Duration(seconds: 2));
     } catch (_) {
-      // ignore
+      // Если свернуть в трей не удалось — закрываем приложение, чтобы
+      // крестик всегда срабатывал.
+      await _exitApp();
     }
   }
 
@@ -1917,20 +1952,43 @@ class _HomeScreenState extends State<_HomeScreen>
     unawaited(tray.trayManager.popUpContextMenu());
   }
 
+  Future<void> _forceDestroyWindow() async {
+    try {
+      await windowManager.destroy().timeout(const Duration(seconds: 2));
+    } catch (_) {
+      // Окно могло уже закрыться или плагин завис — выходим принудительно.
+    }
+    // Если destroy() не завершил процесс, выходим жёстко, чтобы крестик
+    // работал даже при зависшем core.exe или плагине окна.
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    exit(0);
+  }
+
   Future<void> _exitApp() async {
     if (_exiting) {
+      await _forceDestroyWindow();
       return;
     }
     _exiting = true;
-    unawaited(_api.autotestCancel());
-    await _shutdownBackend();
+    // Страховка: даже если что-то ниже зависнет, приложение закроется.
+    Timer(const Duration(seconds: 6), () => exit(0));
     try {
-      await tray.trayManager.destroy();
+      await _api.autotestCancel().timeout(const Duration(seconds: 1));
+    } catch (_) {
+      // ignore
+    }
+    try {
+      await _shutdownBackend().timeout(const Duration(seconds: 3));
+    } catch (_) {
+      // core.exe мог не отвечать — всё равно закрываемся.
+    }
+    try {
+      await tray.trayManager.destroy().timeout(const Duration(seconds: 1));
     } catch (_) {
       // ignore
     }
     _trayReady = false;
-    await windowManager.destroy();
+    await _forceDestroyWindow();
   }
 
   Future<bool> _startProfile(String file) async {
@@ -2794,6 +2852,10 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }
 
   Future<void> _handleCloseButton() async {
+    if (_exiting) {
+      await _forceDestroyWindow();
+      return;
+    }
     if (_minimizeToTray && _trayReady) {
       await _hideToTray();
       return;
@@ -5469,7 +5531,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
           ? t('права администратора', 'administrator')
           : t('без прав администратора', 'not administrator'),
       engineRunning
-          ? t('движок работает', 'engine running')
+          ? t('процесс движка запущен', 'engine process running')
           : (engineFound
                 ? t('движок не запущен', 'engine stopped')
                 : t('движок не найден', 'engine missing')),
@@ -5758,7 +5820,28 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                     letterSpacing: 1.6,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
+                SpringButton(
+                  label: t('Лицензия приложения', 'Application license'),
+                  iconBuilder: (color) =>
+                      AppSvgIcon('shield_check', size: 17, color: color),
+                  iconGap: 8,
+                  height: 48,
+                  radius: 14,
+                  hoverRadius: 18,
+                  background: _white,
+                  hoverBackground: const Color(0xFFEDEDED),
+                  borderColor: _white,
+                  hoverBorderColor: _white,
+                  onTap: () => unawaited(_showLicenseDialog(context)),
+                  textStyle: const TextStyle(
+                    color: _bg,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+                const SizedBox(height: 12),
                 SizedBox(
                   height: 50,
                   child: Row(
@@ -5984,6 +6067,137 @@ class _SettingsDialogState extends State<_SettingsDialog> {
   }
 }
 
+Future<void> _openExternalUrl(String url) async {
+  try {
+    await Process.run('cmd', <String>['/c', 'start', '', url]);
+  } catch (_) {
+    // Ссылка не открылась — молча игнорируем.
+  }
+}
+
+Future<void> _showLicenseDialog(BuildContext context) {
+  return showDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    builder: (_) => const _LicenseDialog(),
+  );
+}
+
+class _LicenseDialog extends StatelessWidget {
+  const _LicenseDialog();
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog(
+      backgroundColor: _bg,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.all(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: const BorderSide(color: _line),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460, maxHeight: 540),
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                t('ЛИЦЕНЗИЯ ПРИЛОЖЕНИЯ', 'APPLICATION LICENSE'),
+                style: const TextStyle(
+                  color: _muted,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.6,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'MIT License',
+                style: TextStyle(
+                  color: _white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                t(
+                  'Copyright (c) 2026 hlepnik • бесплатное ПО с открытым кодом',
+                  'Copyright (c) 2026 hlepnik • free and open-source software',
+                ),
+                style: const TextStyle(color: _muted, fontSize: 11),
+              ),
+              const SizedBox(height: 12),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: _card,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: _line),
+                  ),
+                  child: const SingleChildScrollView(
+                    child: SelectableText(
+                      _mitLicenseText,
+                      style: TextStyle(
+                        color: Color(0xFFBDBDBD),
+                        fontSize: 10.5,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: SpringButton(
+                      label: t('Открыть на GitHub', 'Open on GitHub'),
+                      height: 42,
+                      radius: 12,
+                      hoverRadius: 16,
+                      background: Colors.transparent,
+                      hoverBackground: const Color(0xFF1C1C1C),
+                      borderColor: _lineHover,
+                      hoverBorderColor: _lineHover,
+                      onTap: () => unawaited(_openExternalUrl(_licenseUrl)),
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      hoverTextColor: _white,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SpringButton(
+                      label: t('Закрыть', 'Close'),
+                      height: 42,
+                      radius: 12,
+                      hoverRadius: 16,
+                      onTap: () => Navigator.of(context).pop(),
+                      textStyle: const TextStyle(
+                        color: _white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _LanguageSwitch extends StatelessWidget {
   const _LanguageSwitch({required this.language, required this.onChanged});
 
@@ -6063,25 +6277,54 @@ class _LanguageOption extends StatelessWidget {
   }
 }
 
-class _LanguageConfirmDialog extends StatefulWidget {
-  const _LanguageConfirmDialog();
+class _FirstRunDialog extends StatefulWidget {
+  const _FirstRunDialog({required this.askLanguage});
+
+  final bool askLanguage;
 
   @override
-  State<_LanguageConfirmDialog> createState() => _LanguageConfirmDialogState();
+  State<_FirstRunDialog> createState() => _FirstRunDialogState();
 }
 
-class _LanguageConfirmDialogState extends State<_LanguageConfirmDialog> {
+class _FirstRunDialogState extends State<_FirstRunDialog> {
+  static const int _unlockSeconds = 5;
+
   AppLanguage _selected = appLanguage.value;
+  Timer? _timer;
+  int _secondsLeft = _unlockSeconds;
   bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_secondsLeft <= 1) {
+        timer.cancel();
+        setState(() => _secondsLeft = 0);
+      } else {
+        setState(() => _secondsLeft -= 1);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
 
   String _l(String ru, String en) => _selected == AppLanguage.ru ? ru : en;
 
-  Future<void> _confirm() async {
-    if (_saving) {
+  Future<void> _accept() async {
+    if (_saving || _secondsLeft > 0) {
       return;
     }
     setState(() => _saving = true);
-    await confirmAppLanguage(_selected);
+    await completeFirstRun(_selected);
     if (mounted) {
       Navigator.of(context).pop();
     }
@@ -6089,6 +6332,7 @@ class _LanguageConfirmDialogState extends State<_LanguageConfirmDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final locked = _secondsLeft > 0;
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -6105,19 +6349,43 @@ class _LanguageConfirmDialogState extends State<_LanguageConfirmDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.warning_amber_rounded,
+                    color: Color(0xFFEAB308),
+                    size: 20,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _l('Предупреждение безопасности', 'Security notice'),
+                      style: const TextStyle(
+                        color: _white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
               Text(
-                _l('Подтвердите язык', 'Confirm language'),
+                _l(
+                  'obhodfot — абсолютно бесплатное приложение. Автор: hlepnik.',
+                  'obhodfot is completely free. Author: hlepnik.',
+                ),
                 style: const TextStyle(
-                  color: _white,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
+                  color: Color(0xFFBDBDBD),
+                  fontSize: 11.5,
+                  height: 1.4,
                 ),
               ),
               const SizedBox(height: 8),
               Text(
                 _l(
-                  'Выберите язык интерфейса. Его можно изменить позже в настройках.',
-                  'Choose the interface language. You can change it later in Settings.',
+                  'Приложение находится на стадии разработки, поэтому некоторые сервисы могут не работать.',
+                  'The app is in development, so some services may not work.',
                 ),
                 style: const TextStyle(
                   color: _muted,
@@ -6125,29 +6393,54 @@ class _LanguageConfirmDialogState extends State<_LanguageConfirmDialog> {
                   height: 1.4,
                 ),
               ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: _OverviewFilterButton(
-                      label: 'English',
-                      selected: _selected == AppLanguage.en,
-                      onTap: () => setState(() => _selected = AppLanguage.en),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _OverviewFilterButton(
-                      label: 'Русский',
-                      selected: _selected == AppLanguage.ru,
-                      onTap: () => setState(() => _selected = AppLanguage.ru),
-                    ),
-                  ),
-                ],
+              const SizedBox(height: 8),
+              Text(
+                _l(
+                  'Я не даю никаких гарантий и не несу ответственности за использование приложения — пользуйтесь на свой страх и риск.',
+                  'I provide no warranties and accept no liability for the use of the app — use it at your own risk.',
+                ),
+                style: const TextStyle(
+                  color: _muted,
+                  fontSize: 11.5,
+                  height: 1.4,
+                ),
               ),
+              if (widget.askLanguage) ...[
+                const SizedBox(height: 14),
+                Text(
+                  _l('Язык интерфейса', 'Interface language'),
+                  style: const TextStyle(
+                    color: _muted,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _OverviewFilterButton(
+                        label: 'English',
+                        selected: _selected == AppLanguage.en,
+                        onTap: () => setState(() => _selected = AppLanguage.en),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _OverviewFilterButton(
+                        label: 'Русский',
+                        selected: _selected == AppLanguage.ru,
+                        onTap: () => setState(() => _selected = AppLanguage.ru),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
               const SizedBox(height: 16),
               SpringButton(
-                label: _l('Продолжить', 'Continue'),
+                label: locked
+                    ? _l('Окей ($_secondsLeft)', 'OK ($_secondsLeft)')
+                    : _l('Окей', 'OK'),
                 height: 44,
                 radius: 14,
                 hoverRadius: 18,
@@ -6155,7 +6448,7 @@ class _LanguageConfirmDialogState extends State<_LanguageConfirmDialog> {
                 hoverBackground: const Color(0xFFEDEDED),
                 borderColor: _white,
                 hoverBorderColor: _white,
-                onTap: _saving ? null : () => unawaited(_confirm()),
+                onTap: (locked || _saving) ? null : () => unawaited(_accept()),
                 textStyle: const TextStyle(
                   color: _bg,
                   fontSize: 12,
