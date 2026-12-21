@@ -288,8 +288,13 @@ jobs:
             if (-not (Test-Path -LiteralPath $asset)) { throw "Missing asset: $asset" }
           }
 
-          $existing = gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          # gh release view возвращает 1, если релиза ещё нет: не даём
+          # ErrorActionPreference прервать шаг раньше проверки кода возврата.
+          $ErrorActionPreference = 'Continue'
+          $null = gh release view $tag 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($releaseExists) {
             Write-Host "Release $tag already exists - uploading assets"
             gh release upload $tag @assets --clobber
           } else {
