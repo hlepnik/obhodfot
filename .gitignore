@@ -21,6 +21,12 @@ app.*.map.json
 release/
 dist/
 
+# Движок winws2 и его библиотеки нужны для сборки релизных архивов в CI.
+!troll_obhodfot/bin/winws2.exe
+!troll_obhodfot/bin/cygwin1.dll
+!troll_obhodfot/bin/WinDivert.dll
+!troll_obhodfot/bin/WinDivert64.sys
+
 # === Old zapret bundle ===
 zapret-discord-youtube-2.0.0*
 
