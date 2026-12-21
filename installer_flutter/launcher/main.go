@@ -60,6 +60,25 @@ func messageBox(text, title string, flags uintptr) {
 	)
 }
 
+func isSilentArgs(args []string) bool {
+	for _, arg := range args {
+		switch strings.ToLower(strings.TrimSpace(arg)) {
+		case "--silent", "/s", "/silent":
+			return true
+		}
+	}
+	return false
+}
+
+// fail сообщает об ошибке лаунчера и возвращает код 1. В тихом режиме
+// (--silent / /S) окно с сообщением не показывается.
+func fail(silent bool, text string) int {
+	if !silent {
+		messageBox(text, "obhodfot setup", 0x10)
+	}
+	return 1
+}
+
 func main() {
 	keepTemp := false
 	for _, arg := range os.Args[1:] {
@@ -67,60 +86,56 @@ func main() {
 			keepTemp = true
 		}
 	}
+	silent := isSilentArgs(os.Args[1:])
 
 	dest, err := os.MkdirTemp("", tempPrefix)
 	if err != nil {
-		messageBox(
-			msg("Не удалось создать временную папку: ", "Could not create a temporary folder: ")+err.Error(),
-			"obhodfot setup",
-			0x10,
-		)
-		return
+		os.Exit(fail(silent,
+			msg("Не удалось создать временную папку: ", "Could not create a temporary folder: ")+err.Error()))
 	}
 
 	if err := extractZip(payload, dest); err != nil {
-		messageBox(
-			msg("Не удалось распаковать установщик: ", "Could not extract the installer: ")+err.Error(),
-			"obhodfot setup",
-			0x10,
-		)
 		if !keepTemp {
 			_ = os.RemoveAll(dest)
 		}
-		return
+		os.Exit(fail(silent,
+			msg("Не удалось распаковать установщик: ", "Could not extract the installer: ")+err.Error()))
 	}
 
 	exe := filepath.Join(dest, appExeName)
 	if _, err := os.Stat(exe); err != nil {
-		messageBox(
-			msg("В пакете установщика нет ", "The installer package does not contain ")+appExeName,
-			"obhodfot setup",
-			0x10,
-		)
 		if !keepTemp {
 			_ = os.RemoveAll(dest)
 		}
-		return
+		os.Exit(fail(silent,
+			msg("В пакете установщика нет ", "The installer package does not contain ")+appExeName))
 	}
 
 	cmd := exec.Command(exe, os.Args[1:]...)
 	cmd.Dir = dest
 	if err := cmd.Start(); err != nil {
-		messageBox(
-			msg("Не удалось запустить установщик: ", "Could not start the installer: ")+err.Error(),
-			"obhodfot setup",
-			0x10,
-		)
 		if !keepTemp {
 			_ = os.RemoveAll(dest)
 		}
-		return
+		os.Exit(fail(silent,
+			msg("Не удалось запустить установщик: ", "Could not start the installer: ")+err.Error()))
 	}
 
-	_ = cmd.Wait()
+	exitCode := 0
+	if err := cmd.Wait(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
 
 	if !keepTemp {
 		removeWithRetries(dest)
+	}
+	// Пробрасываем код возврата: важен для тихой установки (--silent).
+	if exitCode != 0 {
+		os.Exit(exitCode)
 	}
 }
 

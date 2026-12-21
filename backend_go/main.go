@@ -40,7 +40,7 @@ const (
 	defaultListenAddress = "127.0.0.1:17890"
 
 	engineDirName = "troll_obhodfot"
-	coreVersion   = "1.6.0"
+	coreVersion   = "1.7.0"
 
 	winwsImage    = "winws2.exe"
 	legacyImage   = "winws.exe"
@@ -104,9 +104,18 @@ var (
 	opMu sync.Mutex
 
 	// mu защищает активный профиль и ссылку на cmd.
-	mu            sync.Mutex
-	activeProfile string
-	engineCmd     *exec.Cmd
+	mu             sync.Mutex
+	activeProfile  string
+	desiredProfile string
+	engineCmd      *exec.Cmd
+
+	// watchdogMu защищает статистику автоматического перезапуска winws2.exe.
+	watchdogMu          sync.Mutex
+	watchdogNextTry     time.Time
+	watchdogAttempts    int
+	watchdogRestarts    int
+	watchdogLastRestart time.Time
+	watchdogLastReason  string
 
 	logMu sync.Mutex
 
@@ -257,12 +266,42 @@ func fileExists(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-func cacheDir() string {
-	base, err := os.UserCacheDir()
-	if err != nil || strings.TrimSpace(base) == "" {
-		base = os.TempDir()
+const (
+	portableMarker      = "portable.flag"
+	portableDataDirName = "userdata"
+)
+
+// portableCacheDirFor проверяет маркер portable.flag рядом с exe и
+// возвращает папку userdata для портативного режима.
+func portableCacheDirFor(exePath string) (string, bool) {
+	if strings.TrimSpace(exePath) == "" {
+		return "", false
 	}
-	dir := filepath.Join(base, "obhodfot")
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+		exePath = resolved
+	}
+	base := filepath.Dir(exePath)
+	info, err := os.Stat(filepath.Join(base, portableMarker))
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	return filepath.Join(base, portableDataDirName), true
+}
+
+func cacheDir() string {
+	dir := ""
+	if exe, err := os.Executable(); err == nil {
+		if portable, ok := portableCacheDirFor(exe); ok {
+			dir = portable
+		}
+	}
+	if dir == "" {
+		base, err := os.UserCacheDir()
+		if err != nil || strings.TrimSpace(base) == "" {
+			base = os.TempDir()
+		}
+		dir = filepath.Join(base, "obhodfot")
+	}
 	_ = os.MkdirAll(dir, 0o755)
 	return dir
 }
@@ -2805,6 +2844,9 @@ func killEngineLocked() bool {
 	mu.Lock()
 	cmd := engineCmd
 	engineCmd = nil
+	activeProfile = ""
+	// Осознанная остановка: watchdog не должен поднимать профиль заново.
+	desiredProfile = ""
 	mu.Unlock()
 
 	killImage(winwsImage)
@@ -2946,6 +2988,7 @@ func startProfileLocked(name string) (int, error) {
 	}
 	mu.Lock()
 	activeProfile = name
+	desiredProfile = name
 	mu.Unlock()
 	invalidateEngineCheck()
 	saveState(name)
@@ -3599,12 +3642,15 @@ func buildCustomProfile(request customProfileRequest) (string, string, []string,
 // ---------------------------------------------------------------------------
 
 var defaultCheckURLs = []string{
-	"https://www.youtube.com",
-	"https://discord.com",
-	"https://rust.facepunch.com",
-	"https://www.fortnite.com",
-	"https://chat.deepseek.com",
-	"https://chatgpt.com",
+	"https://www.youtube.com/generate_204",
+	"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+	"https://www.youtube.com/",
+	"https://discord.com/",
+	"https://discord.com/api/v9/gateway",
+	"https://cdn.discordapp.com/embed/avatars/0.png",
+	"https://telegram.org/",
+	"https://web.telegram.org/k/",
+	"https://t.me/telegram",
 }
 
 type serviceCheckResult struct {
@@ -3845,11 +3891,14 @@ type deleteRequest struct {
 }
 
 type statusResponse struct {
-	Running       bool   `json:"running"`
-	ActiveProfile string `json:"active_profile"`
-	IsAdmin       bool   `json:"is_admin"`
-	EngineFound   bool   `json:"engine_found"`
-	Autotest      bool   `json:"autotest"`
+	Running             bool   `json:"running"`
+	ActiveProfile       string `json:"active_profile"`
+	IsAdmin             bool   `json:"is_admin"`
+	EngineFound         bool   `json:"engine_found"`
+	Autotest            bool   `json:"autotest"`
+	WatchdogRestarts    int    `json:"watchdog_restarts"`
+	WatchdogLastRestart string `json:"watchdog_last_restart,omitempty"`
+	WatchdogLastReason  string `json:"watchdog_last_reason,omitempty"`
 }
 
 type okResponse struct {
@@ -3914,12 +3963,16 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		profile = auto.Current
 	}
 
+	restarts, lastRestart, lastReason := watchdogStatus()
 	writeJSON(w, http.StatusOK, statusResponse{
-		Running:       running,
-		ActiveProfile: profile,
-		IsAdmin:       isAdmin(),
-		EngineFound:   engineFound(),
-		Autotest:      autotestRunning(),
+		Running:             running,
+		ActiveProfile:       profile,
+		IsAdmin:             isAdmin(),
+		EngineFound:         engineFound(),
+		Autotest:            autotestRunning(),
+		WatchdogRestarts:    restarts,
+		WatchdogLastRestart: lastRestart,
+		WatchdogLastReason:  lastReason,
 	})
 }
 
@@ -5905,6 +5958,113 @@ func watchNetworkChanges() {
 	}
 }
 
+func watchdogStatus() (int, string, string) {
+	watchdogMu.Lock()
+	defer watchdogMu.Unlock()
+	last := ""
+	if !watchdogLastRestart.IsZero() {
+		last = watchdogLastRestart.Format(time.RFC3339)
+	}
+	return watchdogRestarts, last, watchdogLastReason
+}
+
+// watchdogTick проверяет, что winws2.exe всё ещё жив и обслуживает активный
+// профиль. Если процесс упал (или родительский cmd завершился, а winws2
+// остался висеть), профиль автоматически перезапускается.
+func watchdogTick() {
+	if autotestRunning() || !isAdmin() || !engineFound() {
+		return
+	}
+	if !opMu.TryLock() {
+		return
+	}
+	defer opMu.Unlock()
+	if autotestRunning() {
+		return
+	}
+
+	mu.Lock()
+	desired := desiredProfile
+	active := activeProfile
+	mu.Unlock()
+	if desired == "" {
+		return
+	}
+
+	running := isEngineRunningNow()
+	// Если winws2.exe жив и числится за нужным профилем — всё в порядке.
+	// После перезапуска core.exe engineCmd может быть nil, хотя движок,
+	// запущенный прошлым экземпляром, продолжает работать: не трогаем его.
+	if running && active == desired {
+		watchdogMu.Lock()
+		if !watchdogNextTry.IsZero() {
+			watchdogAttempts = 0
+			watchdogNextTry = time.Time{}
+		}
+		watchdogMu.Unlock()
+		return
+	}
+
+	watchdogMu.Lock()
+	waitUntil := watchdogNextTry
+	watchdogMu.Unlock()
+	if !waitUntil.IsZero() && time.Now().Before(waitUntil) {
+		return
+	}
+
+	name, err := validateProfileName(desired)
+	if err != nil || !fileExists(filepath.Join(profilesDir, name)) {
+		logLine("watchdog: profile %q is no longer available", desired)
+		mu.Lock()
+		if desiredProfile == desired {
+			desiredProfile = ""
+		}
+		mu.Unlock()
+		return
+	}
+
+	reason := "engine process exited"
+	if running && active == "" {
+		reason = "engine hangs / parent process exited"
+	}
+	logLine("watchdog: %s (%s), restarting %s", winwsImage, reason, name)
+	if _, err := startProfileLocked(name); err != nil {
+		logLine("watchdog: restart failed: %v", err)
+		// startProfileLocked при ошибке мог очистить desiredProfile —
+		// сохраняем намерение и повторим с нарастающей паузой.
+		mu.Lock()
+		desiredProfile = name
+		mu.Unlock()
+		watchdogMu.Lock()
+		watchdogAttempts++
+		delay := time.Duration(watchdogAttempts) * 10 * time.Second
+		if delay > time.Minute {
+			delay = time.Minute
+		}
+		watchdogNextTry = time.Now().Add(delay)
+		watchdogMu.Unlock()
+		return
+	}
+
+	watchdogMu.Lock()
+	watchdogRestarts++
+	watchdogLastRestart = time.Now()
+	watchdogLastReason = reason
+	watchdogAttempts = 0
+	watchdogNextTry = time.Time{}
+	watchdogMu.Unlock()
+	logLine("watchdog: %s (%s) restarted", name, reason)
+}
+
+// watchEngine — фоновая проверка живости winws2.exe.
+func watchEngine() {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		watchdogTick()
+	}
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -6009,6 +6169,10 @@ func main() {
 	if activeProfile != "" && !isEngineRunning() {
 		activeProfile = ""
 		clearState()
+	} else if activeProfile != "" {
+		mu.Lock()
+		desiredProfile = activeProfile
+		mu.Unlock()
 	}
 
 	// Автозапуск с Windows: если включён, чиним/обновляем запись в реестре
@@ -6090,6 +6254,9 @@ func main() {
 
 	// Авто-перезапуск обхода после смены сети или выхода из сна.
 	go watchNetworkChanges()
+
+	// Watchdog: перезапуск упавшего/зависшего winws2.exe.
+	go watchEngine()
 
 	signalChannel := make(chan os.Signal, 1)
 	signal.Notify(signalChannel, os.Interrupt, syscall.SIGTERM)

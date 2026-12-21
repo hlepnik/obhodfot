@@ -13,21 +13,78 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:tray_manager/legacy.dart' as tray;
 import 'package:window_manager/window_manager.dart';
 
+import 'app_paths.dart';
 import 'l10n.dart';
 
 // ---------------------------------------------------------------------------
 // Палитра
 // ---------------------------------------------------------------------------
-const Color _bg = Color(0xFF0D0D0D);
-const Color _card = Color(0xFF161616);
-const Color _line = Color(0xFF262626);
-const Color _lineHover = Color(0xFF3D3D3D);
-const Color _white = Color(0xFFFFFFFF);
-const Color _muted = Color(0xFF888888);
-const Color _mutedDim = Color(0xFF5C5C5C);
-const Color _statusGrey = Color(0xFF777777);
-const Color _track = Color(0xFF1E1E1E);
-const Color _ghost = Color(0xFF666666);
+bool get _lightTheme => appTheme.value == AppTheme.light;
+
+// Семантическая палитра: значения зависят от выбранной темы.
+// Виджеты читают эти геттеры при каждой перерисовке.
+Color get _bg =>
+    _lightTheme ? const Color(0xFFF4F4F6) : const Color(0xFF0D0D0D);
+Color get _card =>
+    _lightTheme ? const Color(0xFFFFFFFF) : const Color(0xFF161616);
+Color get _line =>
+    _lightTheme ? const Color(0xFFDEDEE3) : const Color(0xFF262626);
+Color get _lineHover =>
+    _lightTheme ? const Color(0xFFBDBDC7) : const Color(0xFF3D3D3D);
+Color get _white =>
+    _lightTheme ? const Color(0xFF111111) : const Color(0xFFFFFFFF);
+Color get _muted =>
+    _lightTheme ? const Color(0xFF5F6368) : const Color(0xFF888888);
+Color get _mutedDim =>
+    _lightTheme ? const Color(0xFF8A8F98) : const Color(0xFF5C5C5C);
+Color get _statusGrey =>
+    _lightTheme ? const Color(0xFF6B7280) : const Color(0xFF777777);
+Color get _track =>
+    _lightTheme ? const Color(0xFFE5E5EA) : const Color(0xFF1E1E1E);
+Color get _ghost =>
+    _lightTheme ? const Color(0xFF9CA3AF) : const Color(0xFF666666);
+Color get _hoverBg =>
+    _lightTheme ? const Color(0xFFE8E8ED) : const Color(0xFF1C1C1C);
+Color get _hoverBgStrong =>
+    _lightTheme ? const Color(0xFFE1E1E7) : const Color(0xFF1F1F1F);
+Color get _primaryHover =>
+    _lightTheme ? const Color(0xFF333333) : const Color(0xFFEDEDED);
+Color get _textBody =>
+    _lightTheme ? const Color(0xFF1F2937) : const Color(0xFFEDEDED);
+Color get _textSoft =>
+    _lightTheme ? const Color(0xFF374151) : const Color(0xFFBDBDBD);
+Color get _success =>
+    _lightTheme ? const Color(0xFF15803D) : const Color(0xFF22C55E);
+Color get _successBg =>
+    _lightTheme ? const Color(0x2616A34A) : const Color(0x2622C55E);
+Color get _successSoft =>
+    _lightTheme ? const Color(0xFF166534) : const Color(0xFF9AC7A0);
+Color get _warning =>
+    _lightTheme ? const Color(0xFFB45309) : const Color(0xFFEAB308);
+Color get _warningBg =>
+    _lightTheme ? const Color(0x26D97706) : const Color(0x26EAB308);
+Color get _danger =>
+    _lightTheme ? const Color(0xFFDC2626) : const Color(0xFFEF4444);
+Color get _dangerBg =>
+    _lightTheme ? const Color(0x26DC2626) : const Color(0x26EF4444);
+Color get _dangerSoft =>
+    _lightTheme ? const Color(0xFFB91C1C) : const Color(0xFFFF7A7A);
+Color get _dangerBgSolid =>
+    _lightTheme ? const Color(0xFFFEE2E2) : const Color(0xFF3A2020);
+Color get _info =>
+    _lightTheme ? const Color(0xFF2563EB) : const Color(0xFF60A5FA);
+Color get _iconMuted =>
+    _lightTheme ? const Color(0xFF6B7280) : const Color(0xFF8A8A8A);
+Color get _frameBorder =>
+    _lightTheme ? const Color(0x22000000) : const Color(0x1FFFFFFF);
+Color get _selectionColor =>
+    _lightTheme ? const Color(0x33111111) : const Color(0x33FFFFFF);
+Color get _barrierColor =>
+    _lightTheme ? const Color(0x66000000) : const Color(0xAA000000);
+Color get _barLineBright =>
+    _lightTheme ? const Color(0x2E000000) : const Color(0x2EFFFFFF);
+Color get _barLineDim =>
+    _lightTheme ? const Color(0x0F000000) : const Color(0x0FFFFFFF);
 
 const String _githubMark =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
@@ -36,7 +93,7 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
-const String _appVersion = '1.6.0';
+const String _appVersion = '1.7.0';
 const String _appRepo = 'hlepnik/obhodfot';
 const String _licenseUrl =
     'https://github.com/hlepnik/obhodfot/blob/main/LICENSE';
@@ -63,8 +120,146 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.''';
 
+const List<int> _singleInstancePorts = <int>[17891, 17892, 17893, 17894, 17895];
+ServerSocket? _singleInstanceServer;
+Future<void> Function()? _singleInstanceShow;
+bool _pendingShowRequest = false;
+
+String _encodePowerShellCommand(String script) {
+  final bytes = <int>[];
+  for (final unit in script.codeUnits) {
+    bytes.add(unit & 0xff);
+    bytes.add((unit >> 8) & 0xff);
+  }
+  return base64Encode(bytes);
+}
+
+/// Показывает системное уведомление в области уведомлений Windows.
+/// Использует NotifyIcon balloon: работает без WinUI/AppRuntime и не требует
+/// нативных зависимостей, а внешне выглядит как обычный тост Windows.
+Future<void> _showTrayNotification(String title, String body) async {
+  if (!Platform.isWindows) {
+    return;
+  }
+  try {
+    final exePath = Platform.resolvedExecutable.replaceAll("'", "''");
+    final safeTitle = title.replaceAll("'", "''");
+    final safeBody = body.replaceAll("'", "''");
+    final script =
+        '''
+\$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+\$n = New-Object System.Windows.Forms.NotifyIcon
+try { \$n.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon('$exePath') } catch {}
+if (\$null -eq \$n.Icon) { \$n.Icon = [System.Drawing.SystemIcons]::Application }
+\$n.BalloonTipTitle = '$safeTitle'
+\$n.BalloonTipText = '$safeBody'
+\$n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
+\$n.Visible = \$true
+\$n.ShowBalloonTip(6000)
+Start-Sleep -Milliseconds 7000
+\$n.Visible = \$false
+\$n.Dispose()
+''';
+    await Process.start('powershell.exe', <String>[
+      '-NoProfile',
+      '-WindowStyle',
+      'Hidden',
+      '-EncodedCommand',
+      _encodePowerShellCommand(script),
+    ], mode: ProcessStartMode.detached);
+  } catch (_) {
+    // Уведомления не критичны для работы обхода.
+  }
+}
+
+/// Захватывает единственный экземпляр приложения.
+///
+/// Первый экземпляр слушает loopback-порт и показывает окно по команде
+/// `show`. Второй экземпляр находит занятый порт, просит первый показать
+/// окно и завершается, не создавая второе окно и второй трей.
+Future<bool> _acquireSingleInstance() async {
+  for (final port in _singleInstancePorts) {
+    try {
+      final server = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        port,
+      );
+      _singleInstanceServer = server;
+      server.listen((socket) {
+        final buffer = StringBuffer();
+        Timer? timeout;
+        void closeSocket() {
+          timeout?.cancel();
+          try {
+            socket.destroy();
+          } catch (_) {}
+        }
+
+        timeout = Timer(const Duration(seconds: 2), closeSocket);
+        socket.listen(
+          (data) {
+            buffer.write(utf8.decode(data, allowMalformed: true));
+            if (!buffer.toString().contains('\n')) {
+              return;
+            }
+            timeout?.cancel();
+            final show = _singleInstanceShow;
+            if (show == null) {
+              _pendingShowRequest = true;
+            } else {
+              unawaited(show());
+            }
+            try {
+              socket.write('ok\n');
+            } catch (_) {}
+            Future<void>.microtask(() async {
+              try {
+                await socket.flush();
+                await socket.close();
+              } catch (_) {}
+            });
+          },
+          onError: (_) => closeSocket(),
+          onDone: closeSocket,
+        );
+      }, onError: (_) {});
+      return true;
+    } on SocketException {
+      try {
+        final socket = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          port,
+          timeout: const Duration(milliseconds: 700),
+        );
+        socket.write('show\n');
+        await socket.flush();
+        final reply = await socket
+            .cast<List<int>>()
+            .timeout(const Duration(milliseconds: 900))
+            .transform(utf8.decoder)
+            .join();
+        socket.destroy();
+        if (reply.contains('ok')) {
+          return false;
+        }
+      } catch (_) {
+        // Порт занят не obhodfot — пробуем следующий.
+      }
+    } catch (_) {
+      // ignore
+    }
+  }
+  // Не нашли свободный порт и не нашли живой экземпляр — работаем как обычно.
+  return true;
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (!await _acquireSingleInstance()) {
+    exit(0);
+  }
   await loadUiPrefs();
   await windowManager.ensureInitialized();
 
@@ -99,42 +294,51 @@ class ObhodApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<AppLanguage>(
-      valueListenable: appLanguage,
-      builder: (context, language, child) {
-        return MaterialApp(
-          title: 'obhodfot',
-          debugShowCheckedModeBanner: false,
-          themeMode: ThemeMode.dark,
-          theme: _buildTheme(),
-          scrollBehavior: const SpringScrollBehavior(),
-          builder: (context, child) => MediaQuery.withClampedTextScaling(
-            minScaleFactor: 1,
-            maxScaleFactor: 1,
-            child: _WindowFrame(child: child ?? const SizedBox.shrink()),
-          ),
-          home: const _HomeScreen(),
+    return ValueListenableBuilder<AppTheme>(
+      valueListenable: appTheme,
+      builder: (context, theme, child) {
+        return ValueListenableBuilder<AppLanguage>(
+          valueListenable: appLanguage,
+          builder: (context, language, child) {
+            final light = theme == AppTheme.light;
+            return MaterialApp(
+              title: 'obhodfot',
+              debugShowCheckedModeBanner: false,
+              themeMode: light ? ThemeMode.light : ThemeMode.dark,
+              theme: _buildTheme(light),
+              scrollBehavior: const SpringScrollBehavior(),
+              builder: (context, child) => MediaQuery.withClampedTextScaling(
+                minScaleFactor: 1,
+                maxScaleFactor: 1,
+                child: _WindowFrame(child: child ?? const SizedBox.shrink()),
+              ),
+              home: const _HomeScreen(),
+            );
+          },
         );
       },
     );
   }
 }
 
-ThemeData _buildTheme() {
-  const scheme = ColorScheme.dark(
+ThemeData _buildTheme(bool light) {
+  final foreground = light ? Colors.black : Colors.white;
+  final background = light ? Colors.white : Colors.black;
+  final scheme = ColorScheme(
+    brightness: light ? Brightness.light : Brightness.dark,
     primary: _white,
-    onPrimary: Colors.black,
+    onPrimary: background,
     secondary: _white,
-    onSecondary: Colors.black,
+    onSecondary: background,
+    error: _danger,
+    onError: foreground,
     surface: _bg,
     onSurface: _white,
-    error: _white,
-    onError: Colors.black,
   );
 
   return ThemeData(
     useMaterial3: true,
-    brightness: Brightness.dark,
+    brightness: light ? Brightness.light : Brightness.dark,
     colorScheme: scheme,
     fontFamily: _fontFamily,
     scaffoldBackgroundColor: _bg,
@@ -153,42 +357,42 @@ ThemeData _buildTheme() {
         TargetPlatform.macOS: _InstantPageTransitionsBuilder(),
       },
     ),
-    textSelectionTheme: const TextSelectionThemeData(
+    textSelectionTheme: TextSelectionThemeData(
       cursorColor: _white,
-      selectionColor: Color(0x33FFFFFF),
+      selectionColor: _selectionColor,
       selectionHandleColor: _white,
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: _bg,
-      hintStyle: const TextStyle(color: _muted, fontSize: 12.5),
+      hintStyle: TextStyle(color: _muted, fontSize: 12.5),
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       border: _outline(_line),
       enabledBorder: _outline(_line),
       focusedBorder: _outline(_white),
       disabledBorder: _outline(_line),
     ),
-    dialogTheme: const DialogThemeData(
+    dialogTheme: DialogThemeData(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
       elevation: 0,
     ),
     tooltipTheme: TooltipThemeData(
       decoration: BoxDecoration(
-        color: const Color(0xFF1E1E1E),
+        color: _hoverBgStrong,
         borderRadius: BorderRadius.circular(6),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       margin: const EdgeInsets.only(top: 12),
-      textStyle: const TextStyle(
+      textStyle: TextStyle(
         color: _white,
         fontSize: 12,
         fontFamily: _fontFamily,
         fontWeight: FontWeight.w500,
       ),
     ),
-    textTheme: const TextTheme(
-      bodyMedium: TextStyle(color: Color(0xFFEDEDED), fontSize: 13.5),
+    textTheme: TextTheme(
+      bodyMedium: TextStyle(color: _textBody, fontSize: 13.5),
     ),
   );
 }
@@ -243,7 +447,7 @@ class SpringScrollBehavior extends MaterialScrollBehavior {
       controller: controller,
       thickness: 3,
       radius: const Radius.circular(3),
-      thumbColor: Colors.white24,
+      thumbColor: _mutedDim,
       crossAxisMargin: 2,
       mainAxisMargin: 4,
       timeToFade: const Duration(milliseconds: 650),
@@ -450,12 +654,8 @@ class _CoreApi {
       return _cachedToken;
     }
     try {
-      final base =
-          Platform.environment['LOCALAPPDATA'] ??
-          Platform.environment['TEMP'] ??
-          Directory.systemTemp.path;
       final separator = Platform.pathSeparator;
-      final file = File('$base${separator}obhodfot${separator}core.token');
+      final file = File('${appDataDir()}${separator}core.token');
       if (!await file.exists()) {
         return null;
       }
@@ -526,6 +726,8 @@ class _CoreApi {
   }
 
   Future<Map<String, dynamic>?> status() => _request('GET', '/status');
+
+  Future<Map<String, dynamic>?> version() => _request('GET', '/version');
 
   Future<List<_Profile>?> profiles() async {
     final response = await _request('GET', '/profiles');
@@ -889,9 +1091,34 @@ class _HomeScreenState extends State<_HomeScreen>
   Timer? _pingTimer;
   int _statusFailures = 0;
 
+  // Реальная доступность ключевых сервисов и события движка/трея.
+  static const List<String> _watchedServiceSlugs = <String>[
+    'youtube',
+    'discord',
+    'telegram',
+  ];
+  Map<String, _ServiceCheckResult> _availability =
+      <String, _ServiceCheckResult>{};
+  bool _availabilityBusy = false;
+  DateTime? _availabilityAt;
+  final Map<String, String> _notifiedAvailability = <String, String>{};
+  int _availabilityGeneration = 0;
+  int _watchdogRestarts = 0;
+  bool _watchdogSeen = false;
+  bool _engineFound = false;
+
   @override
   void initState() {
     super.initState();
+    _singleInstanceShow = _showFromTray;
+    if (_pendingShowRequest) {
+      _pendingShowRequest = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(_showFromTray());
+        }
+      });
+    }
     _osVersion = Platform.operatingSystemVersion;
     windowManager.addListener(this);
     appLanguage.addListener(_onLanguageChanged);
@@ -911,6 +1138,9 @@ class _HomeScreenState extends State<_HomeScreen>
     _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
       if (!_booting && !_diagVisible) {
         unawaited(_refreshPing(silent: true));
+        if (_active && !_busy && !_isAutoTesting) {
+          unawaited(_refreshAvailability());
+        }
       }
     });
   }
@@ -921,6 +1151,13 @@ class _HomeScreenState extends State<_HomeScreen>
     _pingTimer?.cancel();
     _autoTestTimer?.cancel();
     appLanguage.removeListener(_onLanguageChanged);
+    if (_singleInstanceShow == _showFromTray) {
+      _singleInstanceShow = null;
+    }
+    try {
+      _singleInstanceServer?.close();
+    } catch (_) {}
+    _singleInstanceServer = null;
     windowManager.removeListener(this);
     if (_trayReady) {
       tray.trayManager.removeListener(this);
@@ -1094,10 +1331,269 @@ class _HomeScreenState extends State<_HomeScreen>
         'Run core.exe as administrator',
       );
     }
+    final activeProfile = _active
+        ? (_activeProfile ?? _selectedFile)
+        : _selectedFile;
+    if (_active) {
+      final overall = _availabilityOverall;
+      if (overall == 'working') {
+        return t(
+          'Включено • $activeProfile • сервисы доступны',
+          'Enabled • $activeProfile • services are available',
+        );
+      }
+      if (overall == 'broken' || overall == 'partial') {
+        final names = _availabilityProblemNames().join(', ');
+        if (overall == 'broken') {
+          return t(
+            'Фильтр запущен, но сервисы недоступны: $names',
+            'Bypass is running, but services are unavailable: $names',
+          );
+        }
+        return t(
+          'Фильтр запущен, но сервисы работают с ограничениями: $names',
+          'Bypass is running, but services are limited: $names',
+        );
+      }
+      if (_availabilityBusy) {
+        return t(
+          'Включено • $activeProfile • проверка сервисов...',
+          'Enabled • $activeProfile • checking services...',
+        );
+      }
+    }
     return t(
-      '${_active ? 'Включено' : 'Отключено'} • '
-          '${_active ? (_activeProfile ?? _selectedFile) : _selectedFile}',
-      '${_active ? 'Enabled' : 'Disabled'} • ${_active ? (_activeProfile ?? _selectedFile) : _selectedFile}',
+      '${_active ? 'Включено' : 'Отключено'} • $activeProfile',
+      '${_active ? 'Enabled' : 'Disabled'} • $activeProfile',
+    );
+  }
+
+  String? get _availabilityOverall {
+    if (!_watchedServiceSlugs.every(_availability.containsKey)) {
+      return null;
+    }
+    var working = 0;
+    var partial = 0;
+    var broken = 0;
+    for (final slug in _watchedServiceSlugs) {
+      final status = _availability[slug]?.status ?? 'broken';
+      if (status == 'working') {
+        working++;
+      } else if (status == 'partial') {
+        partial++;
+      } else {
+        broken++;
+      }
+    }
+    if (working == _watchedServiceSlugs.length) {
+      return 'working';
+    }
+    if (broken > 0) {
+      return 'broken';
+    }
+    if (partial > 0) {
+      return 'partial';
+    }
+    return null;
+  }
+
+  String _serviceName(String slug) {
+    switch (slug) {
+      case 'youtube':
+        return 'YouTube';
+      case 'discord':
+        return 'Discord';
+      case 'telegram':
+        return 'Telegram';
+      default:
+        return slug;
+    }
+  }
+
+  List<String> _availabilityProblemNames() {
+    return <String>[
+      for (final slug in _watchedServiceSlugs)
+        if (_availability[slug]?.status != 'working') _serviceName(slug),
+    ];
+  }
+
+  String _availabilityMark(String slug) {
+    final status = _availability[slug]?.status;
+    switch (status) {
+      case 'working':
+        return '✓';
+      case 'partial':
+        return '!';
+      case 'broken':
+        return '×';
+      default:
+        return '…';
+    }
+  }
+
+  String get _availabilityCompact =>
+      'YT ${_availabilityMark('youtube')}  DC ${_availabilityMark('discord')}  TG ${_availabilityMark('telegram')}';
+
+  String get _serviceTrayLabel {
+    if (!_active) {
+      return t('Сервисы: обход выключен', 'Services: bypass is off');
+    }
+    if (_availabilityOverall == null) {
+      return _availabilityBusy
+          ? t('Сервисы: проверка...', 'Services: checking...')
+          : t('Сервисы: нет данных', 'Services: no data');
+    }
+    final prefix = _availabilityOverall == 'working'
+        ? t('Сервисы', 'Services')
+        : t('Сервисы (есть проблемы)', 'Services (issues)');
+    return '$prefix: $_availabilityCompact';
+  }
+
+  Future<void> _notifyBypassStopped(String? profile) async {
+    if (_exiting) {
+      return;
+    }
+    final name = profile ?? _selectedFile;
+    await _showTrayNotification(
+      t('Обход остановлен', 'Bypass stopped'),
+      t(
+        'Фильтр winws2.exe остановлен. Профиль: $name',
+        'The winws2.exe filter has stopped. Profile: $name',
+      ),
+    );
+  }
+
+  Future<void> _notifyEngineRestarted(String? reason) async {
+    if (_exiting) {
+      return;
+    }
+    final profile = _activeProfile ?? _selectedFile;
+    final detail = switch (reason) {
+      'engine process exited' => t(
+        'процесс winws2.exe завершился',
+        'winws2.exe process exited',
+      ),
+      'engine hangs / parent process exited' => t(
+        'зависание движка',
+        'engine hang',
+      ),
+      _ => null,
+    };
+    final message = detail == null
+        ? t(
+            'Профиль $profile перезапущен автоматически.',
+            'Profile $profile was restarted automatically.',
+          )
+        : t(
+            'Профиль $profile перезапущен автоматически: $detail.',
+            'Profile $profile was restarted automatically: $detail.',
+          );
+    await _showTrayNotification(
+      t('Движок перезапущен', 'Engine restarted'),
+      message,
+    );
+  }
+
+  void _notifyAvailabilityChanges(Map<String, _ServiceCheckResult> results) {
+    final newlyBroken = <String>[];
+    for (final slug in _watchedServiceSlugs) {
+      final status = results[slug]?.status ?? 'broken';
+      final previous = _notifiedAvailability[slug];
+      _notifiedAvailability[slug] = status;
+      if (status == 'broken' && previous != 'broken') {
+        newlyBroken.add(_serviceName(slug));
+      }
+    }
+    if (newlyBroken.isEmpty) {
+      return;
+    }
+    unawaited(
+      _showTrayNotification(
+        t('Сервис недоступен', 'Service unavailable'),
+        t(
+          'При включённом обходе не отвечает: ${newlyBroken.join(', ')}.',
+          'Unavailable while bypass is enabled: ${newlyBroken.join(', ')}.',
+        ),
+      ),
+    );
+  }
+
+  void _resetAvailability() {
+    _availabilityGeneration++;
+    _availability = <String, _ServiceCheckResult>{};
+    _availabilityAt = null;
+    _availabilityBusy = false;
+    _notifiedAvailability.clear();
+  }
+
+  String _availabilityText(String slug) {
+    switch (_availability[slug]?.status) {
+      case 'working':
+        return t('доступен', 'available');
+      case 'partial':
+        return t('частично', 'partial');
+      case 'broken':
+        return t('недоступен', 'unavailable');
+      default:
+        return _availabilityBusy
+            ? t('проверка...', 'checking...')
+            : t('нет данных', 'no data');
+    }
+  }
+
+  Future<void> _refreshAvailability({bool force = false}) async {
+    if (_availabilityBusy || !mounted) {
+      return;
+    }
+    final now = DateTime.now();
+    if (!force &&
+        _availabilityAt != null &&
+        now.difference(_availabilityAt!) < const Duration(seconds: 30)) {
+      return;
+    }
+    final generation = _availabilityGeneration;
+    _availabilityBusy = true;
+    if (mounted) {
+      setState(() {});
+      unawaited(_updateTrayMenu());
+    }
+    try {
+      final entries = <_ServiceEntry>[
+        for (final entry in _serviceCatalog)
+          if (_watchedServiceSlugs.contains(entry.slug)) entry,
+      ];
+      final results = await _ServiceChecker.checkAll(entries);
+      if (!mounted || generation != _availabilityGeneration) {
+        return;
+      }
+      setState(() {
+        _availability = results;
+        _availabilityAt = DateTime.now();
+      });
+      if (_active) {
+        _notifyAvailabilityChanges(results);
+      }
+    } catch (_) {
+      // Проверка недоступности не должна ломать интерфейс.
+    } finally {
+      if (generation == _availabilityGeneration) {
+        _availabilityBusy = false;
+        if (mounted) {
+          setState(() {});
+          unawaited(_updateTrayMenu());
+        }
+      }
+    }
+  }
+
+  void _scheduleAvailabilityCheck({bool force = true}) {
+    unawaited(
+      Future<void>.delayed(const Duration(milliseconds: 1000), () {
+        if (!mounted || !_active || _exiting) {
+          return;
+        }
+        unawaited(_refreshAvailability(force: force));
+      }),
     );
   }
 
@@ -1121,10 +1617,15 @@ class _HomeScreenState extends State<_HomeScreen>
     final engine = status['engine_found'] == true;
     final rawProfile = status['active_profile'];
     final active = rawProfile is String ? rawProfile.trim() : '';
+    final restartsRaw = status['watchdog_restarts'];
+    final restarts = restartsRaw is num ? restartsRaw.toInt() : 0;
+    final reasonRaw = status['watchdog_last_reason'];
+    final reason = reasonRaw is String ? reasonRaw : null;
     final wasActive = _active;
     final wasActiveProfile = _activeProfile;
 
     _isAdmin = admin;
+    _engineFound = engine;
     _active = running;
 
     if (running && active.isNotEmpty) {
@@ -1153,7 +1654,29 @@ class _HomeScreenState extends State<_HomeScreen>
       _backendError = null;
     }
 
-    if (wasActive != _active || wasActiveProfile != _activeProfile) {
+    var restarted = false;
+    if (!_watchdogSeen) {
+      _watchdogSeen = true;
+      _watchdogRestarts = restarts;
+    } else if (restarts > _watchdogRestarts) {
+      _watchdogRestarts = restarts;
+      restarted = true;
+      unawaited(_notifyEngineRestarted(reason));
+    }
+
+    final activeChanged =
+        wasActive && _active && wasActiveProfile != _activeProfile;
+    if (_active && (!wasActive || activeChanged || restarted)) {
+      _resetAvailability();
+      _scheduleAvailabilityCheck();
+    } else if (!_active && wasActive) {
+      _resetAvailability();
+      unawaited(_notifyBypassStopped(wasActiveProfile ?? _selectedFile));
+    }
+
+    if (wasActive != _active ||
+        wasActiveProfile != _activeProfile ||
+        restarted) {
       unawaited(_updateTrayMenu());
     }
   }
@@ -1841,6 +2364,28 @@ class _HomeScreenState extends State<_HomeScreen>
           ),
         );
       }
+      final serviceItems = <tray.MenuItem>[
+        for (final slug in _watchedServiceSlugs)
+          tray.MenuItem(
+            key: 'service:$slug',
+            label:
+                '${_serviceName(slug)}: ${_availabilityMark(slug)} ${_availabilityText(slug)}',
+            disabled: true,
+          ),
+        tray.MenuItem.separator(),
+        tray.MenuItem(
+          key: 'service:recheck',
+          label: _availabilityBusy
+              ? t('Проверка сервисов...', 'Checking services...')
+              : t('Проверить сервисы сейчас', 'Check services now'),
+          disabled: !_active || _availabilityBusy,
+          onClick: (_) => unawaited(_refreshAvailability(force: true)),
+        ),
+      ];
+      final tooltip = 'obhodfot $_appVersion • $_statusLine';
+      await tray.trayManager.setToolTip(
+        tooltip.length > 120 ? '${tooltip.substring(0, 117)}...' : tooltip,
+      );
       await tray.trayManager.setContextMenu(
         tray.Menu(
           items: <tray.MenuItem>[
@@ -1852,7 +2397,12 @@ class _HomeScreenState extends State<_HomeScreen>
             tray.MenuItem.separator(),
             tray.MenuItem.submenu(
               key: 'profiles',
-              label: t('Профиль', 'Profile'),
+              label: _active
+                  ? t(
+                      'Профиль (${_activeProfile ?? _selectedFile})',
+                      'Profile (${_activeProfile ?? _selectedFile})',
+                    )
+                  : t('Профиль ($_selectedFile)', 'Profile ($_selectedFile)'),
               submenu: tray.Menu(items: profileItems),
             ),
             tray.MenuItem(
@@ -1861,6 +2411,11 @@ class _HomeScreenState extends State<_HomeScreen>
                   ? t('Выключить обход', 'Disable bypass')
                   : t('Включить обход', 'Enable bypass'),
               onClick: (_) => unawaited(_toggleRunning()),
+            ),
+            tray.MenuItem.submenu(
+              key: 'services',
+              label: _serviceTrayLabel,
+              submenu: tray.Menu(items: serviceItems),
             ),
             tray.MenuItem.separator(),
             tray.MenuItem(
@@ -1922,6 +2477,9 @@ class _HomeScreenState extends State<_HomeScreen>
   Future<void> _showFromTray() async {
     try {
       await windowManager.setSkipTaskbar(false);
+      if (await windowManager.isMinimized()) {
+        await windowManager.restore();
+      }
       await windowManager.show();
       await windowManager.focus();
     } catch (_) {
@@ -2014,6 +2572,7 @@ class _HomeScreenState extends State<_HomeScreen>
       return false;
     }
 
+    _resetAvailability();
     final error = await _api.start(file);
     if (error != null) {
       // core.exe мог не успеть ответить за 2 секунды, но фактически
@@ -2032,6 +2591,8 @@ class _HomeScreenState extends State<_HomeScreen>
             });
           }
           await _reloadProfiles(preferFile: file);
+          _scheduleAvailabilityCheck();
+          unawaited(_updateTrayMenu());
           return true;
         }
       }
@@ -2051,10 +2612,14 @@ class _HomeScreenState extends State<_HomeScreen>
       });
     }
     await _reloadProfiles(preferFile: file);
+    // Даём winws2 применить правила, затем честно проверяем сервисы.
+    _scheduleAvailabilityCheck();
+    unawaited(_updateTrayMenu());
     return true;
   }
 
   Future<void> _stopProfile() async {
+    final stoppedProfile = _activeProfile ?? _selectedFile;
     final error = await _api.stop();
     if (error != null) {
       if (mounted) {
@@ -2063,6 +2628,7 @@ class _HomeScreenState extends State<_HomeScreen>
       await _refreshStatusQuiet();
       return;
     }
+    _resetAvailability();
     if (mounted) {
       setState(() {
         _active = false;
@@ -2070,6 +2636,8 @@ class _HomeScreenState extends State<_HomeScreen>
         _backendError = null;
       });
     }
+    unawaited(_notifyBypassStopped(stoppedProfile));
+    unawaited(_updateTrayMenu());
   }
 
   Future<void> _selectProfile(String file) async {
@@ -3261,6 +3829,11 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       if (relative.isEmpty) {
         continue;
       }
+      // Портативный маркер из portable-архива не должен превращать
+      // обычную установку в портативную.
+      if (relative.toLowerCase() == kPortableMarker && !isPortableMode) {
+        continue;
+      }
       final segments = relative.split('/');
       final target = File(<String>[staging.path, ...segments].join(separator));
       await target.parent.create(recursive: true);
@@ -3454,7 +4027,7 @@ try {
               '${_formatMegabytes(_updateReceived)} of ${_formatMegabytes(total)}${percent != null ? ' • ${percent.toStringAsFixed(0)}%' : ''}',
             )
           : _formatMegabytes(_updateReceived);
-      accent = const Color(0xFF60A5FA);
+      accent = _info;
     } else if (ready) {
       title = t(
         'Обновление ${info.latest} готово',
@@ -3464,14 +4037,14 @@ try {
         'Установите сейчас — приложение закроется автоматически',
         'Install now — the app will close automatically',
       );
-      accent = const Color(0xFF22C55E);
+      accent = _success;
     } else if (failed) {
       title = _updateError!;
       subtitle = t(
         'Можно повторить или скачать вручную с GitHub',
         'Retry or download manually from GitHub',
       );
-      accent = const Color(0xFFEAB308);
+      accent = _warning;
     } else {
       return const SizedBox.shrink();
     }
@@ -3488,12 +4061,12 @@ try {
 
     return Container(
       width: 560,
-      padding: const EdgeInsets.fromLTRB(14, 11, 12, 11),
+      padding: EdgeInsets.fromLTRB(14, 11, 12, 11),
       decoration: BoxDecoration(
         color: _card,
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: _lineHover),
-        boxShadow: const [
+        boxShadow: [
           BoxShadow(
             color: Color(0x66000000),
             blurRadius: 24,
@@ -3525,7 +4098,7 @@ try {
                         color: accent,
                       ),
               ),
-              const SizedBox(width: 10),
+              SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -3540,12 +4113,12 @@ try {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    SizedBox(height: 2),
                     Text(
                       subtitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: _muted, fontSize: 9.8),
+                      style: TextStyle(color: _muted, fontSize: 9.8),
                     ),
                   ],
                 ),
@@ -3561,13 +4134,13 @@ try {
                   radius: 9,
                   hoverRadius: 11,
                   background: _white,
-                  hoverBackground: const Color(0xFFEDEDED),
+                  hoverBackground: _primaryHover,
                   borderColor: _white,
                   hoverBorderColor: _white,
                   onTap: _updateInstalling
                       ? null
                       : () => unawaited(_installUpdate()),
-                  textStyle: const TextStyle(
+                  textStyle: TextStyle(
                     color: _bg,
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
@@ -3582,11 +4155,11 @@ try {
                   radius: 9,
                   hoverRadius: 11,
                   background: _white,
-                  hoverBackground: const Color(0xFFEDEDED),
+                  hoverBackground: _primaryHover,
                   borderColor: _white,
                   hoverBorderColor: _white,
                   onTap: () => unawaited(_downloadUpdate()),
-                  textStyle: const TextStyle(
+                  textStyle: TextStyle(
                     color: _bg,
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
@@ -3605,7 +4178,7 @@ try {
                 borderColor: Colors.transparent,
                 hoverBorderColor: Colors.transparent,
                 onTap: _dismissUpdate,
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _muted,
                   fontSize: 10,
                   fontWeight: FontWeight.w600,
@@ -3657,6 +4230,7 @@ try {
           _operationStatus = null;
         });
       }
+      unawaited(_updateTrayMenu());
     }
   }
 
@@ -3670,7 +4244,20 @@ try {
     }
     _isDialogOpen = true;
     try {
-      await _showSpringDialog<void>((dialogContext) => const _InfoDialog());
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => _AboutScreen(
+            backendReady: _backendReady,
+            isAdmin: _isAdmin,
+            engineFound: _engineFound,
+            active: _active,
+            activeProfile: _activeProfile,
+            watchdogRestarts: _watchdogRestarts,
+            osLabel: _osLabel,
+            osVersion: _osVersion,
+          ),
+        ),
+      );
     } finally {
       _isDialogOpen = false;
     }
@@ -4045,7 +4632,7 @@ try {
                               radius: 20,
                               hoverRadius: 24,
                               onTap: _openProfilesModal,
-                              textStyle: const TextStyle(
+                              textStyle: TextStyle(
                                 color: _white,
                                 fontSize: 14,
                                 fontWeight: FontWeight.w700,
@@ -4069,8 +4656,8 @@ try {
                               hoverRadius: 30,
                               background: _active ? _bg : _white,
                               hoverBackground: _active
-                                  ? const Color(0xFF1F1F1F)
-                                  : const Color(0xFFEDEDED),
+                                  ? _hoverBgStrong
+                                  : _primaryHover,
                               borderColor: _white,
                               hoverBorderColor: _white,
                               borderWidth: _active ? 2 : 1,
@@ -4097,7 +4684,7 @@ try {
                               radius: 20,
                               hoverRadius: 24,
                               onTap: _openCreateModal,
-                              textStyle: const TextStyle(
+                              textStyle: TextStyle(
                                 color: _white,
                                 fontSize: 14,
                                 fontWeight: FontWeight.w700,
@@ -4121,6 +4708,28 @@ try {
                             ),
                           ),
                         ),
+                        if (_active && _availability.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (
+                                var i = 0;
+                                i < _watchedServiceSlugs.length;
+                                i++
+                              ) ...[
+                                if (i > 0) const SizedBox(width: 8),
+                                _AvailabilityChip(
+                                  label: _serviceName(_watchedServiceSlugs[i]),
+                                  status:
+                                      _availability[_watchedServiceSlugs[i]]
+                                          ?.status ??
+                                      'broken',
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -4228,7 +4837,7 @@ Future<T?> _showSpringDialogOn<T>(
                     Navigator.of(dialogContext).maybePop();
                   }
                 },
-                child: const ColoredBox(color: Color(0xAA000000)),
+                child: ColoredBox(color: _barrierColor),
               ),
             ),
             FadeTransition(
@@ -4352,10 +4961,10 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(20),
+      insetPadding: EdgeInsets.all(20),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400, maxHeight: 440),
@@ -4380,7 +4989,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                   ),
                   Text(
                     '${profiles.length}',
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: _mutedDim,
                       fontSize: 10.5,
                       fontWeight: FontWeight.w600,
@@ -4481,7 +5090,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: widget.autoError != null
-                              ? const Color(0xFFFF7A7A)
+                              ? _dangerSoft
                               : _white,
                           fontSize: 11.5,
                           height: 1.35,
@@ -4496,9 +5105,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                             value: progressValue,
                             minHeight: 5,
                             backgroundColor: _line,
-                            valueColor: const AlwaysStoppedAnimation<Color>(
-                              _white,
-                            ),
+                            valueColor: AlwaysStoppedAnimation<Color>(_white),
                           ),
                         ),
                         const SizedBox(height: 6),
@@ -4511,7 +5118,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                                     : t('Подготовка...', 'Preparing...'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   color: _muted,
                                   fontSize: 10.5,
                                   fontFamily: _monoFamily,
@@ -4523,10 +5130,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                               '${widget.autoDone} / ${widget.autoTotal}'
                               '${percent != null ? ' • $percent%' : ''}'
                               '${skippedCount > 0 ? ' • ${t('пропущено', 'skipped')}: $skippedCount' : ''}',
-                              style: const TextStyle(
-                                color: _muted,
-                                fontSize: 10.5,
-                              ),
+                              style: TextStyle(color: _muted, fontSize: 10.5),
                             ),
                           ],
                         ),
@@ -4546,7 +5150,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                         radius: 14,
                         hoverRadius: 18,
                         onTap: widget.onSkipAutotest ?? () {},
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _white,
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -4565,7 +5169,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                         radius: 14,
                         hoverRadius: 18,
                         onTap: widget.onCancelAutotest ?? () {},
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _white,
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -4588,7 +5192,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                         radius: 14,
                         hoverRadius: 18,
                         onTap: widget.onAutotest ?? () {},
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _white,
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -4607,7 +5211,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                         radius: 14,
                         hoverRadius: 18,
                         onTap: widget.onUpload,
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _white,
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -4624,9 +5228,9 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                 radius: 14,
                 hoverRadius: 18,
                 background: Colors.transparent,
-                hoverBackground: const Color(0xFF1C1C1C),
+                hoverBackground: _hoverBg,
                 onTap: () => Navigator.of(context).pop(),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _muted,
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
@@ -4679,7 +5283,7 @@ class _ProfileRow extends StatelessWidget {
       radius: 14,
       hoverRadius: 16,
       background: _card,
-      hoverBackground: const Color(0xFF1C1C1C),
+      hoverBackground: _hoverBg,
       borderColor: selected ? _white : _line,
       hoverBorderColor: selected ? _white : _lineHover,
       borderWidth: selected ? 1.4 : 1,
@@ -4698,7 +5302,7 @@ class _ProfileRow extends StatelessWidget {
                   file,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _white,
                     fontSize: 12.5,
                     fontFamily: _monoFamily,
@@ -4707,7 +5311,7 @@ class _ProfileRow extends StatelessWidget {
                   ),
                 ),
                 if (isTesting || resultLine != null) ...[
-                  const SizedBox(height: 2),
+                  SizedBox(height: 2),
                   Text(
                     isTesting
                         ? t('Тест: $file...', 'Testing: $file...')
@@ -4715,13 +5319,13 @@ class _ProfileRow extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: isTesting ? _muted : const Color(0xFF9AC7A0),
+                      color: isTesting ? _muted : _successSoft,
                       fontSize: 10,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
                 ] else if (isActive || isBest) ...[
-                  const SizedBox(height: 2),
+                  SizedBox(height: 2),
                   Text(
                     isBest ? t('ЛУЧШИЙ', 'BEST') : t('АКТИВЕН', 'ACTIVE'),
                     style: TextStyle(
@@ -4736,7 +5340,7 @@ class _ProfileRow extends StatelessWidget {
             ),
           ),
           if (onCheckServices != null) ...[
-            const SizedBox(width: 8),
+            SizedBox(width: 8),
             SpringButton(
               iconBuilder: (color) =>
                   AppSvgIcon('shield_check', size: 15, color: color),
@@ -4751,7 +5355,7 @@ class _ProfileRow extends StatelessWidget {
               hoverBorderColor: Colors.transparent,
               hoverScale: 1.1,
               tapScale: 0.9,
-              textStyle: const TextStyle(color: _muted),
+              textStyle: TextStyle(color: _muted),
               hoverTextColor: _white,
             ),
           ],
@@ -4779,7 +5383,7 @@ class _ProfileRow extends StatelessWidget {
             ),
           ],
           if (onEdit != null) ...[
-            const SizedBox(width: 8),
+            SizedBox(width: 8),
             SpringButton(
               label: t('Код', 'Code'),
               onTap: onEdit,
@@ -4793,7 +5397,7 @@ class _ProfileRow extends StatelessWidget {
               hoverBorderColor: Colors.transparent,
               hoverScale: 1.06,
               tapScale: 0.94,
-              textStyle: const TextStyle(
+              textStyle: TextStyle(
                 color: _muted,
                 fontSize: 10.5,
                 fontWeight: FontWeight.w700,
@@ -4803,7 +5407,7 @@ class _ProfileRow extends StatelessWidget {
             ),
           ],
           if (onDelete != null) ...[
-            const SizedBox(width: 8),
+            SizedBox(width: 8),
             SpringButton(
               iconBuilder: (color) =>
                   AppSvgIcon('delete', size: 16, color: color),
@@ -4818,7 +5422,7 @@ class _ProfileRow extends StatelessWidget {
               hoverBorderColor: Colors.transparent,
               hoverScale: 1.1,
               tapScale: 0.9,
-              textStyle: const TextStyle(color: _muted),
+              textStyle: TextStyle(color: _muted),
               hoverTextColor: _white,
             ),
           ],
@@ -4893,10 +5497,10 @@ class _CodeDialogState extends State<_CodeDialog> {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(20),
+      insetPadding: EdgeInsets.all(20),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 600, maxHeight: 430),
@@ -4915,7 +5519,7 @@ class _CodeDialogState extends State<_CodeDialog> {
                         widget.fileName,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           color: _white,
                           fontSize: 13,
                           fontFamily: _monoFamily,
@@ -4935,7 +5539,7 @@ class _CodeDialogState extends State<_CodeDialog> {
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(color: _line),
                       ),
-                      child: const Text(
+                      child: Text(
                         'BAT',
                         style: TextStyle(
                           color: _muted,
@@ -4969,8 +5573,8 @@ class _CodeDialogState extends State<_CodeDialog> {
                       keyboardType: TextInputType.multiline,
                       cursorColor: _white,
                       cursorWidth: 1,
-                      style: const TextStyle(
-                        color: Color(0xFFEDEDED),
+                      style: TextStyle(
+                        color: _textBody,
                         fontSize: 12,
                         height: 1.45,
                         fontFamily: _monoFamily,
@@ -4992,7 +5596,7 @@ class _CodeDialogState extends State<_CodeDialog> {
                     _error!,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: _muted,
                       fontSize: 11.5,
                       letterSpacing: 0.2,
@@ -5009,11 +5613,11 @@ class _CodeDialogState extends State<_CodeDialog> {
                         radius: 14,
                         hoverRadius: 18,
                         background: Colors.transparent,
-                        hoverBackground: const Color(0xFF1C1C1C),
+                        hoverBackground: _hoverBg,
                         onTap: _saving
                             ? null
                             : () => Navigator.of(context).pop(false),
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _muted,
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -5032,11 +5636,11 @@ class _CodeDialogState extends State<_CodeDialog> {
                         radius: 14,
                         hoverRadius: 18,
                         background: _white,
-                        hoverBackground: const Color(0xFFEDEDED),
+                        hoverBackground: _primaryHover,
                         borderColor: _white,
                         hoverBorderColor: _white,
                         onTap: _saving ? null : _save,
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _bg,
                           fontSize: 12,
                           fontWeight: FontWeight.w800,
@@ -5239,6 +5843,16 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     }
   }
 
+  Future<void> _setTheme(AppTheme theme) async {
+    if (appTheme.value == theme) {
+      return;
+    }
+    await setAppTheme(theme);
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   Future<void> _selectProvider(String? value) async {
     if (value == null || _dnsBusy) {
       return;
@@ -5404,7 +6018,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     switch (kind) {
       case 'active':
         return (
-          const Color(0xFF22C55E),
+          _success,
           t(
             'DNS активен на всех адаптерах ($protectedCount/$total)',
             'DNS active on all adapters ($protectedCount/$total)',
@@ -5412,7 +6026,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         );
       case 'partial':
         return (
-          const Color(0xFFEAB308),
+          _warning,
           t(
             'DNS активен частично ($protectedCount/$total)',
             'DNS partially active ($protectedCount/$total)',
@@ -5420,13 +6034,13 @@ class _SettingsDialogState extends State<_SettingsDialog> {
         );
       case 'inactive':
         return (
-          const Color(0xFFEAB308),
+          _warning,
           t('DNS не применён к сети', 'DNS is not applied to network'),
         );
       default:
         final error = (state['error'] ?? '').toString().trim();
         return (
-          const Color(0xFFEAB308),
+          _warning,
           error.isNotEmpty
               ? t(
                   'Не удалось проверить DNS: $error',
@@ -5454,7 +6068,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     final ip = (state['ip'] ?? '149.154.167.220').toString();
     if (active) {
       return (
-        const Color(0xFF22C55E),
+        _success,
         t(
           'Telegram Web/API исправлен: hosts → $ip, правило MTProto добавлено',
           'Telegram Web/API fixed: hosts → $ip, MTProto rule added',
@@ -5463,7 +6077,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     }
     if (!admin) {
       return (
-        const Color(0xFFEAB308),
+        _warning,
         t(
           'Нужны права администратора для записи hosts',
           'Administrator rights are required to update hosts',
@@ -5471,7 +6085,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
       );
     }
     return (
-      const Color(0xFFEAB308),
+      _warning,
       error.isNotEmpty
           ? t(
               'Hosts для Telegram не применён: $error',
@@ -5496,7 +6110,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     final coreRegistered = state['core_registered'] == true;
     if (registered && coreRegistered) {
       return (
-        const Color(0xFF22C55E),
+        _success,
         t(
           'Зарегистрирован в системе (обход + core.exe)',
           'Registered in the system (bypass + core.exe)',
@@ -5504,13 +6118,10 @@ class _SettingsDialogState extends State<_SettingsDialog> {
       );
     }
     if (registered || coreRegistered) {
-      return (
-        const Color(0xFFEAB308),
-        t('Зарегистрирован частично', 'Partially registered'),
-      );
+      return (_warning, t('Зарегистрирован частично', 'Partially registered'));
     }
     return (
-      const Color(0xFFEAB308),
+      _warning,
       t('Не зарегистрирован в системе', 'Not registered in the system'),
     );
   }
@@ -5540,10 +6151,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
           : t('нет задачи автозапуска', 'no autostart task'),
     ];
     final healthy = admin && engineFound;
-    return (
-      healthy ? const Color(0xFF22C55E) : const Color(0xFFEAB308),
-      parts.join(' • '),
-    );
+    return (healthy ? _success : _warning, parts.join(' • '));
   }
 
   List<Map<String, dynamic>> _failedIntegrityItems() {
@@ -5566,24 +6174,24 @@ class _SettingsDialogState extends State<_SettingsDialog> {
 
   Widget _statusLine(Color color, String text, {bool loading = false}) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
+      padding: EdgeInsets.only(bottom: 10),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.only(top: 3),
+            padding: EdgeInsets.only(top: 3),
             child: Container(
               width: 7,
               height: 7,
               decoration: BoxDecoration(color: color, shape: BoxShape.circle),
             ),
           ),
-          const SizedBox(width: 8),
+          SizedBox(width: 8),
           Expanded(
             child: Text(
               text,
               style: TextStyle(
-                color: loading ? _muted : const Color(0xFFBDBDBD),
+                color: loading ? _muted : _textSoft,
                 fontSize: 10.5,
                 height: 1.3,
               ),
@@ -5604,7 +6212,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     ];
     return Container(
       height: 42,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      padding: EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(
         color: _card,
         borderRadius: BorderRadius.circular(12),
@@ -5616,7 +6224,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
           isExpanded: true,
           dropdownColor: _card,
           iconEnabledColor: _muted,
-          style: const TextStyle(color: _white, fontSize: 12),
+          style: TextStyle(color: _white, fontSize: 12),
           items: providers
               .map(
                 (id) => DropdownMenuItem<String>(
@@ -5670,7 +6278,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
           radius: 12,
           hoverRadius: 16,
           onTap: _dnsBusy ? () {} : () => unawaited(_applyCustomDns()),
-          textStyle: const TextStyle(
+          textStyle: TextStyle(
             color: _white,
             fontSize: 11.5,
             fontWeight: FontWeight.w600,
@@ -5699,13 +6307,13 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 radius: 12,
                 hoverRadius: 16,
                 background: Colors.transparent,
-                hoverBackground: const Color(0xFF1C1C1C),
+                hoverBackground: _hoverBg,
                 borderColor: _lineHover,
                 hoverBorderColor: _lineHover,
                 onTap: _integrityBusy
                     ? () {}
                     : () => unawaited(_checkIntegrity()),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _white,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
@@ -5725,7 +6333,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                 onTap: (_integrityBusy || _repairBusy)
                     ? () {}
                     : () => unawaited(_repair()),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _white,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
@@ -5748,24 +6356,24 @@ class _SettingsDialogState extends State<_SettingsDialog> {
               children: [
                 Text(
                   t('Проблемы ($issues):', 'Problems ($issues):'),
-                  style: const TextStyle(
-                    color: Color(0xFFEAB308),
+                  style: TextStyle(
+                    color: _warning,
                     fontSize: 10.5,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
-                const SizedBox(height: 4),
+                SizedBox(height: 4),
                 ...failed.map((item) {
                   final title = (item['title'] ?? item['id'] ?? '').toString();
                   final detail = (item['detail'] ?? '').toString();
                   final fixable = item['fixable'] == true;
                   return Padding(
-                    padding: const EdgeInsets.only(top: 2),
+                    padding: EdgeInsets.only(top: 2),
                     child: Text(
                       '• $title: $detail'
                       '${fixable ? '' : t(' (нужна переустановка)', ' (reinstall required)')}',
-                      style: const TextStyle(
-                        color: Color(0xFFBDBDBD),
+                      style: TextStyle(
+                        color: _textSoft,
                         fontSize: 10.5,
                         height: 1.3,
                       ),
@@ -5776,9 +6384,9 @@ class _SettingsDialogState extends State<_SettingsDialog> {
             ),
           ),
         ] else if (report != null) ...[
-          const SizedBox(height: 8),
+          SizedBox(height: 8),
           _statusLine(
-            const Color(0xFF22C55E),
+            _success,
             t('Все компоненты на месте', 'All components are in place'),
           ),
         ],
@@ -5796,10 +6404,10 @@ class _SettingsDialogState extends State<_SettingsDialog> {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 420, maxHeight: 640),
@@ -5830,11 +6438,11 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   radius: 14,
                   hoverRadius: 18,
                   background: _white,
-                  hoverBackground: const Color(0xFFEDEDED),
+                  hoverBackground: _primaryHover,
                   borderColor: _white,
                   hoverBorderColor: _white,
                   onTap: () => unawaited(_showLicenseDialog(context)),
-                  textStyle: const TextStyle(
+                  textStyle: TextStyle(
                     color: _bg,
                     fontSize: 12.5,
                     fontWeight: FontWeight.w800,
@@ -5851,8 +6459,8 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                           t('Язык интерфейса', 'Interface language'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Color(0xFFEDEDED),
+                          style: TextStyle(
+                            color: _textBody,
                             fontSize: 12.5,
                             letterSpacing: 0.2,
                           ),
@@ -5862,6 +6470,31 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                       _LanguageSwitch(
                         language: appLanguage.value,
                         onChanged: (value) => unawaited(_setLanguage(value)),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SizedBox(
+                  height: 46,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          t('Оформление', 'Theme'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: _textBody,
+                            fontSize: 12.5,
+                            letterSpacing: 0.2,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      _ThemeSwitch(
+                        theme: appTheme.value,
+                        onChanged: (value) => unawaited(_setTheme(value)),
                       ),
                     ],
                   ),
@@ -5933,13 +6566,13 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                         radius: 12,
                         hoverRadius: 16,
                         background: Colors.transparent,
-                        hoverBackground: const Color(0xFF1C1C1C),
+                        hoverBackground: _hoverBg,
                         borderColor: _lineHover,
                         hoverBorderColor: _lineHover,
                         onTap: _backupBusy
                             ? () {}
                             : () => unawaited(_exportBackup()),
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _white,
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
@@ -5955,13 +6588,13 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                         radius: 12,
                         hoverRadius: 16,
                         background: Colors.transparent,
-                        hoverBackground: const Color(0xFF1C1C1C),
+                        hoverBackground: _hoverBg,
                         borderColor: _lineHover,
                         hoverBorderColor: _lineHover,
                         onTap: _backupBusy
                             ? () {}
                             : () => unawaited(_importBackup()),
-                        textStyle: const TextStyle(
+                        textStyle: TextStyle(
                           color: _white,
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
@@ -5992,7 +6625,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   onTap: _listsBusy
                       ? () {}
                       : () => unawaited(_runUpdateLists()),
-                  textStyle: const TextStyle(
+                  textStyle: TextStyle(
                     color: _white,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -6013,7 +6646,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   onTap: _optimizeBusy
                       ? () {}
                       : () => unawaited(_runOptimize()),
-                  textStyle: const TextStyle(
+                  textStyle: TextStyle(
                     color: _white,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -6033,24 +6666,24 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                       note,
                       maxLines: 4,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Color(0xFFBDBDBD),
+                      style: TextStyle(
+                        color: _textSoft,
                         fontSize: 11,
                         height: 1.35,
                       ),
                     ),
                   ),
                 ],
-                const SizedBox(height: 8),
+                SizedBox(height: 8),
                 SpringButton(
                   label: t('Закрыть', 'Close'),
                   height: 44,
                   radius: 14,
                   hoverRadius: 18,
                   background: Colors.transparent,
-                  hoverBackground: const Color(0xFF1C1C1C),
+                  hoverBackground: _hoverBg,
                   onTap: () => Navigator.of(context).pop(),
-                  textStyle: const TextStyle(
+                  textStyle: TextStyle(
                     color: _muted,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -6091,30 +6724,30 @@ class _LicenseDialog extends StatelessWidget {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 460, maxHeight: 540),
+        constraints: BoxConstraints(maxWidth: 460, maxHeight: 540),
         child: Padding(
-          padding: const EdgeInsets.all(20),
+          padding: EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
                 t('ЛИЦЕНЗИЯ ПРИЛОЖЕНИЯ', 'APPLICATION LICENSE'),
-                style: const TextStyle(
+                style: TextStyle(
                   color: _muted,
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 1.6,
                 ),
               ),
-              const SizedBox(height: 10),
-              const Text(
+              SizedBox(height: 10),
+              Text(
                 'MIT License',
                 style: TextStyle(
                   color: _white,
@@ -6122,13 +6755,13 @@ class _LicenseDialog extends StatelessWidget {
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(height: 4),
+              SizedBox(height: 4),
               Text(
                 t(
                   'Copyright (c) 2026 hlepnik • бесплатное ПО с открытым кодом',
                   'Copyright (c) 2026 hlepnik • free and open-source software',
                 ),
-                style: const TextStyle(color: _muted, fontSize: 11),
+                style: TextStyle(color: _muted, fontSize: 11),
               ),
               const SizedBox(height: 12),
               Flexible(
@@ -6139,11 +6772,11 @@ class _LicenseDialog extends StatelessWidget {
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: _line),
                   ),
-                  child: const SingleChildScrollView(
+                  child: SingleChildScrollView(
                     child: SelectableText(
                       _mitLicenseText,
                       style: TextStyle(
-                        color: Color(0xFFBDBDBD),
+                        color: _textSoft,
                         fontSize: 10.5,
                         height: 1.45,
                       ),
@@ -6161,11 +6794,11 @@ class _LicenseDialog extends StatelessWidget {
                       radius: 12,
                       hoverRadius: 16,
                       background: Colors.transparent,
-                      hoverBackground: const Color(0xFF1C1C1C),
+                      hoverBackground: _hoverBg,
                       borderColor: _lineHover,
                       hoverBorderColor: _lineHover,
                       onTap: () => unawaited(_openExternalUrl(_licenseUrl)),
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _white,
                         fontSize: 11.5,
                         fontWeight: FontWeight.w600,
@@ -6181,7 +6814,7 @@ class _LicenseDialog extends StatelessWidget {
                       radius: 12,
                       hoverRadius: 16,
                       onTap: () => Navigator.of(context).pop(),
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _white,
                         fontSize: 11.5,
                         fontWeight: FontWeight.w600,
@@ -6234,16 +6867,56 @@ class _LanguageSwitch extends StatelessWidget {
   }
 }
 
+class _ThemeSwitch extends StatelessWidget {
+  const _ThemeSwitch({required this.theme, required this.onChanged});
+
+  final AppTheme theme;
+  final ValueChanged<AppTheme> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 28,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _line),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _LanguageOption(
+            label: t('Тёмная', 'Dark'),
+            width: 58,
+            selected: theme == AppTheme.dark,
+            onTap: () => onChanged(AppTheme.dark),
+          ),
+          const SizedBox(width: 2),
+          _LanguageOption(
+            label: t('Светлая', 'Light'),
+            width: 58,
+            selected: theme == AppTheme.light,
+            onTap: () => onChanged(AppTheme.light),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _LanguageOption extends StatelessWidget {
   const _LanguageOption({
     required this.label,
     required this.selected,
     required this.onTap,
+    this.width = 34,
   });
 
   final String label;
   final bool selected;
   final VoidCallback onTap;
+  final double width;
 
   @override
   Widget build(BuildContext context) {
@@ -6255,7 +6928,7 @@ class _LanguageOption extends StatelessWidget {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
           curve: Curves.easeOutCubic,
-          width: 34,
+          width: width,
           height: 20,
           alignment: Alignment.center,
           decoration: BoxDecoration(
@@ -6297,7 +6970,7 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
   @override
   void initState() {
     super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
+    _timer = Timer.periodic(Duration(seconds: 1), (timer) {
       if (!mounted) {
         timer.cancel();
         return;
@@ -6336,10 +7009,10 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
@@ -6351,16 +7024,12 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
             children: [
               Row(
                 children: [
-                  const Icon(
-                    Icons.warning_amber_rounded,
-                    color: Color(0xFFEAB308),
-                    size: 20,
-                  ),
+                  Icon(Icons.warning_amber_rounded, color: _warning, size: 20),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       _l('Предупреждение безопасности', 'Security notice'),
-                      style: const TextStyle(
+                      style: TextStyle(
                         color: _white,
                         fontSize: 15,
                         fontWeight: FontWeight.w700,
@@ -6375,11 +7044,7 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
                   'obhodfot — абсолютно бесплатное приложение. Автор: hlepnik.',
                   'obhodfot is completely free. Author: hlepnik.',
                 ),
-                style: const TextStyle(
-                  color: Color(0xFFBDBDBD),
-                  fontSize: 11.5,
-                  height: 1.4,
-                ),
+                style: TextStyle(color: _textSoft, fontSize: 11.5, height: 1.4),
               ),
               const SizedBox(height: 8),
               Text(
@@ -6387,11 +7052,7 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
                   'Приложение находится на стадии разработки, поэтому некоторые сервисы могут не работать.',
                   'The app is in development, so some services may not work.',
                 ),
-                style: const TextStyle(
-                  color: _muted,
-                  fontSize: 11.5,
-                  height: 1.4,
-                ),
+                style: TextStyle(color: _muted, fontSize: 11.5, height: 1.4),
               ),
               const SizedBox(height: 8),
               Text(
@@ -6399,17 +7060,13 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
                   'Я не даю никаких гарантий и не несу ответственности за использование приложения — пользуйтесь на свой страх и риск.',
                   'I provide no warranties and accept no liability for the use of the app — use it at your own risk.',
                 ),
-                style: const TextStyle(
-                  color: _muted,
-                  fontSize: 11.5,
-                  height: 1.4,
-                ),
+                style: TextStyle(color: _muted, fontSize: 11.5, height: 1.4),
               ),
               if (widget.askLanguage) ...[
                 const SizedBox(height: 14),
                 Text(
                   _l('Язык интерфейса', 'Interface language'),
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _muted,
                     fontSize: 10.5,
                     fontWeight: FontWeight.w600,
@@ -6425,7 +7082,7 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
                         onTap: () => setState(() => _selected = AppLanguage.en),
                       ),
                     ),
-                    const SizedBox(width: 10),
+                    SizedBox(width: 10),
                     Expanded(
                       child: _OverviewFilterButton(
                         label: 'Русский',
@@ -6436,7 +7093,7 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
                   ],
                 ),
               ],
-              const SizedBox(height: 16),
+              SizedBox(height: 16),
               SpringButton(
                 label: locked
                     ? _l('Окей ($_secondsLeft)', 'OK ($_secondsLeft)')
@@ -6445,11 +7102,11 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
                 radius: 14,
                 hoverRadius: 18,
                 background: _white,
-                hoverBackground: const Color(0xFFEDEDED),
+                hoverBackground: _primaryHover,
                 borderColor: _white,
                 hoverBorderColor: _white,
                 onTap: (locked || _saving) ? null : () => unawaited(_accept()),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _bg,
                   fontSize: 12,
                   fontWeight: FontWeight.w800,
@@ -6480,10 +7137,10 @@ class _ConfirmDialog extends StatelessWidget {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
@@ -6495,7 +7152,7 @@ class _ConfirmDialog extends StatelessWidget {
             children: [
               Text(
                 title,
-                style: const TextStyle(
+                style: TextStyle(
                   color: _white,
                   fontSize: 15,
                   fontWeight: FontWeight.w700,
@@ -6504,11 +7161,7 @@ class _ConfirmDialog extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 message,
-                style: const TextStyle(
-                  color: _muted,
-                  fontSize: 11.5,
-                  height: 1.4,
-                ),
+                style: TextStyle(color: _muted, fontSize: 11.5, height: 1.4),
               ),
               const SizedBox(height: 16),
               Row(
@@ -6520,11 +7173,11 @@ class _ConfirmDialog extends StatelessWidget {
                       radius: 14,
                       hoverRadius: 18,
                       background: Colors.transparent,
-                      hoverBackground: const Color(0xFF1C1C1C),
+                      hoverBackground: _hoverBg,
                       borderColor: _lineHover,
                       hoverBorderColor: _lineHover,
                       onTap: () => Navigator.of(context).pop(false),
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _muted,
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -6540,11 +7193,11 @@ class _ConfirmDialog extends StatelessWidget {
                       radius: 14,
                       hoverRadius: 18,
                       background: _white,
-                      hoverBackground: const Color(0xFFEDEDED),
+                      hoverBackground: _primaryHover,
                       borderColor: _white,
                       hoverBorderColor: _white,
                       onTap: () => Navigator.of(context).pop(true),
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _bg,
                         fontSize: 12,
                         fontWeight: FontWeight.w800,
@@ -6584,8 +7237,8 @@ class _SettingsToggle extends StatelessWidget {
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Color(0xFFEDEDED),
+              style: TextStyle(
+                color: _textBody,
                 fontSize: 12.5,
                 letterSpacing: 0.2,
               ),
@@ -6724,7 +7377,7 @@ class ServiceBrandIcon extends StatelessWidget {
         width: size,
         height: size,
         fit: BoxFit.contain,
-        colorFilter: const ColorFilter.mode(_white, BlendMode.srcIn),
+        colorFilter: ColorFilter.mode(_white, BlendMode.srcIn),
         placeholderBuilder: (context) => _fallback(),
         errorBuilder: (context, error, stackTrace) => _fallback(),
       ),
@@ -6740,9 +7393,9 @@ class ServiceStatusBadge extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (Color color, Color background, String symbol) = switch (status) {
-      'working' => (const Color(0xFF22C55E), const Color(0x2622C55E), '✓'),
-      'partial' => (const Color(0xFFEAB308), const Color(0x26EAB308), '?'),
-      _ => (const Color(0xFFEF4444), const Color(0x26EF4444), '×'),
+      'working' => (_success, _successBg, '✓'),
+      'partial' => (_warning, _warningBg, '?'),
+      _ => (_danger, _dangerBg, '×'),
     };
 
     return Container(
@@ -6762,6 +7415,40 @@ class ServiceStatusBadge extends StatelessWidget {
           fontWeight: FontWeight.w900,
           height: 1,
         ),
+      ),
+    );
+  }
+}
+
+class _AvailabilityChip extends StatelessWidget {
+  const _AvailabilityChip({required this.label, required this.status});
+
+  final String label;
+  final String status;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: _line),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ServiceStatusBadge(status),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: TextStyle(
+              color: _textSoft,
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -6825,9 +7512,9 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
       'youtu.be',
     ],
     checks: <String>[
+      'https://www.youtube.com/generate_204',
+      'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
       'https://www.youtube.com/',
-      'https://i.ytimg.com/',
-      'https://redirector.googlevideo.com/',
     ],
   ),
   _ServiceEntry(
@@ -6843,8 +7530,8 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     ],
     checks: <String>[
       'https://discord.com/',
-      'https://cdn.discordapp.com/',
-      'https://discord.gg/',
+      'https://discord.com/api/v9/gateway',
+      'https://cdn.discordapp.com/embed/avatars/0.png',
     ],
     ports: 'UDP 50000-65535',
   ),
@@ -6900,9 +7587,8 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     ],
     checks: <String>[
       'https://telegram.org/',
-      'https://web.telegram.org/',
-      'https://api.telegram.org/',
-      'https://t.me/',
+      'https://web.telegram.org/k/',
+      'https://t.me/telegram',
     ],
   ),
   _ServiceEntry(
@@ -7557,10 +8243,10 @@ class _CreateDialogState extends State<_CreateDialog> {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 560, maxHeight: 470),
@@ -7591,7 +8277,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                           '${_selected.length} выбрано',
                           '${_selected.length} selected',
                         ),
-                        style: const TextStyle(
+                        style: TextStyle(
                           color: _mutedDim,
                           fontSize: 10,
                           letterSpacing: 0.2,
@@ -7627,8 +8313,8 @@ class _CreateDialogState extends State<_CreateDialog> {
                           hoverRadius: 22,
                           background: _aiGamesPreset ? _white : _card,
                           hoverBackground: _aiGamesPreset
-                              ? const Color(0xFFEDEDED)
-                              : const Color(0xFF1C1C1C),
+                              ? _primaryHover
+                              : _hoverBg,
                           borderColor: _aiGamesPreset ? _white : _line,
                           hoverBorderColor: _aiGamesPreset
                               ? _white
@@ -7677,7 +8363,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                             onTap: _saving
                                 ? null
                                 : () => unawaited(_openOverview()),
-                            textStyle: const TextStyle(
+                            textStyle: TextStyle(
                               color: _white,
                               fontSize: 12,
                               fontWeight: FontWeight.w600,
@@ -7730,7 +8416,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                           ),
                           Text(
                             '${_serviceCatalog.length}',
-                            style: const TextStyle(
+                            style: TextStyle(
                               color: _mutedDim,
                               fontSize: 10,
                               fontWeight: FontWeight.w600,
@@ -7807,7 +8493,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                     child: Text(
                       t('Закрепить вверху списка', 'Pin to top of list'),
                       style: TextStyle(
-                        color: Color(0xFFEDEDED),
+                        color: _textBody,
                         fontSize: 12,
                         letterSpacing: 0.2,
                       ),
@@ -7827,8 +8513,8 @@ class _CreateDialogState extends State<_CreateDialog> {
                   _error!,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Color(0xFFFF7A7A),
+                  style: TextStyle(
+                    color: _dangerSoft,
                     fontSize: 11,
                     height: 1.3,
                     fontWeight: FontWeight.w600,
@@ -7845,13 +8531,13 @@ class _CreateDialogState extends State<_CreateDialog> {
                       radius: 14,
                       hoverRadius: 18,
                       background: _card,
-                      hoverBackground: const Color(0xFF1C1C1C),
+                      hoverBackground: _hoverBg,
                       borderColor: _line,
                       hoverBorderColor: _lineHover,
                       onTap: _canSave && !_saving
                           ? () => unawaited(_save(false))
                           : null,
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _white,
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -7870,13 +8556,13 @@ class _CreateDialogState extends State<_CreateDialog> {
                       radius: 14,
                       hoverRadius: 18,
                       background: _white,
-                      hoverBackground: const Color(0xFFEDEDED),
+                      hoverBackground: _primaryHover,
                       borderColor: _white,
                       hoverBorderColor: _white,
                       onTap: _canSave && !_saving
                           ? () => unawaited(_save(true))
                           : null,
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _bg,
                         fontSize: 12,
                         fontWeight: FontWeight.w800,
@@ -7893,9 +8579,9 @@ class _CreateDialogState extends State<_CreateDialog> {
                 radius: 14,
                 hoverRadius: 18,
                 background: Colors.transparent,
-                hoverBackground: const Color(0xFF1C1C1C),
+                hoverBackground: _hoverBg,
                 onTap: _saving ? null : () => Navigator.of(context).pop(),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _muted,
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
@@ -7930,7 +8616,7 @@ class _ServiceSelectCard extends StatelessWidget {
       radius: 12,
       hoverRadius: 14,
       background: _card,
-      hoverBackground: const Color(0xFF1C1C1C),
+      hoverBackground: _hoverBg,
       borderColor: selected ? _white : _line,
       hoverBorderColor: selected ? _white : _lineHover,
       borderWidth: selected ? 1.5 : 1,
@@ -7950,7 +8636,7 @@ class _ServiceSelectCard extends StatelessWidget {
                   entry.displayName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _white,
                     fontSize: 11.5,
                     fontWeight: FontWeight.w600,
@@ -7961,7 +8647,7 @@ class _ServiceSelectCard extends StatelessWidget {
                   entry.domains.take(2).join(', '),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _muted,
                     fontSize: 9,
                     fontFamily: _monoFamily,
@@ -8113,7 +8799,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
 
   List<_AppChoice> get _visibleRunning {
     if (_gamesOnly) {
-      return const <_AppChoice>[];
+      return <_AppChoice>[];
     }
     final query = _query;
     final popular = _popularApps.map((app) => app.exe.toLowerCase()).toSet();
@@ -8145,10 +8831,10 @@ class _OverviewDialogState extends State<_OverviewDialog> {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 430, maxHeight: 430),
@@ -8172,7 +8858,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                     ),
                   ),
                   if (_loadingRunning)
-                    const SizedBox(
+                    SizedBox(
                       width: 12,
                       height: 12,
                       child: CircularProgressIndicator(
@@ -8186,7 +8872,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                         '${_running.length} процессов',
                         '${_running.length} processes',
                       ),
-                      style: const TextStyle(
+                      style: TextStyle(
                         color: _mutedDim,
                         fontSize: 10,
                         letterSpacing: 0.2,
@@ -8291,9 +8977,9 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                 radius: 14,
                 hoverRadius: 18,
                 background: Colors.transparent,
-                hoverBackground: const Color(0xFF1C1C1C),
+                hoverBackground: _hoverBg,
                 onTap: () => Navigator.of(context).pop(),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _muted,
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
@@ -8328,9 +9014,7 @@ class _OverviewFilterButton extends StatelessWidget {
       radius: 12,
       hoverRadius: 14,
       background: selected ? _white : _card,
-      hoverBackground: selected
-          ? const Color(0xFFEDEDED)
-          : const Color(0xFF1C1C1C),
+      hoverBackground: selected ? _primaryHover : _hoverBg,
       borderColor: selected ? _white : _line,
       hoverBorderColor: selected ? _white : _lineHover,
       hoverScale: 1.02,
@@ -8356,7 +9040,7 @@ class _OverviewSectionLabel extends StatelessWidget {
   Widget build(BuildContext context) {
     return Text(
       text,
-      style: const TextStyle(
+      style: TextStyle(
         color: _mutedDim,
         fontSize: 9,
         fontWeight: FontWeight.w800,
@@ -8387,16 +9071,16 @@ class _OverviewRow extends StatelessWidget {
       radius: 12,
       hoverRadius: 14,
       background: _card,
-      hoverBackground: const Color(0xFF1C1C1C),
+      hoverBackground: _hoverBg,
       borderColor: _line,
       hoverBorderColor: _lineHover,
       hoverScale: 1.01,
       tapScale: 0.98,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+      padding: EdgeInsets.symmetric(horizontal: 12),
       alignment: Alignment.centerLeft,
       child: Row(
         children: [
-          const AppSvgIcon('app', size: 16, color: _muted),
+          AppSvgIcon('app', size: 16, color: _muted),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -8407,7 +9091,7 @@ class _OverviewRow extends StatelessWidget {
                   title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _white,
                     fontSize: 12.5,
                     fontWeight: FontWeight.w600,
@@ -8418,7 +9102,7 @@ class _OverviewRow extends StatelessWidget {
                   exe,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _muted,
                     fontSize: 10.5,
                     fontFamily: _monoFamily,
@@ -8592,12 +9276,7 @@ class _ModeButton extends StatelessWidget {
 // Виджеты
 // ---------------------------------------------------------------------------
 class AppSvgIcon extends StatelessWidget {
-  const AppSvgIcon(
-    this.name, {
-    super.key,
-    this.size = 16,
-    this.color = Colors.white,
-  });
+  const AppSvgIcon(this.name, {super.key, this.size = 16, this.color});
 
   static const Map<String, String> _inline = {
     'stop':
@@ -8617,11 +9296,11 @@ class AppSvgIcon extends StatelessWidget {
 
   final String name;
   final double size;
-  final Color color;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
-    final colorFilter = ColorFilter.mode(color, BlendMode.srcIn);
+    final colorFilter = ColorFilter.mode(color ?? _white, BlendMode.srcIn);
     final raw = _inline[name];
     if (raw != null) {
       return SvgPicture.string(
@@ -8664,7 +9343,7 @@ class _WindowFrame extends StatelessWidget {
             child: DecoratedBox(
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(_windowRadius),
-                border: Border.all(color: const Color(0x1FFFFFFF)),
+                border: Border.all(color: _frameBorder),
               ),
             ),
           ),
@@ -8730,9 +9409,7 @@ class _TitleBarState extends State<_TitleBar> {
                             AppSvgIcon(
                               widget.active ? 'shield_check' : 'shield',
                               size: 18,
-                              color: widget.active
-                                  ? _white
-                                  : const Color(0xFF8A8A8A),
+                              color: widget.active ? _white : _iconMuted,
                             ),
                             const SizedBox(width: 10),
                             const Text(
@@ -8809,7 +9486,7 @@ class _WindowButtonGroup extends StatelessWidget {
         vertical: highlighted ? 5 : 4,
       ),
       decoration: BoxDecoration(
-        color: highlighted ? const Color(0xFF1F1F1F) : const Color(0xFF161616),
+        color: highlighted ? _hoverBgStrong : _card,
         borderRadius: BorderRadius.circular(14),
       ),
       child: Row(mainAxisSize: MainAxisSize.min, children: children),
@@ -8834,7 +9511,7 @@ class _BarLine extends StatelessWidget {
         gradient: LinearGradient(
           colors: [
             const Color(0x00FFFFFF),
-            Color(highlighted ? 0x2EFFFFFF : 0x0FFFFFFF),
+            (highlighted ? _barLineBright : _barLineDim),
             const Color(0x00FFFFFF),
           ],
           stops: const [0.0, 0.5, 1.0],
@@ -8866,9 +9543,7 @@ class _WindowButtonState extends State<_WindowButton> {
 
   @override
   Widget build(BuildContext context) {
-    final hoverColor = widget.isClose
-        ? const Color(0xFF3A2020)
-        : const Color(0xFF262626);
+    final hoverColor = widget.isClose ? _dangerBgSolid : _hoverBgStrong;
 
     final button = MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -8991,7 +9666,7 @@ class _DiagnosticsScreen extends StatelessWidget {
                 status,
                 key: ValueKey(status),
                 textAlign: TextAlign.center,
-                style: const TextStyle(
+                style: TextStyle(
                   color: _statusGrey,
                   fontSize: 12,
                   letterSpacing: 0.4,
@@ -9010,18 +9685,18 @@ class _DiagnosticsScreen extends StatelessWidget {
                     radius: 12,
                     hoverRadius: 14,
                     background: _white,
-                    hoverBackground: const Color(0xFFEDEDED),
+                    hoverBackground: _primaryHover,
                     borderColor: _white,
                     hoverBorderColor: _white,
                     onTap: onRetry,
-                    textStyle: const TextStyle(
+                    textStyle: TextStyle(
                       color: _bg,
                       fontSize: 12,
                       fontWeight: FontWeight.w800,
                       letterSpacing: 0.7,
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  SizedBox(width: 10),
                   SpringButton(
                     label: t('Войти офлайн', 'Continue offline'),
                     width: 132,
@@ -9033,7 +9708,7 @@ class _DiagnosticsScreen extends StatelessWidget {
                     borderColor: _line,
                     hoverBorderColor: _lineHover,
                     onTap: onOffline,
-                    textStyle: const TextStyle(
+                    textStyle: TextStyle(
                       color: _muted,
                       fontSize: 11.5,
                       fontWeight: FontWeight.w600,
@@ -9064,15 +9739,15 @@ class _SystemBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     return Tooltip(
       message: version,
-      waitDuration: const Duration(milliseconds: 450),
+      waitDuration: Duration(milliseconds: 450),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const AppSvgIcon('shield_check', size: 12, color: _lineHover),
+          AppSvgIcon('shield_check', size: 12, color: _lineHover),
           const SizedBox(width: 6),
           Text(
             label,
-            style: const TextStyle(
+            style: TextStyle(
               color: _mutedDim,
               fontSize: 11,
               fontWeight: FontWeight.w600,
@@ -9217,11 +9892,18 @@ class _UpdateInfo {
   final int? archiveSize;
   final String? archiveSha256;
 
+  bool get hasArchiveSha256 =>
+      archiveSha256 != null && archiveSha256!.isNotEmpty;
+  bool get hasSetupSha256 => setupSha256 != null && setupSha256!.isNotEmpty;
+
   bool get available =>
       latest != null && _UpdateChecker.compare(latest!, current) > 0;
-  bool get canDirectUpdate => available && archiveUrl != null;
+  bool get canDirectUpdate =>
+      available && archiveUrl != null && hasArchiveSha256;
   bool get canAutoDownload =>
-      available && (archiveUrl != null || setupUrl != null);
+      available &&
+      ((archiveUrl != null && hasArchiveSha256) ||
+          (setupUrl != null && hasSetupSha256));
 }
 
 class _UpdateChecker {
@@ -9376,10 +10058,15 @@ class _UpdateChecker {
         if (size != null && (size < 1024 * 1024 || size > 300 * 1024 * 1024)) {
           continue;
         }
+        // Без SHA-256 из доверенного ответа GitHub ассет не принимаем.
+        final sha = _parseSha256(asset['digest']);
+        if (sha == null) {
+          continue;
+        }
         archiveUrl = link;
         archiveName = name;
         archiveSize = size;
-        archiveSha256 = _parseSha256(asset['digest']);
+        archiveSha256 = sha;
         break;
       }
 
@@ -9395,10 +10082,14 @@ class _UpdateChecker {
         if (!_validAssetUrl(link)) {
           continue;
         }
+        final sha = _parseSha256(asset['digest']);
+        if (sha == null) {
+          continue;
+        }
         setupUrl = link;
         setupName = (asset['name'] ?? '').toString().trim();
         setupSize = (asset['size'] as num?)?.toInt();
-        setupSha256 = _parseSha256(asset['digest']);
+        setupSha256 = sha;
         break;
       }
     }
@@ -9525,16 +10216,73 @@ class _UpdateChecker {
       if (assetsResponse.statusCode != 200) {
         return null;
       }
+      final assets = _parseExpandedAssetsHtml(body, tag);
+      if (assets.any((asset) => _parseSha256(asset['digest']) == null)) {
+        final sums = await _fetchSha256Sums(
+          client,
+          tag,
+          'obhodfot/$_appVersion',
+        );
+        for (final asset in assets) {
+          if (_parseSha256(asset['digest']) != null) continue;
+          final hash = sums[(asset['name'] ?? '').toString()];
+          if (hash != null) {
+            asset['digest'] = 'sha256:$hash';
+          }
+        }
+      }
       return _infoFromData(<String, dynamic>{
         'tag_name': tag,
         'html_url': 'https://github.com/$_appRepo/releases/tag/$tag',
         'body': '',
-        'assets': _parseExpandedAssetsHtml(body, tag),
+        'assets': assets,
       });
     } catch (_) {
       return null;
     } finally {
       client.close(force: true);
+    }
+  }
+
+  static Map<String, String> _parseSha256Sums(String text) {
+    final result = <String, String>{};
+    final linePattern = RegExp(r'^([0-9a-fA-F]{64})\s+\*?(.+)$');
+    for (final raw in text.split(RegExp(r'\r?\n'))) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      final match = linePattern.firstMatch(line);
+      if (match == null) continue;
+      final name = match.group(2)!.trim().replaceAll('\\', '/');
+      if (name.isEmpty) continue;
+      result[name] = match.group(1)!.toLowerCase();
+    }
+    return result;
+  }
+
+  static Future<Map<String, String>> _fetchSha256Sums(
+    HttpClient client,
+    String tag,
+    String userAgent,
+  ) async {
+    try {
+      final uri = Uri.parse(
+        'https://github.com/$_appRepo/releases/download/'
+        '${Uri.encodeComponent(tag)}/SHA256SUMS.txt',
+      );
+      final request = await client.getUrl(uri).timeout(_timeout);
+      request.headers.set(HttpHeaders.userAgentHeader, userAgent);
+      request.headers.set(HttpHeaders.acceptHeader, '*/*');
+      final response = await request.close().timeout(_timeout);
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(_timeout);
+      if (response.statusCode != 200) {
+        return const {};
+      }
+      return _parseSha256Sums(body);
+    } catch (_) {
+      return const {};
     }
   }
 
@@ -9556,7 +10304,10 @@ class _UpdateChecker {
     _UpdateInfo info, {
     void Function(int received, int? total)? onProgress,
   }) async {
-    final archive = info.archiveUrl != null && info.archiveUrl!.isNotEmpty;
+    final archive =
+        info.archiveUrl != null &&
+        info.archiveUrl!.isNotEmpty &&
+        info.hasArchiveSha256;
     final url = archive ? info.archiveUrl! : info.setupUrl;
     if (url == null || url.isEmpty) {
       throw FormatException(
@@ -9570,12 +10321,16 @@ class _UpdateChecker {
     }
     final expectedSize = archive ? info.archiveSize : info.setupSize;
     final expectedSha256 = archive ? info.archiveSha256 : info.setupSha256;
-    final base =
-        Platform.environment['LOCALAPPDATA'] ??
-        Platform.environment['TEMP'] ??
-        Directory.systemTemp.path;
+    if (expectedSha256 == null || expectedSha256.trim().isEmpty) {
+      throw FormatException(
+        t(
+          'у файла обновления нет SHA-256 — загрузка запрещена',
+          'the update file has no SHA-256 — download is blocked',
+        ),
+      );
+    }
     final separator = Platform.pathSeparator;
-    final dir = Directory('$base${separator}obhodfot${separator}updates');
+    final dir = Directory('${appDataDir()}${separator}updates');
     await dir.create(recursive: true);
 
     final rawName = ((archive ? info.archiveName : info.setupName) ?? '')
@@ -9588,14 +10343,14 @@ class _UpdateChecker {
     final part = File('${target.path}.part');
 
     Future<bool> matchesDigest(File file) async {
-      if (expectedSha256 == null || expectedSha256.isEmpty) {
-        return true;
+      if (expectedSha256.isEmpty) {
+        return false;
       }
       if (!await file.exists()) {
         return false;
       }
       final digest = await sha256.bind(file.openRead()).first;
-      return digest.toString().toLowerCase() == expectedSha256;
+      return digest.toString().toLowerCase() == expectedSha256.toLowerCase();
     }
 
     // Уже скачанный файл переиспользуем только при точном совпадении размера
@@ -9611,7 +10366,7 @@ class _UpdateChecker {
       }
     }
 
-    final hasDigest = expectedSha256 != null && expectedSha256.isNotEmpty;
+    final hasDigest = expectedSha256.isNotEmpty;
     const maxBytes = 300 * 1024 * 1024;
     Object? lastError;
     var skippedMirrorsWithoutDigest = false;
@@ -9799,14 +10554,32 @@ class _UpdateChecker {
   }
 }
 
-class _InfoDialog extends StatefulWidget {
-  const _InfoDialog();
+class _AboutScreen extends StatefulWidget {
+  const _AboutScreen({
+    required this.backendReady,
+    required this.isAdmin,
+    required this.engineFound,
+    required this.active,
+    required this.activeProfile,
+    required this.watchdogRestarts,
+    required this.osLabel,
+    required this.osVersion,
+  });
+
+  final bool backendReady;
+  final bool isAdmin;
+  final bool engineFound;
+  final bool active;
+  final String? activeProfile;
+  final int watchdogRestarts;
+  final String osLabel;
+  final String osVersion;
 
   @override
-  State<_InfoDialog> createState() => _InfoDialogState();
+  State<_AboutScreen> createState() => _AboutScreenState();
 }
 
-class _InfoDialogState extends State<_InfoDialog> {
+class _AboutScreenState extends State<_AboutScreen> {
   final Map<String, String> _statuses = <String, String>{
     for (final entry in _serviceCatalog) entry.slug: entry.status,
   };
@@ -9827,6 +10600,21 @@ class _InfoDialogState extends State<_InfoDialog> {
     unawaited(_checkUpdates());
   }
 
+  Future<void> _openUrl(String url) async {
+    try {
+      await Process.run('cmd', <String>['/c', 'start', '', url]);
+    } catch (_) {
+      // Ссылка не открылась — молча игнорируем.
+    }
+  }
+
+  Future<void> _openLicense() async {
+    await _showSpringDialogOn<void>(
+      context,
+      (dialogContext) => const _LicenseDialog(),
+    );
+  }
+
   Future<void> _checkUpdates() async {
     if (_updateChecking) {
       return;
@@ -9844,11 +10632,7 @@ class _InfoDialogState extends State<_InfoDialog> {
 
   Future<void> _openRelease() async {
     final url = _update?.url ?? 'https://github.com/$_appRepo/releases';
-    try {
-      await Process.run('cmd', <String>['/c', 'start', '', url]);
-    } catch (_) {
-      // Ссылка не открылась — молча игнорируем.
-    }
+    await _openUrl(url);
   }
 
   Future<void> _check() async {
@@ -9937,7 +10721,7 @@ class _InfoDialogState extends State<_InfoDialog> {
         'Доступна версия ${update!.latest}',
         'Version ${update.latest} is available',
       );
-      color = const Color(0xFF22C55E);
+      color = _success;
       actionLabel = t('Скачать', 'Download');
       action = () => unawaited(_openRelease());
     } else if (failed) {
@@ -9945,7 +10729,7 @@ class _InfoDialogState extends State<_InfoDialog> {
         'Не удалось проверить обновления',
         'Could not check for updates',
       );
-      color = const Color(0xFFEAB308);
+      color = _warning;
       actionLabel = t('Повторить', 'Retry');
       action = () => unawaited(_checkUpdates());
     } else {
@@ -9971,7 +10755,7 @@ class _InfoDialogState extends State<_InfoDialog> {
             size: 15,
             color: color,
           ),
-          const SizedBox(width: 8),
+          SizedBox(width: 8),
           Expanded(
             child: Text(
               text,
@@ -9985,7 +10769,7 @@ class _InfoDialogState extends State<_InfoDialog> {
             ),
           ),
           if (actionLabel != null) ...[
-            const SizedBox(width: 8),
+            SizedBox(width: 8),
             SpringButton(
               label: actionLabel,
               height: 28,
@@ -9997,7 +10781,7 @@ class _InfoDialogState extends State<_InfoDialog> {
               borderColor: _lineHover,
               hoverBorderColor: _lineHover,
               onTap: action,
-              textStyle: const TextStyle(
+              textStyle: TextStyle(
                 color: _white,
                 fontSize: 10,
                 fontWeight: FontWeight.w600,
@@ -10009,192 +10793,428 @@ class _InfoDialogState extends State<_InfoDialog> {
     );
   }
 
+  Widget _sectionTitle(String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Text(
+        text,
+        style: TextStyle(
+          color: _muted,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 1.4,
+        ),
+      ),
+    );
+  }
+
+  Widget _aboutCard({required Widget child}) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: _line),
+      ),
+      child: child,
+    );
+  }
+
+  Widget _componentRow(String label, String value, bool ok) {
+    final color = ok ? _success : _danger;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(color: _textSoft, fontSize: 11.5),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: ok ? _white : _dangerSoft,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopBar() {
+    return SizedBox(
+      height: 54,
+      child: Stack(
+        children: [
+          const Positioned.fill(
+            child: DragToMoveArea(child: SizedBox.expand()),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 7, 12, 7),
+            child: Row(
+              children: [
+                SpringButton(
+                  label: t('Назад', 'Back'),
+                  iconBuilder: (color) =>
+                      Icon(Icons.arrow_back_rounded, size: 16, color: color),
+                  iconGap: 5,
+                  width: 96,
+                  height: 36,
+                  radius: 12,
+                  hoverRadius: 14,
+                  background: Colors.transparent,
+                  hoverBackground: _hoverBg,
+                  borderColor: _line,
+                  hoverBorderColor: _lineHover,
+                  onTap: () => Navigator.of(context).maybePop(),
+                  textStyle: TextStyle(
+                    color: _muted,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  hoverTextColor: _white,
+                ),
+                const SizedBox(width: 12),
+                Text(
+                  t('О приложении', 'About'),
+                  style: TextStyle(
+                    color: _white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.6,
+                  ),
+                ),
+                const Spacer(),
+                _WindowButtonGroup(
+                  highlighted: false,
+                  children: [
+                    _WindowButton(
+                      icon: 'minus',
+                      tooltip: t('Свернуть', 'Minimize'),
+                      onTap: () => windowManager.minimize(),
+                    ),
+                    const SizedBox(width: 2),
+                    _WindowButton(
+                      icon: 'close',
+                      tooltip: t('Закрыть', 'Close'),
+                      isClose: true,
+                      onTap: () => unawaited(windowManager.close()),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _linkButton(
+    String label,
+    VoidCallback? onTap, {
+    bool primary = false,
+  }) {
+    final width = (label.length * 7.2 + 38).clamp(92.0, 230.0).toDouble();
+    return SpringButton(
+      label: label,
+      width: width,
+      height: 36,
+      radius: 12,
+      hoverRadius: 14,
+      background: primary ? _white : Colors.transparent,
+      hoverBackground: primary ? _primaryHover : _hoverBg,
+      borderColor: primary ? _white : _lineHover,
+      hoverBorderColor: primary ? _white : _lineHover,
+      onTap: onTap,
+      textStyle: TextStyle(
+        color: primary ? _bg : _muted,
+        fontSize: 11,
+        fontWeight: FontWeight.w700,
+      ),
+      hoverTextColor: primary ? _bg : _white,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Dialog(
+    final statusLabel = widget.active
+        ? (widget.activeProfile ?? t('запущен', 'running'))
+        : t('выключен', 'off');
+    return Scaffold(
       backgroundColor: _bg,
-      surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 470, maxHeight: 470),
-        child: SpringScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  const _AppLogo(size: 36),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'obhodfot v$_appVersion',
-                          style: TextStyle(
-                            color: _white,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.4,
+      body: Column(
+        children: [
+          _buildTopBar(),
+          Expanded(
+            child: SpringScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 640),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          const _AppLogo(size: 44),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'obhodfot v$_appVersion',
+                                  style: TextStyle(
+                                    color: _white,
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 0.4,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  t(
+                                    'автор hlepnik • бесплатно • MIT License',
+                                    'by hlepnik • free • MIT License',
+                                  ),
+                                  style: TextStyle(
+                                    color: _muted,
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
+                          const SizedBox(width: 10),
+                          _linkButton(
+                            'GitHub',
+                            () => unawaited(
+                              _openUrl('https://github.com/$_appRepo'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      _buildUpdateBanner(),
+                      const SizedBox(height: 16),
+                      _sectionTitle(t('СОСТОЯНИЕ КОМПОНЕНТОВ', 'COMPONENTS')),
+                      _aboutCard(
+                        child: Column(
+                          children: [
+                            _componentRow(
+                              'core.exe',
+                              widget.backendReady
+                                  ? t('работает', 'running')
+                                  : t('не запущен', 'not running'),
+                              widget.backendReady,
+                            ),
+                            _componentRow(
+                              'winws2.exe',
+                              widget.engineFound
+                                  ? (widget.active
+                                        ? t('активен', 'active')
+                                        : t('найден', 'found'))
+                                  : t('не найден', 'not found'),
+                              widget.engineFound,
+                            ),
+                            _componentRow(
+                              t('Права администратора', 'Administrator'),
+                              widget.isAdmin
+                                  ? t('есть', 'yes')
+                                  : t('нет', 'no'),
+                              widget.isAdmin,
+                            ),
+                            _componentRow(
+                              t('Обход', 'Bypass'),
+                              statusLabel,
+                              widget.active,
+                            ),
+                            _componentRow(
+                              t('Автоперезапуск движка', 'Engine auto-restart'),
+                              widget.watchdogRestarts > 0
+                                  ? t(
+                                      'перезапусков: ${widget.watchdogRestarts}',
+                                      'restarts: ${widget.watchdogRestarts}',
+                                    )
+                                  : t('ожидает', 'standby'),
+                              true,
+                            ),
+                            _componentRow(
+                              t('Система', 'System'),
+                              '${widget.osLabel} • ${widget.osVersion}',
+                              true,
+                            ),
+                          ],
                         ),
-                        SizedBox(height: 3),
+                      ),
+                      const SizedBox(height: 16),
+                      _sectionTitle(t('СЕРВИСЫ И ИГРЫ', 'SERVICES AND GAMES')),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                t(
+                                  '[✓] Все узлы доступны  •  [?] Часть узлов  •  [×] Нет доступа',
+                                  '[✓] All nodes available  •  [?] Some nodes  •  [×] No access',
+                                ),
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: _muted.withValues(alpha: 0.95),
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          _linkButton(
+                            _checking
+                                ? (_progressTotal > 0
+                                      ? '$_progressDone/$_progressTotal'
+                                      : '...')
+                                : (_results.isEmpty
+                                      ? t('Проверить', 'Check')
+                                      : t('Ещё раз', 'Again')),
+                            _checking ? null : () => unawaited(_check()),
+                            primary: true,
+                          ),
+                        ],
+                      ),
+                      if (_note != null) ...[
+                        const SizedBox(height: 6),
                         Text(
-                          t('автор hlepnik', 'by hlepnik'),
+                          _note!,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: _muted,
-                            fontSize: 11.5,
-                            letterSpacing: 0.2,
+                            fontSize: 10.5,
+                            height: 1.3,
                           ),
                         ),
                       ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _buildUpdateBanner(),
-              const SizedBox(height: 10),
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  t(
-                    '[✓] Все узлы доступны  •  [?] Часть узлов  •  [×] Нет доступа',
-                    '[✓] All nodes available  •  [?] Some nodes  •  [×] No access',
-                  ),
-                  maxLines: 1,
-                  style: TextStyle(
-                    color: _muted.withValues(alpha: 0.95),
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.2,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              SpringButton(
-                label: _checking
-                    ? (_progressTotal > 0
-                          ? t(
-                              'Проверка $_progressDone/$_progressTotal...',
-                              'Checking $_progressDone/$_progressTotal...',
-                            )
-                          : t('Проверка...', 'Checking...'))
-                    : (_results.isEmpty
-                          ? t(
-                              'Проверить доступность сейчас',
-                              'Check availability now',
-                            )
-                          : t('Проверить ещё раз', 'Check again')),
-                iconBuilder: (color) =>
-                    AppSvgIcon('shield_check', size: 16, color: color),
-                iconGap: 8,
-                height: 44,
-                radius: 14,
-                hoverRadius: 18,
-                background: _white,
-                hoverBackground: const Color(0xFFEDEDED),
-                borderColor: _white,
-                hoverBorderColor: _white,
-                onTap: _checking ? null : () => unawaited(_check()),
-                textStyle: const TextStyle(
-                  color: _bg,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 0.5,
-                ),
-              ),
-              if (_note != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  _note!,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: _note!.startsWith('core.exe')
-                        ? const Color(0xFFFF7A7A)
-                        : _muted,
-                    fontSize: 10.5,
-                    height: 1.3,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 14),
-              Container(height: 1, color: _line),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      t('СЕРВИСЫ И ИГРЫ', 'SERVICES AND GAMES'),
-                      style: TextStyle(
-                        color: _muted,
-                        fontSize: 10.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.4,
+                      const SizedBox(height: 10),
+                      LayoutBuilder(
+                        builder: (context, constraints) {
+                          final columns = constraints.maxWidth >= 560 ? 3 : 2;
+                          const spacing = 8.0;
+                          final tileWidth =
+                              (constraints.maxWidth - spacing * (columns - 1)) /
+                              columns;
+                          return Wrap(
+                            spacing: spacing,
+                            runSpacing: 6,
+                            children: [
+                              for (final entry in _serviceCatalog)
+                                SizedBox(
+                                  width: tileWidth,
+                                  child: _InfoServiceTile(
+                                    entry: entry,
+                                    status:
+                                        _statuses[entry.slug] ?? entry.status,
+                                    onTap: _results[entry.slug] == null
+                                        ? null
+                                        : () => unawaited(_openDetails(entry)),
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
                       ),
-                    ),
-                  ),
-                  Text(
-                    '${_serviceCatalog.length}',
-                    style: const TextStyle(
-                      color: _mutedDim,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final tileWidth = (constraints.maxWidth - 8) / 2;
-                  return Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: [
-                      for (final entry in _serviceCatalog)
-                        SizedBox(
-                          width: tileWidth,
-                          child: _InfoServiceTile(
-                            entry: entry,
-                            status: _statuses[entry.slug] ?? entry.status,
-                            onTap: _results[entry.slug] == null
-                                ? null
-                                : () => unawaited(_openDetails(entry)),
-                          ),
+                      const SizedBox(height: 16),
+                      _sectionTitle(
+                        t('ЛИЦЕНЗИЯ И ССЫЛКИ', 'LICENSE AND LINKS'),
+                      ),
+                      _aboutCard(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              t(
+                                'obhodfot распространяется бесплатно по лицензии MIT. Исходный код открыт на GitHub.',
+                                'obhodfot is free software under the MIT License. The source code is open on GitHub.',
+                              ),
+                              style: TextStyle(
+                                color: _textSoft,
+                                fontSize: 11.5,
+                                height: 1.4,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                _linkButton(
+                                  t('Лицензия MIT', 'MIT License'),
+                                  () => unawaited(_openLicense()),
+                                ),
+                                _linkButton(
+                                  t('Репозиторий', 'Repository'),
+                                  () => unawaited(
+                                    _openUrl('https://github.com/$_appRepo'),
+                                  ),
+                                ),
+                                _linkButton(
+                                  t('Релизы', 'Releases'),
+                                  () => unawaited(_openRelease()),
+                                ),
+                                _linkButton(
+                                  t('Сообщить о проблеме', 'Report an issue'),
+                                  () => unawaited(
+                                    _openUrl(
+                                      'https://github.com/$_appRepo/issues',
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
+                      ),
+                      const SizedBox(height: 16),
+                      SpringButton(
+                        label: t('Закрыть', 'Close'),
+                        height: 44,
+                        radius: 14,
+                        hoverRadius: 18,
+                        background: Colors.transparent,
+                        hoverBackground: _hoverBg,
+                        onTap: () => Navigator.of(context).maybePop(),
+                        textStyle: TextStyle(
+                          color: _muted,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.3,
+                        ),
+                        hoverTextColor: _white,
+                      ),
                     ],
-                  );
-                },
-              ),
-              const SizedBox(height: 14),
-              SpringButton(
-                label: t('Закрыть', 'Close'),
-                height: 44,
-                radius: 14,
-                hoverRadius: 18,
-                background: Colors.transparent,
-                hoverBackground: const Color(0xFF1C1C1C),
-                onTap: () => Navigator.of(context).pop(),
-                textStyle: const TextStyle(
-                  color: _muted,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.3,
+                  ),
                 ),
-                hoverTextColor: _white,
               ),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -10304,22 +11324,22 @@ class _ProfileServiceCheckDialogState
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 470, maxHeight: 500),
+        constraints: BoxConstraints(maxWidth: 470, maxHeight: 500),
         child: SpringScrollView(
-          padding: const EdgeInsets.all(20),
+          padding: EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
                 children: [
-                  const Icon(Icons.shield_outlined, size: 24, color: _white),
+                  Icon(Icons.shield_outlined, size: 24, color: _white),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Column(
@@ -10338,7 +11358,7 @@ class _ProfileServiceCheckDialogState
                           widget.profile,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: TextStyle(
                             color: _muted,
                             fontSize: 11,
                             fontFamily: _monoFamily,
@@ -10366,11 +11386,11 @@ class _ProfileServiceCheckDialogState
                 radius: 14,
                 hoverRadius: 18,
                 background: _white,
-                hoverBackground: const Color(0xFFEDEDED),
+                hoverBackground: _primaryHover,
                 borderColor: _white,
                 hoverBorderColor: _white,
                 onTap: _checking ? null : () => unawaited(_run()),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _bg,
                   fontSize: 12,
                   fontWeight: FontWeight.w800,
@@ -10383,11 +11403,7 @@ class _ProfileServiceCheckDialogState
                   _note!,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: _muted,
-                    fontSize: 10.5,
-                    height: 1.3,
-                  ),
+                  style: TextStyle(color: _muted, fontSize: 10.5, height: 1.3),
                 ),
               ],
               const SizedBox(height: 12),
@@ -10421,9 +11437,9 @@ class _ProfileServiceCheckDialogState
                 radius: 14,
                 hoverRadius: 18,
                 background: Colors.transparent,
-                hoverBackground: const Color(0xFF1C1C1C),
+                hoverBackground: _hoverBg,
                 onTap: () => Navigator.of(context).pop(),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _muted,
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
@@ -10454,7 +11470,7 @@ class _InfoServiceTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final tile = Container(
       height: 34,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: EdgeInsets.symmetric(horizontal: 8),
       decoration: BoxDecoration(
         color: _card,
         borderRadius: BorderRadius.circular(10),
@@ -10463,24 +11479,24 @@ class _InfoServiceTile extends StatelessWidget {
       child: Row(
         children: [
           ServiceBrandIcon(entry.slug, entry.displayName),
-          const SizedBox(width: 7),
+          SizedBox(width: 7),
           Expanded(
             child: Text(
               entry.name,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
+              style: TextStyle(
                 color: _white,
                 fontSize: 10.5,
                 fontWeight: FontWeight.w600,
               ),
             ),
           ),
-          const SizedBox(width: 5),
+          SizedBox(width: 5),
           ServiceStatusBadge(status),
           if (onTap != null) ...[
-            const SizedBox(width: 3),
-            const Icon(Icons.chevron_right, size: 12, color: _mutedDim),
+            SizedBox(width: 3),
+            Icon(Icons.chevron_right, size: 12, color: _mutedDim),
           ],
         ],
       ),
@@ -10507,15 +11523,15 @@ class _ServiceDetailsDialog extends StatelessWidget {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: EdgeInsets.all(24),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 470, maxHeight: 470),
+        constraints: BoxConstraints(maxWidth: 470, maxHeight: 470),
         child: Padding(
-          padding: const EdgeInsets.all(20),
+          padding: EdgeInsets.all(20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -10523,7 +11539,7 @@ class _ServiceDetailsDialog extends StatelessWidget {
               Row(
                 children: [
                   ServiceBrandIcon(entry.slug, entry.displayName, size: 24),
-                  const SizedBox(width: 10),
+                  SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -10532,19 +11548,19 @@ class _ServiceDetailsDialog extends StatelessWidget {
                           entry.displayName,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
+                          style: TextStyle(
                             color: _white,
                             fontSize: 15,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
-                        const SizedBox(height: 2),
+                        SizedBox(height: 2),
                         Text(
                           t(
                             'Проверено узлов: ${result.probes.length}',
                             'Nodes checked: ${result.probes.length}',
                           ),
-                          style: const TextStyle(color: _muted, fontSize: 11),
+                          style: TextStyle(color: _muted, fontSize: 11),
                         ),
                       ],
                     ),
@@ -10572,9 +11588,9 @@ class _ServiceDetailsDialog extends StatelessWidget {
                 radius: 14,
                 hoverRadius: 18,
                 background: Colors.transparent,
-                hoverBackground: const Color(0xFF1C1C1C),
+                hoverBackground: _hoverBg,
                 onTap: () => Navigator.of(context).pop(),
-                textStyle: const TextStyle(
+                textStyle: TextStyle(
                   color: _muted,
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
@@ -10597,9 +11613,9 @@ class _ServiceProbeRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (Color color, String label) = switch (probe.status) {
-      'working' => (const Color(0xFF22C55E), t('доступен', 'available')),
-      'partial' => (const Color(0xFFEAB308), t('с ограничениями', 'limited')),
-      _ => (const Color(0xFFEF4444), t('недоступен', 'unavailable')),
+      'working' => (_success, t('доступен', 'available')),
+      'partial' => (_warning, t('с ограничениями', 'limited')),
+      _ => (_danger, t('недоступен', 'unavailable')),
     };
     final details = <String>[
       if (probe.code != null) 'HTTP ${probe.code}',
@@ -10630,7 +11646,7 @@ class _ServiceProbeRow extends StatelessWidget {
                   probe.host,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _white,
                     fontSize: 11.5,
                     fontWeight: FontWeight.w600,
@@ -10642,9 +11658,7 @@ class _ServiceProbeRow extends StatelessWidget {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    color: probe.status == 'broken'
-                        ? const Color(0xFFFF9A9A)
-                        : _muted,
+                    color: probe.status == 'broken' ? _dangerSoft : _muted,
                     fontSize: 10,
                     height: 1.3,
                   ),
@@ -11059,13 +12073,7 @@ class _LogsDialogState extends State<_LogsDialog> {
   List<_LogEntry> _entries = const <_LogEntry>[];
   DateTime? _updatedAt;
 
-  String get _logDir {
-    final base =
-        Platform.environment['LOCALAPPDATA'] ??
-        Platform.environment['TEMP'] ??
-        Directory.systemTemp.path;
-    return '$base${Platform.pathSeparator}obhodfot';
-  }
+  String get _logDir => appDataDir();
 
   @override
   void initState() {
@@ -11208,14 +12216,14 @@ class _LogsDialogState extends State<_LogsDialog> {
         children: [
           Text(
             '$label: ',
-            style: const TextStyle(
+            style: TextStyle(
               color: _mutedDim,
               fontSize: 9.5,
               fontWeight: FontWeight.w600,
             ),
           ),
           ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 190),
+            constraints: BoxConstraints(maxWidth: 190),
             child: Text(
               value,
               maxLines: 1,
@@ -11241,7 +12249,7 @@ class _LogsDialogState extends State<_LogsDialog> {
       radius: 9,
       hoverRadius: 11,
       background: selected ? _white : Colors.transparent,
-      hoverBackground: selected ? const Color(0xFFEDEDED) : _line,
+      hoverBackground: selected ? _primaryHover : _line,
       borderColor: selected ? _white : _line,
       hoverBorderColor: selected ? _white : _lineHover,
       onTap: () => setState(() => _tab = index),
@@ -11257,11 +12265,11 @@ class _LogsDialogState extends State<_LogsDialog> {
   Widget _empty(String text) {
     return Center(
       child: Padding(
-        padding: const EdgeInsets.all(20),
+        padding: EdgeInsets.all(20),
         child: Text(
           text,
           textAlign: TextAlign.center,
-          style: const TextStyle(color: _muted, fontSize: 11.5, height: 1.4),
+          style: TextStyle(color: _muted, fontSize: 11.5, height: 1.4),
         ),
       ),
     );
@@ -11269,7 +12277,7 @@ class _LogsDialogState extends State<_LogsDialog> {
 
   Widget _eventsView() {
     if (_loading) {
-      return const Center(
+      return Center(
         child: SizedBox(
           width: 18,
           height: 18,
@@ -11312,7 +12320,7 @@ class _LogsDialogState extends State<_LogsDialog> {
 
   Widget _engineView() {
     if (_loading) {
-      return const Center(
+      return Center(
         child: SizedBox(
           width: 18,
           height: 18,
@@ -11339,11 +12347,11 @@ class _LogsDialogState extends State<_LogsDialog> {
         border: Border.all(color: _line),
       ),
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(10),
+        padding: EdgeInsets.all(10),
         child: SelectableText(
           _engineRaw,
-          style: const TextStyle(
-            color: Color(0xFFBDBDBD),
+          style: TextStyle(
+            color: _textSoft,
             fontFamily: _monoFamily,
             fontSize: 10,
             height: 1.35,
@@ -11358,18 +12366,18 @@ class _LogsDialogState extends State<_LogsDialog> {
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
-      insetPadding: const EdgeInsets.all(20),
+      insetPadding: EdgeInsets.all(20),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(24),
-        side: const BorderSide(color: _line),
+        side: BorderSide(color: _line),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680, maxHeight: 480),
+        constraints: BoxConstraints(maxWidth: 680, maxHeight: 480),
         child: SizedBox(
           width: 640,
           height: 450,
           child: Padding(
-            padding: const EdgeInsets.all(18),
+            padding: EdgeInsets.all(18),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -11384,7 +12392,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                         borderRadius: BorderRadius.circular(10),
                         border: Border.all(color: _line),
                       ),
-                      child: const AppSvgIcon('logs', size: 16, color: _white),
+                      child: AppSvgIcon('logs', size: 16, color: _white),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -11423,7 +12431,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                       widget.active
                           ? t('включён', 'enabled')
                           : t('выключен', 'disabled'),
-                      widget.active ? const Color(0xFF22C55E) : _muted,
+                      widget.active ? _success : _muted,
                     ),
                     _pill(
                       t('Профиль', 'Profile'),
@@ -11437,16 +12445,14 @@ class _LogsDialogState extends State<_LogsDialog> {
                       widget.isAdmin
                           ? t('админ', 'admin')
                           : t('пользователь', 'user'),
-                      widget.isAdmin ? const Color(0xFF22C55E) : _muted,
+                      widget.isAdmin ? _success : _muted,
                     ),
                     _pill(
                       t('Ядро', 'Core'),
                       widget.backendReady
                           ? t('на связи', 'online')
                           : t('не отвечает', 'not responding'),
-                      widget.backendReady
-                          ? const Color(0xFF22C55E)
-                          : const Color(0xFFEF4444),
+                      widget.backendReady ? _success : _danger,
                     ),
                     _pill(
                       t('Обновлено', 'Updated'),
@@ -11466,7 +12472,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                       Text(
                         t('Отчёт скопирован', 'Report copied'),
                         style: TextStyle(
-                          color: Color(0xFF22C55E),
+                          color: _success,
                           fontSize: 9.5,
                           fontWeight: FontWeight.w600,
                         ),
@@ -11488,7 +12494,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                       radius: 10,
                       hoverRadius: 12,
                       onTap: _loading ? null : () => unawaited(_load()),
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _white,
                         fontSize: 10.5,
                         fontWeight: FontWeight.w600,
@@ -11505,7 +12511,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                       radius: 10,
                       hoverRadius: 12,
                       onTap: () => unawaited(_copyReport()),
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _white,
                         fontSize: 10.5,
                         fontWeight: FontWeight.w600,
@@ -11522,7 +12528,7 @@ class _LogsDialogState extends State<_LogsDialog> {
                       radius: 10,
                       hoverRadius: 12,
                       onTap: () => unawaited(_openFolder()),
-                      textStyle: const TextStyle(
+                      textStyle: TextStyle(
                         color: _white,
                         fontSize: 10.5,
                         fontWeight: FontWeight.w600,
@@ -11538,9 +12544,9 @@ class _LogsDialogState extends State<_LogsDialog> {
                   radius: 14,
                   hoverRadius: 18,
                   background: Colors.transparent,
-                  hoverBackground: const Color(0xFF1C1C1C),
+                  hoverBackground: _hoverBg,
                   onTap: () => Navigator.of(context).pop(),
-                  textStyle: const TextStyle(
+                  textStyle: TextStyle(
                     color: _muted,
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
@@ -11566,9 +12572,9 @@ class _LogRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final color = switch (entry.level) {
-      _LogLevel.success => const Color(0xFF22C55E),
-      _LogLevel.warning => const Color(0xFFEAB308),
-      _LogLevel.error => const Color(0xFFEF4444),
+      _LogLevel.success => _success,
+      _LogLevel.warning => _warning,
+      _LogLevel.error => _danger,
       _LogLevel.info => _muted,
     };
 
@@ -11581,7 +12587,7 @@ class _LogRow extends StatelessWidget {
             width: 62,
             child: Text(
               time,
-              style: const TextStyle(
+              style: TextStyle(
                 color: _mutedDim,
                 fontFamily: _monoFamily,
                 fontSize: 9.5,
@@ -11624,7 +12630,7 @@ class _LogRow extends StatelessWidget {
                     entry.detail!,
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: _muted,
                       fontSize: 9.8,
                       height: 1.35,
@@ -11713,7 +12719,7 @@ class _GithubBadgeState extends State<_GithubBadge> {
 }
 
 class SpringButton extends StatefulWidget {
-  const SpringButton({
+  SpringButton({
     super.key,
     this.label,
     this.child,
@@ -11722,27 +12728,33 @@ class SpringButton extends StatefulWidget {
     this.height = 48,
     this.radius = 16,
     this.hoverRadius = 20,
-    this.background = _card,
-    this.hoverBackground = const Color(0xFF1C1C1C),
-    this.borderColor = _line,
-    this.hoverBorderColor = _lineHover,
+    Color? background,
+    Color? hoverBackground,
+    Color? borderColor,
+    Color? hoverBorderColor,
     this.borderWidth = 1,
     this.hoverScale = 1.03,
     this.tapScale = 0.94,
     this.hoverTextColor,
     this.iconBuilder,
     this.iconGap = 8,
-    this.textStyle = const TextStyle(
-      color: _white,
-      fontSize: 12,
-      fontWeight: FontWeight.w600,
-      letterSpacing: 1.2,
-    ),
+    TextStyle? textStyle,
     this.padding = EdgeInsets.zero,
     this.alignment = Alignment.center,
     this.decorationDuration = const Duration(milliseconds: 220),
     this.decorationCurve = Curves.easeOutCubic,
-  });
+  }) : background = background ?? _card,
+       hoverBackground = hoverBackground ?? _hoverBg,
+       borderColor = borderColor ?? _line,
+       hoverBorderColor = hoverBorderColor ?? _lineHover,
+       textStyle =
+           textStyle ??
+           TextStyle(
+             color: _white,
+             fontSize: 12,
+             fontWeight: FontWeight.w600,
+             letterSpacing: 1.2,
+           );
 
   final String? label;
   final Widget? child;
@@ -11962,7 +12974,7 @@ class _DialogLabel extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: 8),
       child: Text(
         text,
-        style: const TextStyle(
+        style: TextStyle(
           color: _muted,
           fontSize: 11,
           fontWeight: FontWeight.w600,

@@ -50,6 +50,32 @@ func TestNormalizeListenAddress(t *testing.T) {
 	}
 }
 
+func TestPortableCacheDirFor(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "core.exe")
+	if err := os.WriteFile(exe, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := portableCacheDirFor(exe); ok {
+		t.Fatal("portable cache dir must be off without portable.flag")
+	}
+	marker := filepath.Join(dir, portableMarker)
+	if err := os.WriteFile(marker, []byte("portable\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := portableCacheDirFor(exe)
+	if !ok {
+		t.Fatal("portable cache dir must be on with portable.flag")
+	}
+	want := filepath.Join(dir, portableDataDirName)
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if _, ok := portableCacheDirFor(""); ok {
+		t.Fatal("empty exe path must not be portable")
+	}
+}
+
 func TestIsLoopbackHost(t *testing.T) {
 	for _, host := range []string{"127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost", "LOCALHOST"} {
 		if !isLoopbackHost(host) {
@@ -664,7 +690,7 @@ func TestIntegrityReport(t *testing.T) {
 			t.Errorf("expected %s to be OK, got %+v", id, byID[id])
 		}
 	}
-	if strings.TrimSpace(coreVersion) != "1.6.0" {
-		t.Fatalf("coreVersion = %q, want 1.6.0", coreVersion)
+	if strings.TrimSpace(coreVersion) != "1.7.0" {
+		t.Fatalf("coreVersion = %q, want 1.7.0", coreVersion)
 	}
 }

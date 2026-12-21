@@ -19,6 +19,7 @@ app.*.map.json
 *.sys
 *.zip
 release/
+dist/
 
 # === Old zapret bundle ===
 zapret-discord-youtube-2.0.0*

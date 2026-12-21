@@ -37,6 +37,55 @@ void main() {
     expect(tr('Привет', 'Hello'), 'Привет');
   });
 
+  test('InstallerArgs разбирает --silent, --portable и --dir', () {
+    final silent = InstallerArgs.parse([
+      '--silent',
+      '--portable',
+      '--dir="D:\\Apps\\obhodfot portable"',
+      '--no-shortcut',
+      '--no-defender',
+      '--launch',
+    ]);
+    expect(silent.silent, isTrue);
+    expect(silent.portable, isTrue);
+    expect(silent.dir, r'D:\Apps\obhodfot portable');
+    expect(silent.noShortcut, isTrue);
+    expect(silent.noDefender, isTrue);
+    expect(silent.launchAfter, isTrue);
+    final options = silent.toOptions();
+    expect(options.portable, isTrue);
+    expect(options.installDir, r'D:\Apps\obhodfot portable');
+    expect(options.desktopShortcut, isFalse);
+    expect(options.defenderExclusion, isFalse);
+
+    final short = InstallerArgs.parse(['/S', '/P', '/D=C:\\Temp\\obh']);
+    expect(short.silent, isTrue);
+    expect(short.portable, isTrue);
+    expect(short.installDir, r'C:\Temp\obh');
+    expect(short.toOptions().desktopShortcut, isTrue);
+    expect(short.toOptions().defenderExclusion, isTrue);
+
+    final space = InstallerArgs.parse([
+      '--dir',
+      r'C:\My App',
+      '--request',
+      r'C:\Temp\r.json',
+    ]);
+    expect(space.dir, r'C:\My App');
+    expect(space.requestPath, r'C:\Temp\r.json');
+    expect(space.silent, isFalse);
+    expect(space.installDir, r'C:\My App');
+
+    final defaults = InstallerArgs.parse(const []);
+    expect(defaults.installDir, kDefaultInstallDir);
+    expect(defaults.portable, isFalse);
+
+    final portableDefault = InstallerArgs.parse(['--portable']);
+    expect(portableDefault.installDir, kDefaultPortableInstallDir);
+    expect(portableDefault.installDir, isNot(kDefaultInstallDir));
+    expect(kInstallerVersion, '1.7.0');
+  });
+
   test('mirrorCandidates добавляет зеркала для GitHub', () {
     final direct = InstallerEngine.mirrorCandidates(
       'https://github.com/hlepnik/obhodfot/releases/download/1.2/'
@@ -101,6 +150,25 @@ void main() {
 ''';
     expect(InstallerEngine.parseExpandedAssetsHtml(html, '1.5'), isEmpty);
     expect(InstallerEngine.parseExpandedAssetsHtml(html, '../1.5'), isEmpty);
+  });
+
+  test('parseSha256Sums разбирает SHA256SUMS.txt', () {
+    final sums = InstallerEngine.parseSha256Sums(
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  '
+      'obhodfot-1.7.0-windows-x64.zip\r\n'
+      'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB *obhodfot-setup.exe\n'
+      '\n'
+      'not-a-hash  ignored.bin\n',
+    );
+    expect(sums.length, 2);
+    expect(
+      sums['obhodfot-1.7.0-windows-x64.zip'],
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    );
+    expect(
+      sums['obhodfot-setup.exe'],
+      'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+    );
   });
 
   test('sha256File проверяет контрольную сумму архива', () async {

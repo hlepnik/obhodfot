@@ -10,7 +10,17 @@ import 'l10n.dart';
 import 'installer_shell.dart';
 import 'theme.dart';
 
-Future<void> main() async {
+Future<void> main(List<String> args) async {
+  // Аргументы командной строки Flutter передаёт в main через список args
+  // (windows/runner/main.cpp: set_dart_entrypoint_arguments).
+  final launchArgs = InstallerArgs.parse(args);
+  if (launchArgs.silent) {
+    // Тихая установка без окна: --silent / /S, опционально --portable,
+    // --dir=..., --no-shortcut, --no-defender, --launch.
+    final code = await runSilentInstall(launchArgs);
+    exit(code);
+  }
+
   WidgetsFlutterBinding.ensureInitialized();
   await windowManager.ensureInitialized();
 
@@ -33,11 +43,18 @@ Future<void> main() async {
     await windowManager.setPreventClose(true);
   });
 
-  runApp(const InstallerApp());
+  runApp(InstallerApp(launchArgs: launchArgs, rawArgs: args));
 }
 
 class InstallerApp extends StatelessWidget {
-  const InstallerApp({super.key});
+  const InstallerApp({
+    super.key,
+    this.launchArgs = const InstallerArgs(),
+    this.rawArgs = const [],
+  });
+
+  final InstallerArgs launchArgs;
+  final List<String> rawArgs;
 
   @override
   Widget build(BuildContext context) {
@@ -54,13 +71,20 @@ class InstallerApp extends StatelessWidget {
           child: child ?? const SizedBox.shrink(),
         );
       },
-      home: const InstallerScreen(),
+      home: InstallerScreen(launchArgs: launchArgs, rawArgs: rawArgs),
     );
   }
 }
 
 class InstallerScreen extends StatefulWidget {
-  const InstallerScreen({super.key});
+  const InstallerScreen({
+    super.key,
+    this.launchArgs = const InstallerArgs(),
+    this.rawArgs = const [],
+  });
+
+  final InstallerArgs launchArgs;
+  final List<String> rawArgs;
 
   @override
   State<InstallerScreen> createState() => _InstallerScreenState();
@@ -100,8 +124,16 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
   @override
   void initState() {
     super.initState();
+    final args = widget.launchArgs;
+    if (args.portable) {
+      _installDir = kDefaultPortableInstallDir;
+    } else if (args.dir != null && args.dir!.trim().isNotEmpty) {
+      _installDir = args.dir!.trim();
+    }
+    if (args.noShortcut) _desktopShortcut = false;
+    if (args.noDefender) _defenderExclusion = false;
     windowManager.addListener(this);
-    _engine.log('startup args: ${Platform.executableArguments}');
+    _engine.log('startup args: ${widget.rawArgs.join(' ')}');
     _releaseFuture = _loadRelease();
     _adminFuture = _loadAdmin();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -188,6 +220,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
     installDir: _installDir.trim(),
     desktopShortcut: _desktopShortcut,
     defenderExclusion: _defenderExclusion,
+    portable: widget.launchArgs.portable,
   );
 
   bool _validateOptions() {
@@ -225,7 +258,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
     final admin = _isAdminKnown ? _isAdmin : await _adminFuture;
     if (!mounted) return;
 
-    if (admin) {
+    if (admin || options.portable) {
       await _runInstall(options);
     } else {
       await _requestElevation(options);

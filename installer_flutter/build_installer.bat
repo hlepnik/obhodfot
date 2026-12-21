@@ -8,7 +8,9 @@ echo [1/6] Поиск Go...
 set "GO=go"
 where go >nul 2>nul
 if errorlevel 1 (
-  if exist "%LOCALAPPDATA%\Temp\opencode\go1.27.5\go\bin\go.exe" (
+  if exist "%LOCALAPPDATA%\Temp\opencode\go-toolchain\go\bin\go.exe" (
+    set "GO=%LOCALAPPDATA%\Temp\opencode\go-toolchain\go\bin\go.exe"
+  ) else if exist "%LOCALAPPDATA%\Temp\opencode\go1.27.5\go\bin\go.exe" (
     set "GO=%LOCALAPPDATA%\Temp\opencode\go1.27.5\go\bin\go.exe"
   ) else (
     echo Go не найден. Установите Go или добавьте go.exe в PATH.
@@ -60,7 +62,7 @@ echo.
 echo [4/6] Сборка Flutter-установщика...
 call flutter pub get
 if errorlevel 1 exit /b 1
-call flutter build windows --release --build-name 1.6.0 --build-number 8
+call flutter build windows --release --build-name 1.7.0 --build-number 9
 if errorlevel 1 exit /b 1
 if not exist "build\windows\x64\runner\Release\obhodfot_setup.exe" (
   echo Не найдена релизная сборка Flutter.

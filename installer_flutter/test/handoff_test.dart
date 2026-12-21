@@ -24,6 +24,7 @@ void main() {
       installDir: r'D:\Apps\obhodfot',
       desktopShortcut: false,
       defenderExclusion: true,
+      portable: true,
     );
 
     await engine.writeHandoff(options);
@@ -38,6 +39,7 @@ void main() {
     expect(restored!.installDir, r'D:\Apps\obhodfot');
     expect(restored.desktopShortcut, isFalse);
     expect(restored.defenderExclusion, isTrue);
+    expect(restored.portable, isTrue);
     expect(handoff.existsSync(), isFalse);
   });
 

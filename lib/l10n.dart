@@ -3,19 +3,27 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import 'app_paths.dart';
+
 // ---------------------------------------------------------------------------
 // Локализация основного приложения.
 //
 // Язык по умолчанию — английский. Язык выбирается один раз (при первом
 // запуске или в установщике) и сохраняется; позже его можно сменить в
-// настройках. Выбор хранится в %LOCALAPPDATA%\obhodfot\ui.json.
+// настройках. Выбор хранится в %LOCALAPPDATA%\obhodfot\ui.json, а в
+// портативном режиме — в userdata\ui.json рядом с obhodfot.exe.
 // ---------------------------------------------------------------------------
 
 enum AppLanguage { en, ru }
 
+enum AppTheme { dark, light }
+
 final ValueNotifier<AppLanguage> appLanguage = ValueNotifier<AppLanguage>(
   AppLanguage.en,
 );
+
+/// Тема оформления интерфейса (сохраняется в ui.json).
+final ValueNotifier<AppTheme> appTheme = ValueNotifier<AppTheme>(AppTheme.dark);
 
 bool languageConfirmed = false;
 
@@ -35,14 +43,11 @@ bool isErrorText(String text) {
 String get appLanguageCode => appLanguage.value == AppLanguage.ru ? 'ru' : 'en';
 
 File? _uiPrefsFile() {
-  final base =
-      Platform.environment['LOCALAPPDATA'] ?? Platform.environment['APPDATA'];
-  if (base == null || base.isEmpty) {
+  try {
+    return File('${appDataDir()}${Platform.pathSeparator}ui.json');
+  } catch (_) {
     return null;
   }
-  return File(
-    '$base${Platform.pathSeparator}obhodfot${Platform.pathSeparator}ui.json',
-  );
 }
 
 Future<void> loadUiPrefs() async {
@@ -60,6 +65,12 @@ Future<void> loadUiPrefs() async {
       appLanguage.value = AppLanguage.ru;
     } else if (language == 'en') {
       appLanguage.value = AppLanguage.en;
+    }
+    final theme = decoded['theme'];
+    if (theme == 'light') {
+      appTheme.value = AppTheme.light;
+    } else if (theme == 'dark') {
+      appTheme.value = AppTheme.dark;
     }
     languageConfirmed = decoded['language_confirmed'] == true;
     warningAccepted = decoded['warning_accepted'] == true;
@@ -79,6 +90,7 @@ Future<void> saveUiPrefs() async {
     await temp.writeAsString(
       jsonEncode(<String, dynamic>{
         'language': appLanguageCode,
+        'theme': appTheme.value == AppTheme.light ? 'light' : 'dark',
         'language_confirmed': languageConfirmed,
         'warning_accepted': warningAccepted,
       }),
@@ -96,6 +108,13 @@ Future<void> saveUiPrefs() async {
 Future<void> setAppLanguage(AppLanguage language) async {
   if (appLanguage.value != language) {
     appLanguage.value = language;
+  }
+  await saveUiPrefs();
+}
+
+Future<void> setAppTheme(AppTheme theme) async {
+  if (appTheme.value != theme) {
+    appTheme.value = theme;
   }
   await saveUiPrefs();
 }

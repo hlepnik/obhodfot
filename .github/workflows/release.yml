@@ -1,0 +1,307 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v1.7.0'
+        required: true
+      draft:
+        description: 'Create the GitHub release as a draft'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Необязательные секреты Authenticode-подписи. Если PFX не задан,
+  # сборка продолжится без подписи (см. scripts/sign-windows.ps1).
+  WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+  WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+  WINDOWS_CERT_TIMESTAMP_URL: ${{ secrets.WINDOWS_CERT_TIMESTAMP_URL }}
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.event.inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "${{ github.ref_name }}" }
+          if ($tag -notmatch '^v') { $tag = "v$tag" }
+          $version = $tag.TrimStart('v')
+          $pubspec = Get-Content 'pubspec.yaml' -Raw
+          if ($pubspec -notmatch '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)') {
+            throw 'pubspec.yaml version not found'
+          }
+          $expected = $Matches[1]
+          $build = $Matches[2]
+          if ($version -ne $expected) {
+            throw "Tag version $version does not match pubspec version $expected"
+          }
+          $installerPubspec = Get-Content 'installer_flutter\pubspec.yaml' -Raw
+          if ($installerPubspec -notmatch '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)') {
+            throw 'installer_flutter/pubspec.yaml version not found'
+          }
+          if ($Matches[1] -ne $version) {
+            throw "Installer version $($Matches[1]) does not match app version $version"
+          }
+          $installerBuild = $Matches[2]
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "build=$build" >> $env:GITHUB_OUTPUT
+          "installer_build=$installerBuild" >> $env:GITHUB_OUTPUT
+          Write-Host "Release $tag (app build $build, installer build $installerBuild)"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend_go/go.mod
+          cache: false
+
+      - name: Install app dependencies
+        run: flutter pub get
+
+      - name: Analyze and test app
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Test core
+        working-directory: backend_go
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build core.exe
+        working-directory: backend_go
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          go build -trimpath -ldflags '-s -w -H windowsgui' -o core.exe .
+          if ($LASTEXITCODE -ne 0) { throw 'core.exe build failed' }
+
+      - name: Build obhodfot.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          flutter build windows --release `
+            --build-name '${{ steps.version.outputs.version }}' `
+            --build-number '${{ steps.version.outputs.build }}'
+          if ($LASTEXITCODE -ne 0) { throw 'flutter build failed' }
+          if (-not (Test-Path 'build\windows\x64\runner\Release\obhodfot.exe')) {
+            throw 'obhodfot.exe was not built'
+          }
+
+      - name: Sign app binaries
+        shell: pwsh
+        run: |
+          ./scripts/sign-windows.ps1 -Files @(
+            'build\windows\x64\runner\Release\obhodfot.exe',
+            'backend_go\core.exe'
+          )
+
+      - name: Prepare installer resources
+        working-directory: installer_flutter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go install github.com/akavel/rsrc@latest
+          $rsrc = Join-Path (go env GOPATH) 'bin\rsrc.exe'
+          if (-not (Test-Path -LiteralPath $rsrc)) {
+            throw 'rsrc.exe was not installed'
+          }
+          & $rsrc -ico 'windows\runner\resources\app_icon.ico' -o 'launcher\rsrc.syso'
+          if ($LASTEXITCODE -ne 0) { throw 'launcher resources failed' }
+          & $rsrc -manifest 'uninstaller\uninstall.manifest' -ico 'windows\runner\resources\app_icon.ico' -o 'uninstaller\rsrc.syso'
+          if ($LASTEXITCODE -ne 0) { throw 'uninstaller resources failed' }
+
+      - name: Build uninstaller
+        working-directory: installer_flutter/uninstaller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path '..\assets' | Out-Null
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          go build -trimpath -ldflags '-s -w -H windowsgui' -o '..\assets\uninstall_obhodfot.exe' .
+          if ($LASTEXITCODE -ne 0) { throw 'uninstaller build failed' }
+
+      - name: Sign uninstaller
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 -Files 'installer_flutter\assets\uninstall_obhodfot.exe'
+
+      - name: Install installer dependencies
+        working-directory: installer_flutter
+        run: flutter pub get
+
+      - name: Analyze and test installer
+        working-directory: installer_flutter
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build installer UI
+        working-directory: installer_flutter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          flutter build windows --release --build-name '${{ steps.version.outputs.version }}' --build-number '${{ steps.version.outputs.installer_build }}'
+          if ($LASTEXITCODE -ne 0) { throw 'installer UI build failed' }
+          if (-not (Test-Path 'build\windows\x64\runner\Release\obhodfot_setup.exe')) {
+            throw 'obhodfot_setup.exe was not built'
+          }
+
+      - name: Sign installer UI
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 -Files 'installer_flutter\build\windows\x64\runner\Release\obhodfot_setup.exe'
+
+      - name: Build installer launcher
+        working-directory: installer_flutter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = (Resolve-Path 'build\windows\x64\runner\Release').Path
+          $dst = Join-Path (Get-Location) 'launcher\payload.zip'
+          if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $src,
+            $dst,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+          New-Item -ItemType Directory -Force -Path 'release' | Out-Null
+          Push-Location 'launcher'
+          try {
+            $env:CGO_ENABLED = '0'
+            $env:GOOS = 'windows'
+            $env:GOARCH = 'amd64'
+            go build -trimpath -ldflags '-s -w -H windowsgui' -o '..\release\obhodfot-setup.exe' .
+            if ($LASTEXITCODE -ne 0) { throw 'installer launcher build failed' }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Sign installer
+        shell: pwsh
+        run: ./scripts/sign-windows.ps1 -Files 'installer_flutter\release\obhodfot-setup.exe'
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $stage = Join-Path $env:RUNNER_TEMP 'obhodfot-stage'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+
+          Copy-Item -Path 'build\windows\x64\runner\Release\*' -Destination $stage -Recurse
+          Copy-Item -LiteralPath 'backend_go\core.exe' -Destination (Join-Path $stage 'core.exe')
+          Copy-Item -Path 'troll_obhodfot' -Destination (Join-Path $stage 'troll_obhodfot') -Recurse
+          Remove-Item -LiteralPath (Join-Path $stage 'troll_obhodfot\settings.json') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $stage 'portable.flag') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $stage 'userdata') -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -Path $stage -Recurse -File -Include '*.log', '*.pdb' | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $zip = Join-Path (Get-Location) "dist\obhodfot-$version-windows-x64.zip"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stage,
+            $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          # Портативный архив: тот же набор файлов + маркер portable.flag.
+          Set-Content -LiteralPath (Join-Path $stage 'portable.flag') -Value 'obhodfot portable' -Encoding ascii
+          Set-Content -LiteralPath (Join-Path $stage 'PORTABLE.txt') `
+            -Value "obhodfot $version portable`r`n`r`nЗапустите obhodfot.exe из этой папки. Настройки и кэш хранятся в папке userdata рядом с программой." `
+            -Encoding utf8
+          $zipPortable = Join-Path (Get-Location) "dist\obhodfot-$version-windows-x64-portable.zip"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stage,
+            $zipPortable,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          Copy-Item -LiteralPath 'installer_flutter\release\obhodfot-setup.exe' -Destination 'dist\obhodfot-setup.exe'
+
+          $names = @(
+            "obhodfot-$version-windows-x64.zip",
+            "obhodfot-$version-windows-x64-portable.zip",
+            'obhodfot-setup.exe'
+          )
+          $lines = foreach ($name in $names) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Set-Content -LiteralPath 'dist\SHA256SUMS.txt' -Encoding ascii
+          Get-Content -LiteralPath 'dist\SHA256SUMS.txt'
+          Get-ChildItem -Path 'dist' -File | Select-Object Name, Length
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.version.outputs.tag }}'
+          $version = '${{ steps.version.outputs.version }}'
+          $parts = $version.Split('.')
+          $notes = "docs\release-$($parts[0]).$($parts[1]).md"
+          $assets = @(
+            "dist\obhodfot-$version-windows-x64.zip",
+            "dist\obhodfot-$version-windows-x64-portable.zip",
+            'dist\obhodfot-setup.exe',
+            'dist\SHA256SUMS.txt'
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset)) { throw "Missing asset: $asset" }
+          }
+
+          $existing = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag already exists - uploading assets"
+            gh release upload $tag @assets --clobber
+          } else {
+            $createArgs = @('release', 'create', $tag) + $assets + @('--title', "obhodfot $version")
+            if (Test-Path -LiteralPath $notes) {
+              $createArgs += @('--notes-file', $notes)
+            } else {
+              $createArgs += '--generate-notes'
+            }
+            if ('${{ github.event.inputs.draft }}' -eq 'true') {
+              $createArgs += '--draft'
+            }
+            gh release create @createArgs
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release publishing failed' }

@@ -22,6 +22,20 @@ const String kDefaultInstallDir = r'C:\Program Files\obhodfot';
 const String kUninstallRegKey =
     r'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\obhodfot';
 const String kInstallMarker = '.obhodfot_install';
+const String kPortableMarker = 'portable.flag';
+const String kPortableDataDir = 'userdata';
+const String kInstallerVersion = '1.7.0';
+
+/// Папка установки портативной версии по умолчанию (не требует прав
+/// администратора и не пишет в Program Files).
+String get kDefaultPortableInstallDir {
+  final base =
+      Platform.environment['LOCALAPPDATA'] ??
+      Platform.environment['APPDATA'] ??
+      Platform.environment['USERPROFILE'] ??
+      Directory.current.path;
+  return p.join(base, 'Programs', 'obhodfot');
+}
 
 // Зеркала GitHub для случаев, когда прямой доступ к release-assets
 // недоступен (например, без VPN). Метаданные релиза запрашиваются только
@@ -42,16 +56,22 @@ class InstallerOptions {
     required this.installDir,
     this.desktopShortcut = true,
     this.defenderExclusion = true,
+    this.portable = false,
   });
 
   final String installDir;
   final bool desktopShortcut;
   final bool defenderExclusion;
 
+  /// Портативный режим: распаковать приложение и маркер portable.flag без
+  /// установки в систему (реестр, автозапуск, ярлыки, деинсталлятор).
+  final bool portable;
+
   Map<String, Object?> toJson() => {
     'installDir': installDir,
     'desktopShortcut': desktopShortcut,
     'defenderExclusion': defenderExclusion,
+    'portable': portable,
   };
 
   factory InstallerOptions.fromJson(Map<String, dynamic> json) {
@@ -59,8 +79,128 @@ class InstallerOptions {
       installDir: (json['installDir'] ?? kDefaultInstallDir).toString(),
       desktopShortcut: json['desktopShortcut'] != false,
       defenderExclusion: json['defenderExclusion'] != false,
+      portable: json['portable'] == true,
     );
   }
+}
+
+/// Разобранные аргументы командной строки установщика.
+///
+/// Поддерживаются:
+///   --silent, /S            тихая установка без окна (код возврата 0/1)
+///   --portable, /P          портативный режим без установки в систему
+///   --dir=PATH, /D=PATH     папка установки (также --dir PATH)
+///   --no-shortcut           не создавать ярлык на рабочем столе
+///   --no-defender           не добавлять исключение Windows Defender
+///   --launch                запустить приложение после установки
+///   --elevated, --request=… внутренние флаги перезапуска с правами админа
+class InstallerArgs {
+  const InstallerArgs({
+    this.silent = false,
+    this.portable = false,
+    this.elevated = false,
+    this.launchAfter = false,
+    this.noShortcut = false,
+    this.noDefender = false,
+    this.dir,
+    this.requestPath,
+  });
+
+  final bool silent;
+  final bool portable;
+  final bool elevated;
+  final bool launchAfter;
+  final bool noShortcut;
+  final bool noDefender;
+  final String? dir;
+  final String? requestPath;
+
+  static String _unquote(String value) {
+    var v = value.trim();
+    if (v.length >= 2 &&
+        ((v.startsWith('"') && v.endsWith('"')) ||
+            (v.startsWith("'") && v.endsWith("'")))) {
+      v = v.substring(1, v.length - 1).trim();
+    }
+    return v;
+  }
+
+  static InstallerArgs parse(List<String> args) {
+    var silent = false;
+    var portable = false;
+    var elevated = false;
+    var launchAfter = false;
+    var noShortcut = false;
+    var noDefender = false;
+    String? dir;
+    String? requestPath;
+
+    for (var i = 0; i < args.length; i++) {
+      final raw = args[i].trim();
+      final arg = raw.toLowerCase();
+      if (arg == '--silent' || arg == '/s' || arg == '/silent') {
+        silent = true;
+      } else if (arg == '--portable' || arg == '/p' || arg == '/portable') {
+        portable = true;
+      } else if (arg == '--elevated') {
+        elevated = true;
+      } else if (arg == '--launch') {
+        launchAfter = true;
+      } else if (arg == '--no-shortcut') {
+        noShortcut = true;
+      } else if (arg == '--no-defender') {
+        noDefender = true;
+      } else if (arg.startsWith('--dir=')) {
+        dir = _unquote(raw.substring('--dir='.length));
+      } else if (arg.startsWith('/d=')) {
+        dir = _unquote(raw.substring('/d='.length));
+      } else if (arg.startsWith('--request=')) {
+        requestPath = _unquote(raw.substring('--request='.length));
+      } else if (arg == '--dir' || arg == '/d') {
+        if (i + 1 < args.length) {
+          i++;
+          dir = _unquote(args[i]);
+        }
+      } else if (arg == '--request') {
+        if (i + 1 < args.length) {
+          i++;
+          requestPath = _unquote(args[i]);
+        }
+      }
+    }
+
+    return InstallerArgs(
+      silent: silent,
+      portable: portable,
+      elevated: elevated,
+      launchAfter: launchAfter,
+      noShortcut: noShortcut,
+      noDefender: noDefender,
+      dir: dir,
+      requestPath: requestPath,
+    );
+  }
+
+  String get installDir {
+    final custom = (dir ?? '').trim();
+    if (custom.isNotEmpty) return _unquote(custom);
+    return portable ? kDefaultPortableInstallDir : kDefaultInstallDir;
+  }
+
+  InstallerOptions toOptions() => InstallerOptions(
+    installDir: installDir,
+    desktopShortcut: !noShortcut,
+    defenderExclusion: !noDefender,
+    portable: portable,
+  );
+}
+
+/// Результат тихой установки (передаётся от elevated-процесса родителю).
+class InstallerResult {
+  const InstallerResult({required this.ok, this.error});
+
+  final bool ok;
+  final String? error;
 }
 
 class AppRelease {
@@ -225,7 +365,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     for (final endpoint in <String>[kApiLatest]) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 8)
-        ..userAgent = 'obhodfot-setup/1.6'
+        ..userAgent = 'obhodfot-setup/1.7'
         ..findProxy = ((_) => 'DIRECT');
       try {
         final request = await client
@@ -270,7 +410,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
   Future<Map<String, dynamic>?> _fetchReleaseHtml() async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
-      ..userAgent = 'obhodfot-setup/1.6'
+      ..userAgent = 'obhodfot-setup/1.7'
       ..findProxy = ((_) => 'DIRECT');
     try {
       final request = await client
@@ -312,6 +452,16 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
         return null;
       }
       final assets = parseExpandedAssetsHtml(body, tag);
+      if (assets.any((asset) => _parseSha256(asset['digest']) == null)) {
+        final sums = await _fetchSha256Sums(client, tag);
+        for (final asset in assets) {
+          if (_parseSha256(asset['digest']) != null) continue;
+          final hash = sums[(asset['name'] ?? '').toString()];
+          if (hash != null) {
+            asset['digest'] = 'sha256:$hash';
+          }
+        }
+      }
       log('release page: $tag, assets=${assets.length}');
       return <String, dynamic>{
         'tag_name': tag,
@@ -341,6 +491,54 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
       if (_validReleaseTag(tag)) return tag;
     }
     return null;
+  }
+
+  static Map<String, String> parseSha256Sums(String text) {
+    final result = <String, String>{};
+    final linePattern = RegExp(r'^([0-9a-fA-F]{64})\s+\*?(.+)$');
+    for (final raw in text.split(RegExp(r'\r?\n'))) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      final match = linePattern.firstMatch(line);
+      if (match == null) continue;
+      final name = match.group(2)!.trim().replaceAll('\\', '/');
+      if (name.isEmpty) continue;
+      result[name] = match.group(1)!.toLowerCase();
+    }
+    return result;
+  }
+
+  Future<Map<String, String>> _fetchSha256Sums(
+    HttpClient client,
+    String tag,
+  ) async {
+    try {
+      final uri = Uri.parse(
+        'https://github.com/$kRepo/releases/download/'
+        '${Uri.encodeComponent(tag)}/SHA256SUMS.txt',
+      );
+      final request = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 10));
+      request.headers.set(HttpHeaders.acceptHeader, '*/*');
+      final response = await request.close().timeout(
+        const Duration(seconds: 12),
+      );
+      final body = await response
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
+      if (response.statusCode != 200) {
+        log('SHA256SUMS.txt: HTTP ${response.statusCode}');
+        return const {};
+      }
+      final sums = parseSha256Sums(body);
+      log('SHA256SUMS.txt: ${sums.length} entries');
+      return sums;
+    } catch (e) {
+      log('SHA256SUMS.txt error: $e');
+      return const {};
+    }
   }
 
   static bool _validReleaseTag(String tag) {
@@ -425,13 +623,19 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
               (size < 1024 * 1024 || size > 300 * 1024 * 1024)) {
             continue;
           }
+          // Без SHA-256 из доверенного ответа GitHub ассет не принимаем.
+          final sha256 = _parseSha256(asset['digest']);
+          if (sha256 == null) {
+            log('skip asset without sha256: $name');
+            continue;
+          }
           final release = AppRelease(
             version: _versionLabel(tag),
             tag: tag,
             source: 'latest',
             url: url,
             size: size,
-            sha256: _parseSha256(asset['digest']),
+            sha256: sha256,
             htmlUrl: htmlUrl,
           );
           log(
@@ -478,7 +682,11 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     var score = 0;
     if (name.contains('windows')) score += 20;
     if (name.contains('win64') || name.contains('x64')) score += 10;
-    if (name.contains('setup') || name.contains('installer')) score -= 5;
+    if (name.contains('setup') ||
+        name.contains('installer') ||
+        name.contains('portable')) {
+      score -= 5;
+    }
     return score;
   }
 
@@ -593,7 +801,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       );
     }
 
-    if (checkAdmin && !await isAdmin()) {
+    if (checkAdmin && !options.portable && !await isAdmin()) {
       throw InstallerException(
         tr(
           'Для установки нужны права администратора',
@@ -721,6 +929,45 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
 
       final warnings = <String>[];
+      final exeDir = File(exePath).parent.path;
+      final portableMarker = File(p.join(exeDir, kPortableMarker));
+
+      if (options.portable) {
+        // Портативный режим: только файлы приложения, маркер portable.flag
+        // и userdata\ui.json. Никаких реестров, автозапуска и ярлыков.
+        try {
+          await portableMarker.writeAsString(
+            'obhodfot portable\n',
+            flush: true,
+          );
+        } catch (e) {
+          throw InstallerException(
+            tr(
+              'Не удалось включить портативный режим: $e',
+              'Could not enable portable mode: $e',
+            ),
+          );
+        }
+        await _saveUiLanguage(portableDir: exeDir);
+        onProgress(0.96, tr('Портативный режим...', 'Portable mode...'));
+        onProgress(1.0, tr('Установка завершена', 'Installation complete'));
+        log('installed portable: $exePath');
+        return InstallOutcome(
+          exePath: exePath,
+          installDir: installDir,
+          warning: warnings.isEmpty ? null : warnings.join('\n'),
+        );
+      }
+
+      // Обычная установка: если в архиве был маркер портативного режима,
+      // убираем его, чтобы приложение писало данные в %LOCALAPPDATA%.
+      try {
+        if (await portableMarker.exists()) {
+          await portableMarker.delete();
+        }
+      } catch (e) {
+        log('portable marker cleanup failed: $e');
+      }
 
       try {
         await File(p.join(installDir, kInstallMarker))
@@ -932,17 +1179,22 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
     String? expectedSha256,
     required void Function(int received, int? total) onProgress,
   }) async {
+    // Скачивать и запускать неподписанный/непроверенный файл без SHA-256
+    // запрещено: контрольная сумма обязательна для любого сетевого ассета.
+    if (expectedSha256 == null || expectedSha256.trim().isEmpty) {
+      throw InstallerException(
+        tr(
+          'У файла обновления нет SHA-256 — загрузка запрещена',
+          'The update file has no SHA-256 — download is blocked',
+        ),
+      );
+    }
+    final expectedHash = expectedSha256.trim().toLowerCase();
     final candidates = mirrorCandidates(uri.toString());
-    final hasDigest = expectedSha256 != null && expectedSha256.isNotEmpty;
     Object? lastError;
 
     for (var index = 0; index < candidates.length; index++) {
       final candidate = candidates[index];
-      // Через зеркало качаем только файл с известной контрольной суммой.
-      if (index > 0 && !hasDigest) {
-        log('mirror skipped (no sha256): $candidate');
-        continue;
-      }
       final file = File(p.join(tempDir.path, 'obhodfot-latest-$index.zip'));
       try {
         await _downloadOnce(
@@ -952,18 +1204,16 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
           onProgress: onProgress,
         );
 
-        if (expectedSha256 != null && expectedSha256.isNotEmpty) {
-          final actual = await sha256File(file);
-          if (actual.toLowerCase() != expectedSha256.toLowerCase()) {
-            throw InstallerException(
-              tr(
-                'Контрольная сумма архива не совпала',
-                'Archive checksum mismatch',
-              ),
-            );
-          }
-          log('sha256 ok: $actual');
+        final actual = await sha256File(file);
+        if (actual.toLowerCase() != expectedHash) {
+          throw InstallerException(
+            tr(
+              'Контрольная сумма архива не совпала',
+              'Archive checksum mismatch',
+            ),
+          );
         }
+        log('sha256 ok: $actual');
         log('downloaded from: $candidate');
         return file;
       } catch (e) {
@@ -996,7 +1246,7 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'obhodfot-setup/1.6'
+      ..userAgent = 'obhodfot-setup/1.7'
       ..autoUncompress = false
       // Не зависим от системного прокси/VPN: прямое подключение, а при
       // недоступности сработают зеркала из kGitHubMirrors.
@@ -1522,7 +1772,7 @@ Start-Process -WindowStyle Hidden -FilePath 'cmd.exe' -ArgumentList '/c', ('ping
         displayVersion = displayVersion.substring(1);
       }
       if (!RegExp(r'^\d').hasMatch(displayVersion)) {
-        displayVersion = '1.6.0';
+        displayVersion = kInstallerVersion;
       }
 
       final script =
@@ -1636,6 +1886,61 @@ try {
     return p.join(Directory.systemTemp.path, 'obhodfot-setup-handoff.json');
   }
 
+  Future<String> _resultPath() async {
+    return p.join(Directory.systemTemp.path, 'obhodfot-setup-result.json');
+  }
+
+  Future<void> writeResult({required bool ok, String? error}) async {
+    try {
+      final path = await _resultPath();
+      await File(path).writeAsString(
+        jsonEncode({
+          'createdAt': DateTime.now().toUtc().toIso8601String(),
+          'ok': ok,
+          'error': error,
+        }),
+        flush: true,
+      );
+      log(
+        'silent result written: ok=$ok${error == null ? '' : ' error=$error'}',
+      );
+    } catch (e) {
+      log('silent result write failed: $e');
+    }
+  }
+
+  Future<void> clearResult() async {
+    try {
+      final file = File(await _resultPath());
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
+  Future<InstallerResult?> consumeResult() async {
+    final path = await _resultPath();
+    final file = File(path);
+    if (!await file.exists()) return null;
+    try {
+      final text = await file.readAsString();
+      try {
+        await file.delete();
+      } catch (_) {}
+      final data = jsonDecode(text) as Map<String, dynamic>;
+      final created = DateTime.tryParse((data['createdAt'] ?? '').toString());
+      if (created == null ||
+          DateTime.now().toUtc().difference(created).inMinutes.abs() > 15) {
+        return null;
+      }
+      return InstallerResult(
+        ok: data['ok'] == true,
+        error: data['error']?.toString(),
+      );
+    } catch (e) {
+      log('silent result parse error: $e');
+      return null;
+    }
+  }
+
   Future<String> writeHandoff(InstallerOptions options) async {
     final path = await _handoffPath();
     final payload = {
@@ -1678,11 +1983,15 @@ try {
     return null;
   }
 
-  Future<ElevationResult> launchElevated(InstallerOptions options) async {
+  Future<ElevationResult> launchElevated(
+    InstallerOptions options, {
+    bool silent = false,
+  }) async {
     final requestPath = await writeHandoff(options);
     final exePath = Platform.resolvedExecutable;
     final workDir = File(exePath).parent.path;
-    final arguments = '--elevated --request="$requestPath"';
+    final arguments =
+        '--elevated${silent ? ' --silent' : ''} --request="$requestPath"';
 
     final script =
         r'''
@@ -1758,15 +2067,20 @@ try {
     }
   }
 
-  Future<void> _saveUiLanguage() async {
+  Future<void> _saveUiLanguage({String? portableDir}) async {
     try {
-      final base =
-          Platform.environment['LOCALAPPDATA'] ??
-          Platform.environment['APPDATA'];
-      if (base == null || base.isEmpty) {
-        return;
+      Directory dir;
+      if (portableDir != null && portableDir.isNotEmpty) {
+        dir = Directory(p.join(portableDir, kPortableDataDir));
+      } else {
+        final base =
+            Platform.environment['LOCALAPPDATA'] ??
+            Platform.environment['APPDATA'];
+        if (base == null || base.isEmpty) {
+          return;
+        }
+        dir = Directory(p.join(base, 'obhodfot'));
       }
-      final dir = Directory(p.join(base, 'obhodfot'));
       final file = File(p.join(dir.path, 'ui.json'));
       final code = installerLanguage == InstallerLanguage.ru ? 'ru' : 'en';
       var data = <String, dynamic>{};
@@ -1778,8 +2092,8 @@ try {
           }
         } catch (_) {}
       }
-      // Сохраняем остальные поля (например, warning_accepted), чтобы
-      // установщик не сбрасывал принятые в приложении флаги.
+      // Сохраняем остальные поля (язык интерфейса, тема, предупреждение и
+      // другие флаги), чтобы установщик не сбрасывал выбор пользователя.
       data['language'] = code;
       data['language_confirmed'] = true;
       await dir.create(recursive: true);
@@ -1789,7 +2103,7 @@ try {
         await file.delete();
       }
       await temp.rename(file.path);
-      log('ui language saved: $code');
+      log('ui language saved: $code (${file.path})');
     } catch (e) {
       log('ui language save failed: $e');
     }
@@ -1819,5 +2133,81 @@ try {
       }
       await Future<void>.delayed(const Duration(milliseconds: 650));
     }
+  }
+}
+
+/// Тихая установка без окна (--silent / /S). Возвращает код возврата
+/// процесса: 0 — успех, 1 — ошибка. Портативный режим не требует прав
+/// администратора; обычная установка при необходимости перезапускается
+/// через UAC и получает результат из %TEMP%\obhodfot-setup-result.json.
+Future<int> runSilentInstall(
+  InstallerArgs args, {
+  InstallerEngine? engine,
+}) async {
+  final eng = engine ?? InstallerEngine();
+  eng.log(
+    'silent install start: portable=${args.portable} '
+    'elevated=${args.elevated} dir=${args.installDir}',
+  );
+
+  InstallerOptions options;
+  if (args.elevated) {
+    final handoff = await eng.consumeHandoff();
+    if (handoff == null) {
+      eng.log('silent install: handoff not found');
+      await eng.writeResult(ok: false, error: 'handoff not found');
+      return 1;
+    }
+    options = handoff;
+  } else {
+    options = args.toOptions();
+  }
+
+  try {
+    final admin = await eng.isAdmin();
+    if (!options.portable && !admin) {
+      if (args.elevated) {
+        throw InstallerException(
+          tr(
+            'Для установки нужны права администратора',
+            'Administrator rights are required for installation',
+          ),
+        );
+      }
+      await eng.clearResult();
+      final elevation = await eng.launchElevated(options, silent: true);
+      if (!elevation.started) {
+        eng.log('silent elevation failed: ${elevation.error}');
+        return 1;
+      }
+      await eng.waitForProcessExit(elevation.pid!);
+      final result = await eng.consumeResult();
+      if (result == null) {
+        eng.log('silent install: no result from elevated process');
+        return 1;
+      }
+      eng.log('silent install finished: ok=${result.ok}');
+      return result.ok ? 0 : 1;
+    }
+
+    final release = await eng.resolveRelease();
+    final outcome = await eng.install(
+      options: options,
+      release: release,
+      checkAdmin: !options.portable,
+      onProgress: (value, status) {
+        eng.log('silent $value ${status.replaceAll('\n', ' ')}');
+      },
+    );
+    if (args.launchAfter && !args.elevated) {
+      await eng.launchInstalled(outcome.exePath);
+    }
+    await eng.writeResult(ok: true);
+    eng.log('silent install ok: ${outcome.exePath}');
+    return 0;
+  } catch (e) {
+    eng.log('silent install failed: $e');
+    await eng.writeResult(ok: false, error: e.toString());
+    return 1;
   }
 }
