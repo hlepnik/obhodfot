@@ -277,10 +277,10 @@ func portableCacheDirFor(exePath string) (string, bool) {
 	if strings.TrimSpace(exePath) == "" {
 		return "", false
 	}
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
-		exePath = resolved
-	}
-	base := filepath.Dir(exePath)
+	// Не раскрываем короткие имена/симлинки (EvalSymlinks): на CI путь
+	// временной папки может быть коротким (RUNNER~1), и маркер должен
+	// искаться в той же папке, что и переданный exe.
+	base := filepath.Dir(filepath.Clean(exePath))
 	info, err := os.Stat(filepath.Join(base, portableMarker))
 	if err != nil || info.IsDir() {
 		return "", false
