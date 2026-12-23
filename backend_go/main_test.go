@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,6 +48,73 @@ func TestNormalizeListenAddress(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTokenElevationProbe(t *testing.T) {
+	if _, ok := tokenIsElevated(); !ok {
+		t.Fatal("tokenIsElevated must succeed on Windows")
+	}
+	_ = isAdmin()
+}
+
+func TestAPITokenNotOverwrittenWhenPortBusy(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	setAPIToken("")
+
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	first, err := bindAPIListener(occupied.Addr().String())
+	_ = first
+	if err == nil {
+		t.Fatal("bindAPIListener must fail on an occupied port")
+	}
+	if got := currentAPIToken(); got != "" {
+		t.Fatalf("token must not be generated on bind failure, got %q", got)
+	}
+
+	// Первый экземпляр уже пишет токен — второй запуск не должен его менять.
+	tokenA, err := initAPIToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(cacheDir(), apiTokenFile)
+	before, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = bindAPIListener(occupied.Addr().String())
+	if err == nil {
+		t.Fatal("second bindAPIListener must fail while the port is busy")
+	}
+	after, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) || currentAPIToken() != tokenA {
+		t.Fatalf("busy port overwrote active core token: before=%q after=%q current=%q",
+			strings.TrimSpace(string(before)), strings.TrimSpace(string(after)), currentAPIToken())
+	}
+
+	// removeAPIToken удаляет только свой токен.
+	if err := os.WriteFile(tokenPath, []byte("another-instance-token\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	removeAPIToken()
+	if _, err := os.Stat(tokenPath); err != nil {
+		t.Fatal("foreign token file must not be removed by old instance")
+	}
+	if _, err := initAPIToken(); err != nil {
+		t.Fatal(err)
+	}
+	removeAPIToken()
+	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
+		t.Fatalf("own token file must be removed, stat err=%v", err)
 	}
 }
 

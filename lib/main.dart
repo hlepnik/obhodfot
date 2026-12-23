@@ -680,6 +680,11 @@ class _CoreApi {
     Map<String, dynamic>? body,
     Duration timeout = _timeout,
   }) async {
+    // Идемпотентные GET-запросы повторяем один раз при обрыве соединения
+    // (core.exe мог перезапуститься или keep-alive соединение устарело).
+    // POST не повторяем вслепую, чтобы не выполнить действие дважды —
+    // для них повторяем только отклонённый по токену запрос (401).
+    final retryOnNetworkError = method == 'GET';
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
         final token = await _readToken(force: attempt > 0);
@@ -701,10 +706,15 @@ class _CoreApi {
 
         // core.exe мог перезапуститься с новым токеном — перечитываем
         // файл и повторяем запрос один раз.
-        if ((response.statusCode == 401 || response.statusCode == 403) &&
-            attempt == 0) {
+        if (response.statusCode == 401 && attempt == 0) {
           _invalidateToken();
           continue;
+        }
+        // Токен всё ещё не принят — это не «ответ ядра», а недоступность:
+        // возвращаем null, чтобы UI не применял пустой статус как валидный.
+        if (response.statusCode == 401) {
+          _invalidateToken();
+          return null;
         }
 
         Map<String, dynamic> data;
@@ -719,15 +729,32 @@ class _CoreApi {
         data['_status'] = response.statusCode;
         return data;
       } catch (_) {
+        if (attempt == 0 && retryOnNetworkError) {
+          _invalidateToken();
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          continue;
+        }
         return null;
       }
     }
     return null;
   }
 
-  Future<Map<String, dynamic>?> status() => _request('GET', '/status');
+  Future<Map<String, dynamic>?> status() async {
+    final response = await _request('GET', '/status');
+    if (response == null || response['_status'] != 200) {
+      return null;
+    }
+    return response;
+  }
 
-  Future<Map<String, dynamic>?> version() => _request('GET', '/version');
+  Future<Map<String, dynamic>?> version() async {
+    final response = await _request('GET', '/version');
+    if (response == null || response['_status'] != 200) {
+      return null;
+    }
+    return response;
+  }
 
   Future<List<_Profile>?> profiles() async {
     final response = await _request('GET', '/profiles');
@@ -1087,6 +1114,9 @@ class _HomeScreenState extends State<_HomeScreen>
   bool _polling = false;
   bool _shutdownStarted = false;
   bool _apiClosed = false;
+  Future<bool>? _ensureBackendFuture;
+  Future<void>? _recoveringBackend;
+  DateTime? _lastRecoveryAt;
   Timer? _statusTimer;
   Timer? _pingTimer;
   int _statusFailures = 0;
@@ -1691,44 +1721,64 @@ class _HomeScreenState extends State<_HomeScreen>
     await _loadSettings();
   }
 
-  Future<bool> _ensureBackend({bool allowLaunch = true}) async {
+  Future<bool> _ensureBackend({
+    bool allowLaunch = true,
+    bool allowElevated = true,
+  }) {
+    if (!allowLaunch) {
+      return _ensureBackendNow(allowLaunch: false, allowElevated: false);
+    }
+    final pending = _ensureBackendFuture;
+    if (pending != null) {
+      return pending;
+    }
+    final future = _ensureBackendNow(
+      allowLaunch: true,
+      allowElevated: allowElevated,
+    );
+    _ensureBackendFuture = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_ensureBackendFuture, future)) {
+          _ensureBackendFuture = null;
+        }
+      }),
+    );
+    return future;
+  }
+
+  Future<bool> _ensureBackendNow({
+    required bool allowLaunch,
+    required bool allowElevated,
+  }) async {
     // 1. Быстрый опрос уже запущенного сервиса.
-    final quick = await _api.status();
-    if (quick != null) {
-      if (mounted) {
-        setState(() {
-          _backendReady = true;
-          _backendError = null;
-          _applyStatus(quick);
-        });
+    var status = await _api.status();
+    if (status != null) {
+      if (status['is_admin'] != true && allowElevated) {
+        final corePath = _findCoreExe();
+        if (corePath != null) {
+          await _restartCoreWithAdmin(corePath);
+          status = await _api.status();
+        }
       }
-      return true;
+      if (status != null) {
+        final readyStatus = status;
+        if (mounted) {
+          setState(() {
+            _backendReady = true;
+            _backendError = null;
+            _applyStatus(readyStatus);
+          });
+        }
+        return true;
+      }
     }
 
     if (!allowLaunch) {
       return false;
     }
 
-    // 2. Кто-то уже запускает core.exe — просто ждём.
-    if (_startingBackend) {
-      for (var i = 0; i < 30; i++) {
-        await Future<void>.delayed(const Duration(milliseconds: 200));
-        final status = await _api.status();
-        if (status != null) {
-          if (mounted) {
-            setState(() {
-              _backendReady = true;
-              _backendError = null;
-              _applyStatus(status);
-            });
-          }
-          return true;
-        }
-      }
-      return false;
-    }
-
-    // 3. Автоподъём core.exe с правами администратора.
+    // 2. Автоподъём core.exe с правами администратора.
     _startingBackend = true;
     if (!_busy && mounted) {
       setState(() {
@@ -1755,7 +1805,7 @@ class _HomeScreenState extends State<_HomeScreen>
       // Сначала пробуем поднять core.exe фоновой задачей планировщика —
       // это запуск с правами администратора без запроса UAC.
       var launched = await _launchCoreViaTask();
-      if (!launched) {
+      if (!launched && allowElevated) {
         launched = await _launchCoreElevated(corePath);
       }
       if (!launched) {
@@ -1771,10 +1821,24 @@ class _HomeScreenState extends State<_HomeScreen>
         return false;
       }
 
-      await Future<void>.delayed(const Duration(milliseconds: 600));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
       for (var i = 0; i < 12; i++) {
         final status = await _api.status();
         if (status != null) {
+          if (status['is_admin'] != true && allowElevated) {
+            await _restartCoreWithAdmin(corePath);
+            final elevatedStatus = await _api.status();
+            if (elevatedStatus != null) {
+              if (mounted) {
+                setState(() {
+                  _backendReady = true;
+                  _backendError = null;
+                  _applyStatus(elevatedStatus);
+                });
+              }
+              return true;
+            }
+          }
           if (mounted) {
             setState(() {
               _backendReady = true;
@@ -1784,12 +1848,12 @@ class _HomeScreenState extends State<_HomeScreen>
           }
           return true;
         }
-        await Future<void>.delayed(const Duration(milliseconds: 350));
+        await Future<void>.delayed(const Duration(milliseconds: 300));
       }
 
       // Задача могла не сработать (например, её нет) — пробуем обычный
       // запуск с UAC.
-      if (await _launchCoreElevated(corePath)) {
+      if (allowElevated && await _launchCoreElevated(corePath)) {
         await Future<void>.delayed(const Duration(milliseconds: 600));
         for (var i = 0; i < 8; i++) {
           final status = await _api.status();
@@ -1823,6 +1887,103 @@ class _HomeScreenState extends State<_HomeScreen>
         setState(() => _operationStatus = null);
       }
     }
+  }
+
+  // Перезапускает core.exe с повышенными правами: сначала штатно гасит
+  // текущий экземпляр, затем пробует задачу планировщика (без UAC), а при
+  // её отсутствии или нехватке прав — обычный запуск с запросом UAC.
+  Future<bool> _restartCoreWithAdmin(String corePath) async {
+    final wasStarting = _startingBackend;
+    _startingBackend = true;
+    final previousOperation = _operationStatus;
+    if (!_busy && mounted) {
+      setState(() {
+        _backendError = null;
+        _operationStatus = t(
+          'Перезапуск core.exe с правами администратора...',
+          'Restarting core.exe as administrator...',
+        );
+      });
+    }
+    try {
+      await _api.shutdown();
+      await _waitCoreStopped();
+
+      if (await _launchCoreViaTask()) {
+        final status = await _waitCoreStatus(
+          12,
+          const Duration(milliseconds: 300),
+        );
+        if (status != null && status['is_admin'] == true) {
+          return true;
+        }
+        if (status != null) {
+          // Задача подняла core.exe без прав администратора — останавливаем
+          // его и пробуем UAC-запуск.
+          await _api.shutdown();
+          await _waitCoreStopped();
+        }
+      }
+
+      if (await _launchCoreElevated(corePath)) {
+        final status = await _waitCoreStatus(
+          16,
+          const Duration(milliseconds: 350),
+        );
+        if (status != null && status['is_admin'] == true) {
+          return true;
+        }
+      }
+      return false;
+    } finally {
+      _startingBackend = wasStarting;
+      if (!wasStarting && !_busy && mounted) {
+        setState(() => _operationStatus = previousOperation);
+      }
+    }
+  }
+
+  Future<void> _waitCoreStopped() async {
+    for (var i = 0; i < 12; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      if (await _api.status() == null) {
+        return;
+      }
+    }
+    // core.exe не ответил на /shutdown — принудительно освобождаем порт.
+    try {
+      await Process.run(
+        'taskkill.exe',
+        <String>['/F', '/IM', 'core.exe'],
+        stdoutEncoding: systemEncoding,
+        stderrEncoding: systemEncoding,
+      ).timeout(const Duration(seconds: 5));
+    } catch (_) {
+      // ignore
+    }
+    for (var i = 0; i < 8; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      if (await _api.status() == null) {
+        return;
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>?> _waitCoreStatus(
+    int attempts,
+    Duration interval,
+  ) async {
+    for (var i = 0; i < attempts; i++) {
+      await Future<void>.delayed(interval);
+      if (!mounted || _exiting) {
+        return null;
+      }
+      final status = await _api.status();
+      if (status != null) {
+        return status;
+      }
+    }
+    return null;
   }
 
   String? _findCoreExe() {
@@ -1888,11 +2049,11 @@ class _HomeScreenState extends State<_HomeScreen>
           '-WindowStyle',
           'Hidden',
           '-Command',
-          "Start-Process -FilePath '$escaped' -Verb RunAs -WindowStyle Hidden",
+          "try { Start-Process -FilePath '$escaped' -Verb RunAs -WindowStyle Hidden -ErrorAction Stop; exit 0 } catch { exit 1 }",
         ],
         stdoutEncoding: utf8,
         stderrEncoding: utf8,
-      ).timeout(const Duration(seconds: 20));
+      ).timeout(const Duration(seconds: 30));
       return result.exitCode == 0;
     } catch (_) {
       return false;
@@ -1936,7 +2097,7 @@ class _HomeScreenState extends State<_HomeScreen>
       }
       if (status == null) {
         _statusFailures++;
-        if (_backendReady && _statusFailures >= 2) {
+        if (_backendReady && _statusFailures >= 3) {
           setState(() {
             _backendReady = false;
             _active = false;
@@ -1946,10 +2107,12 @@ class _HomeScreenState extends State<_HomeScreen>
               'core.exe is not responding. Run core.exe as administrator',
             );
           });
+          _scheduleBackendRecovery();
         }
         return;
       }
       _statusFailures = 0;
+      _lastRecoveryAt = null;
       setState(() {
         _backendReady = true;
         _applyStatus(status);
@@ -1969,14 +2132,73 @@ class _HomeScreenState extends State<_HomeScreen>
     }
   }
 
+  // Если core.exe неожиданно завершился, пробуем тихо поднять его фоновой
+  // задачей планировщика (без UAC-запроса). Не чаще раза в 20 секунд.
+  void _scheduleBackendRecovery() {
+    if (_recoveringBackend != null || _exiting || !mounted) {
+      return;
+    }
+    final now = DateTime.now();
+    final last = _lastRecoveryAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 20)) {
+      return;
+    }
+    _lastRecoveryAt = now;
+    final future = () async {
+      if (_findCoreExe() == null) {
+        return;
+      }
+      final launched = await _launchCoreViaTask();
+      if (!launched) {
+        return;
+      }
+      for (var i = 0; i < 10; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+        if (!mounted || _exiting) {
+          return;
+        }
+        final status = await _api.status();
+        if (status != null) {
+          _statusFailures = 0;
+          _lastRecoveryAt = null;
+          if (mounted) {
+            setState(() {
+              _backendReady = true;
+              _backendError = null;
+              _applyStatus(status);
+            });
+          }
+          return;
+        }
+      }
+    }();
+    _recoveringBackend = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_recoveringBackend, future)) {
+          _recoveringBackend = null;
+        }
+      }),
+    );
+  }
+
   Future<void> _refreshStatusQuiet() async {
     final status = await _api.status();
     if (!mounted || status == null) {
       return;
     }
+    _statusFailures = 0;
+    _lastRecoveryAt = null;
     setState(() {
       _backendReady = true;
       _applyStatus(status);
+      if (matchesTr(
+        _backendError,
+        'core.exe не отвечает. Запустите core.exe от имени администратора',
+        'core.exe is not responding. Run core.exe as administrator',
+      )) {
+        _backendError = null;
+      }
     });
   }
 

@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -150,11 +151,25 @@ var (
 // Windows API
 // ---------------------------------------------------------------------------
 
+const (
+	tokenQuery          = 0x0008
+	tokenElevationClass = 20 // TokenElevation
+)
+
+type tokenElevationInfo struct {
+	TokenIsElevated uint32
+}
+
 var (
-	shell32           = syscall.NewLazyDLL("shell32.dll")
-	procIsUserAnAdmin = shell32.NewProc("IsUserAnAdmin")
-	adminOnce         sync.Once
-	adminCached       bool
+	shell32                 = syscall.NewLazyDLL("shell32.dll")
+	procIsUserAnAdmin       = shell32.NewProc("IsUserAnAdmin")
+	advapi32                = syscall.NewLazyDLL("advapi32.dll")
+	procOpenProcessToken    = advapi32.NewProc("OpenProcessToken")
+	procGetTokenInformation = advapi32.NewProc("GetTokenInformation")
+	kernel32                = syscall.NewLazyDLL("kernel32.dll")
+	procGetCurrentProcess   = kernel32.NewProc("GetCurrentProcess")
+	adminOnce               sync.Once
+	adminCached             bool
 )
 
 // isAdmin — настоящая проверка прав администратора. Права процесса не
@@ -164,6 +179,36 @@ func isAdmin() bool {
 	return adminCached
 }
 
+// tokenIsElevated — самый надёжный способ узнать, что процесс реально
+// запущен с повышенными правами (UAC elevated), а не просто принадлежит
+// группе Administrators в отфильтрованном токене.
+func tokenIsElevated() (elevated bool, ok bool) {
+	current, _, _ := procGetCurrentProcess.Call()
+	var token syscall.Handle
+	r, _, _ := procOpenProcessToken.Call(
+		current,
+		uintptr(tokenQuery),
+		uintptr(unsafe.Pointer(&token)),
+	)
+	if r == 0 {
+		return false, false
+	}
+	defer func() { _ = syscall.CloseHandle(token) }()
+	var info tokenElevationInfo
+	var size uint32
+	r, _, _ = procGetTokenInformation.Call(
+		uintptr(token),
+		uintptr(tokenElevationClass),
+		uintptr(unsafe.Pointer(&info)),
+		uintptr(unsafe.Sizeof(info)),
+		uintptr(unsafe.Pointer(&size)),
+	)
+	if r == 0 {
+		return false, false
+	}
+	return info.TokenIsElevated != 0, true
+}
+
 func detectAdmin() (admin bool) {
 	defer func() {
 		if recover() != nil {
@@ -171,6 +216,9 @@ func detectAdmin() (admin bool) {
 		}
 	}()
 
+	if elevated, ok := tokenIsElevated(); ok {
+		return elevated
+	}
 	if r, _, _ := procIsUserAnAdmin.Call(); r != 0 {
 		return true
 	}
@@ -4467,6 +4515,7 @@ func handleShutdown(w http.ResponseWriter, r *http.Request) {
 		if err := removeTelegramHosts(); err != nil {
 			logLine("shutdown telegram hosts cleanup failed: %v", err)
 		}
+		removeAPIToken()
 		os.Exit(0)
 	}()
 }
@@ -5727,6 +5776,38 @@ func initAPIToken() (string, error) {
 	return token, nil
 }
 
+// bindAPIListener занимает адрес API и только после успешного bind создаёт
+// новый токен сессии. Если порт уже занят другим core.exe, файл core.token
+// не трогается — работающий экземпляр продолжает обслуживать UI.
+func bindAPIListener(address string) (net.Listener, error) {
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось занять %s (возможно, core.exe уже запущен): %w", address, err)
+	}
+	if _, err := initAPIToken(); err != nil {
+		_ = listener.Close()
+		return nil, fmt.Errorf("не удалось создать токен доступа: %w", err)
+	}
+	return listener, nil
+}
+
+// removeAPIToken удаляет файл токена только если он всё ещё принадлежит
+// этому экземпляру core.exe — чтобы не стереть токен нового процесса.
+func removeAPIToken() {
+	token := currentAPIToken()
+	if token == "" {
+		return
+	}
+	path := filepath.Join(cacheDir(), apiTokenFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(string(data)) == token {
+		_ = os.Remove(path)
+	}
+}
+
 // localGuard не пускает в loopback-API браузерные страницы (CSRF/DNS
 // rebinding), проверяет loopback-адрес клиента, токен сессии и требует
 // JSON для POST-запросов.
@@ -6145,8 +6226,20 @@ func main() {
 	settingsFile = filepath.Join(engineRoot, "settings.json")
 	dnsBackupFile = filepath.Join(cacheDir(), "dns_backup.json")
 	hostsFile = defaultHostsPath()
-	rotateLog()
 
+	// Занимаем порт ДО любых побочных эффектов и ДО записи токена.
+	// Второй экземпляр core.exe (например, повторный запуск из планировщика
+	// или UAC-запуск, пока первый уже работает) не должен перезаписывать
+	// core.token: иначе живой core.exe перестаёт принимать запросы UI
+	// (401 на все запросы) и выглядит как «core.exe не отвечает».
+	listener, err := bindAPIListener(listenAddress)
+	if err != nil {
+		logLine("core start failed: %v", err)
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+
+	rotateLog()
 	appSettings = loadSettings()
 	migrateAutostartDefaults()
 
@@ -6225,18 +6318,6 @@ func main() {
 	mux.HandleFunc("/integrity", handleIntegrity)
 	mux.HandleFunc("/install/repair", handleInstallRepair)
 
-	if _, err := initAPIToken(); err != nil {
-		logLine("api token init failed: %v", err)
-		fmt.Fprintln(os.Stderr, "не удалось создать токен доступа: "+err.Error())
-		os.Exit(1)
-	}
-
-	listener, err := net.Listen("tcp", listenAddress)
-	if err != nil {
-		logLine("listen failed: %v", err)
-		os.Exit(1)
-	}
-
 	server := &http.Server{
 		Handler:           localGuard(mux),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -6267,6 +6348,7 @@ func main() {
 		if err := removeTelegramHosts(); err != nil {
 			logLine("termination telegram hosts cleanup failed: %v", err)
 		}
+		removeAPIToken()
 		os.Exit(0)
 	}()
 
@@ -6277,6 +6359,7 @@ func main() {
 		if cleanupErr := removeTelegramHosts(); cleanupErr != nil {
 			logLine("server stop telegram hosts cleanup failed: %v", cleanupErr)
 		}
+		removeAPIToken()
 		os.Exit(1)
 	}
 }
