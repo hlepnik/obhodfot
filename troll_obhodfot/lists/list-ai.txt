@@ -29,3 +29,7 @@ grok.com
 x.ai
 api.x.ai
 poe.com
+auth0.openai.com
+makersuite.google.com
+bard.google.com
+notebooklm.google.com

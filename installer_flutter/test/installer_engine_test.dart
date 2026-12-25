@@ -83,7 +83,7 @@ void main() {
     final portableDefault = InstallerArgs.parse(['--portable']);
     expect(portableDefault.installDir, kDefaultPortableInstallDir);
     expect(portableDefault.installDir, isNot(kDefaultInstallDir));
-    expect(kInstallerVersion, '1.7.0');
+    expect(kInstallerVersion, '1.8.0');
   });
 
   test('mirrorCandidates добавляет зеркала для GitHub', () {

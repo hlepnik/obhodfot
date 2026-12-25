@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 40">
+  <clipPath id="jp-clip"><rect width="60" height="40" rx="4"/></clipPath>
+  <g clip-path="url(#jp-clip)">
+    <rect width="60" height="40" fill="#FFFFFF"/>
+    <circle cx="30" cy="20" r="12" fill="#BC002D"/>
+  </g>
+</svg>

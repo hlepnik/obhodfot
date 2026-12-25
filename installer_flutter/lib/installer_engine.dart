@@ -24,7 +24,7 @@ const String kUninstallRegKey =
 const String kInstallMarker = '.obhodfot_install';
 const String kPortableMarker = 'portable.flag';
 const String kPortableDataDir = 'userdata';
-const String kInstallerVersion = '1.7.0';
+const String kInstallerVersion = '1.8.0';
 
 /// Папка установки портативной версии по умолчанию (не требует прав
 /// администратора и не пишет в Program Files).
@@ -365,7 +365,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     for (final endpoint in <String>[kApiLatest]) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 8)
-        ..userAgent = 'obhodfot-setup/1.7'
+        ..userAgent = 'obhodfot-setup/1.8'
         ..findProxy = ((_) => 'DIRECT');
       try {
         final request = await client
@@ -410,7 +410,7 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
   Future<Map<String, dynamic>?> _fetchReleaseHtml() async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
-      ..userAgent = 'obhodfot-setup/1.7'
+      ..userAgent = 'obhodfot-setup/1.8'
       ..findProxy = ((_) => 'DIRECT');
     try {
       final request = await client
@@ -1246,7 +1246,7 @@ foreach ($d in @(Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinu
   }) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12)
-      ..userAgent = 'obhodfot-setup/1.7'
+      ..userAgent = 'obhodfot-setup/1.8'
       ..autoUncompress = false
       // Не зависим от системного прокси/VPN: прямое подключение, а при
       // недоступности сработают зеркала из kGitHubMirrors.
@@ -2082,7 +2082,7 @@ try {
         dir = Directory(p.join(base, 'obhodfot'));
       }
       final file = File(p.join(dir.path, 'ui.json'));
-      final code = installerLanguage == InstallerLanguage.ru ? 'ru' : 'en';
+      final code = installerLanguage.code;
       var data = <String, dynamic>{};
       if (await file.exists()) {
         try {

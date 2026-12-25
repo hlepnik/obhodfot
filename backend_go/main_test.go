@@ -357,7 +357,10 @@ func setupTempEngine(t *testing.T) string {
 	settingsFile = filepath.Join(engineRoot, "settings.json")
 	hostsFile = filepath.Join(root, "hosts")
 	cacheRoot := filepath.Join(root, "cache")
-	_ = cacheRoot
+	autotestCacheFile = filepath.Join(cacheRoot, "autotest_cache.json")
+	autoMu.Lock()
+	autoState = emptyAutotestState()
+	autoMu.Unlock()
 	for _, dir := range []string{binDir, profilesDir, listsDir, luaDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -758,7 +761,154 @@ func TestIntegrityReport(t *testing.T) {
 			t.Errorf("expected %s to be OK, got %+v", id, byID[id])
 		}
 	}
-	if strings.TrimSpace(coreVersion) != "1.7.0" {
-		t.Fatalf("coreVersion = %q, want 1.7.0", coreVersion)
+	if strings.TrimSpace(coreVersion) != "1.8.0" {
+		t.Fatalf("coreVersion = %q, want 1.8.0", coreVersion)
+	}
+}
+
+func TestAutotestTargetsYouTubeDiscordTelegram(t *testing.T) {
+	if len(autotestTargets) != 3 {
+		t.Fatalf("autotestTargets = %d, want 3", len(autotestTargets))
+	}
+	want := []string{"youtube", "discord", "telegram"}
+	seen := map[string]bool{}
+	for index, target := range autotestTargets {
+		if target.Service != want[index] {
+			t.Fatalf("target[%d].Service = %q, want %q", index, target.Service, want[index])
+		}
+		if target.URL == "" || target.Name == "" {
+			t.Fatalf("target[%d] incomplete: %+v", index, target)
+		}
+		seen[target.Service] = true
+	}
+	for _, service := range want {
+		if !seen[service] {
+			t.Fatalf("missing autotest service %q", service)
+		}
+	}
+}
+
+func TestDefaultCheckURLsUseOnlyCoreServiceEndpoints(t *testing.T) {
+	counts := map[string]int{}
+	for _, raw := range defaultCheckURLs {
+		switch {
+		case strings.Contains(raw, "youtube.com"):
+			counts["youtube"]++
+		case strings.Contains(raw, "discord.com"):
+			counts["discord"]++
+		case strings.Contains(raw, "telegram.org"):
+			counts["telegram"]++
+		default:
+			t.Fatalf("unexpected default service check URL: %s", raw)
+		}
+	}
+	for _, service := range []string{"youtube", "discord", "telegram"} {
+		if counts[service] < 1 || counts[service] > 2 {
+			t.Fatalf("service %s has %d check URLs, want 1-2", service, counts[service])
+		}
+	}
+}
+
+func TestBetterAutotestResultRequiresAllServicesAndWorstLatency(t *testing.T) {
+	full := func(profile string, latency int) autotestResult {
+		return autotestResult{Profile: profile, Passed: 3, Total: 3, LatencyMs: latency}
+	}
+	partial := autotestResult{Profile: "partial.bat", Passed: 2, Total: 3, LatencyMs: 10}
+	if !autotestAllServicesOK(full("a.bat", 100)) {
+		t.Fatal("3/3 profile must be suitable")
+	}
+	if autotestAllServicesOK(partial) {
+		t.Fatal("2/3 profile must not be suitable")
+	}
+	if betterAutotestResult(partial, full("a.bat", 900)) {
+		t.Fatal("profile with a broken service must not beat a working profile")
+	}
+	if !betterAutotestResult(full("a.bat", 200), full("b.bat", 300)) {
+		t.Fatal("lower worst latency must win")
+	}
+	if betterAutotestResult(full("b.bat", 300), full("a.bat", 200)) {
+		t.Fatal("higher worst latency must lose")
+	}
+}
+
+func TestAutotestCacheRoundTrip(t *testing.T) {
+	setupTempEngine(t)
+	state := autotestState{
+		TotalProfiles: 2,
+		Best:          "good.bat",
+		BestLatency:   120,
+		Message:       "Лучший: good.bat",
+		FinishedAt:    "2026-12-24T12:00:00Z",
+		Results: []autotestResult{
+			{Profile: "good.bat", Passed: 3, Total: 3, LatencyMs: 120},
+			{Profile: "bad.bat", Passed: 1, Total: 3, LatencyMs: 400},
+		},
+	}
+	saveAutotestCache(state)
+	autoMu.Lock()
+	autoState = emptyAutotestState()
+	autoMu.Unlock()
+	loadAutotestCache()
+	loaded := snapshotAutotest()
+	if !loaded.Cached {
+		t.Fatal("loaded cache must be marked cached")
+	}
+	if loaded.Running {
+		t.Fatal("loaded cache must not be running")
+	}
+	if loaded.Best != "good.bat" || loaded.BestLatency != 120 || len(loaded.Results) != 2 {
+		t.Fatalf("unexpected loaded cache: %+v", loaded)
+	}
+	if loaded.Applied {
+		t.Fatal("cached result must not claim to be applied")
+	}
+}
+
+func TestAutotestCacheIgnoredForDifferentNetwork(t *testing.T) {
+	setupTempEngine(t)
+	payload := autotestCachePayload{
+		autotestState: autotestState{
+			Best:        "good.bat",
+			BestLatency: 120,
+			Results:     []autotestResult{{Profile: "good.bat", Passed: 3, Total: 3, LatencyMs: 120}},
+		},
+		NetworkSignature: "another-network",
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(autotestCacheFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	loadAutotestCache()
+	if got := snapshotAutotest(); got.Best != "" || len(got.Results) != 0 {
+		t.Fatalf("stale network cache must be ignored, got %+v", got)
+	}
+}
+
+func TestAutoApplyAutotestDefaultDisabled(t *testing.T) {
+	setupTempEngine(t)
+	if defaultSettings().AutoApplyAutotest {
+		t.Fatal("auto_apply_autotest must be disabled by default")
+	}
+	if err := os.WriteFile(settingsFile, []byte(`{"dns_provider":"cloudflare"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if loadSettings().AutoApplyAutotest {
+		t.Fatal("old settings without auto_apply_autotest must keep it disabled")
+	}
+	if err := os.WriteFile(settingsFile, []byte(`{"auto_apply_autotest":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !loadSettings().AutoApplyAutotest {
+		t.Fatal("explicit auto_apply_autotest=true must be respected")
+	}
+	var req settingsRequest
+	if err := json.Unmarshal([]byte(`{"auto_apply_autotest":true}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.AutoApplyAutotest == nil || !*req.AutoApplyAutotest {
+		t.Fatalf("auto_apply_autotest=true not decoded: %+v", req.AutoApplyAutotest)
 	}
 }

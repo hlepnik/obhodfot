@@ -465,7 +465,11 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
     final canOpenFolder =
         _installedDir != null && Directory(_installedDir!).existsSync();
 
-    return Material(
+    return Directionality(
+      textDirection: _language.isRtl
+          ? TextDirection.rtl
+          : TextDirection.ltr,
+      child: Material(
       color: Colors.transparent,
       child: InstallerShell(
         language: _language,
@@ -496,6 +500,7 @@ class _InstallerScreenState extends State<InstallerScreen> with WindowListener {
         onLaunch: _launch,
         onRetry: _retry,
         onOpenFolder: canOpenFolder ? _openFolder : null,
+      ),
       ),
     );
   }

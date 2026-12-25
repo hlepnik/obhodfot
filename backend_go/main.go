@@ -41,7 +41,7 @@ const (
 	defaultListenAddress = "127.0.0.1:17890"
 
 	engineDirName = "troll_obhodfot"
-	coreVersion   = "1.7.0"
+	coreVersion   = "1.8.0"
 
 	winwsImage    = "winws2.exe"
 	legacyImage   = "winws.exe"
@@ -86,10 +86,11 @@ var (
 	listsDir    string
 	luaDir      string
 
-	stateFile    string
-	logFile      string
-	engineLog    string
-	settingsFile string
+	stateFile         string
+	logFile           string
+	engineLog         string
+	settingsFile      string
+	autotestCacheFile string
 
 	// dnsBackupFile хранит DNS, которые были до включения защиты.
 	dnsBackupFile string
@@ -435,18 +436,21 @@ func clearState() {
 
 // Settings — то, что переключается в окне «НАСТРОЙКИ».
 type Settings struct {
-	AutostartWindows   bool     `json:"autostart_windows"`
-	AutostartBypass    bool     `json:"autostart_bypass"`
-	MinimizeToTray     bool     `json:"minimize_to_tray"`
-	DNSProtection      bool     `json:"dns_protection"`
-	DNSProvider        string   `json:"dns_provider"`
-	DNSCustomPrimary   string   `json:"dns_custom_primary"`
-	DNSCustomSecondary string   `json:"dns_custom_secondary"`
-	DNSCustomDoH       string   `json:"dns_custom_doh"`
-	AutoRestartNetwork bool     `json:"auto_restart_network"`
-	TelegramFix        bool     `json:"telegram_fix"`
-	LastProfile        string   `json:"last_profile"`
-	PinnedProfiles     []string `json:"pinned_profiles"`
+	AutostartWindows   bool   `json:"autostart_windows"`
+	AutostartBypass    bool   `json:"autostart_bypass"`
+	MinimizeToTray     bool   `json:"minimize_to_tray"`
+	DNSProtection      bool   `json:"dns_protection"`
+	DNSProvider        string `json:"dns_provider"`
+	DNSCustomPrimary   string `json:"dns_custom_primary"`
+	DNSCustomSecondary string `json:"dns_custom_secondary"`
+	DNSCustomDoH       string `json:"dns_custom_doh"`
+	AutoRestartNetwork bool   `json:"auto_restart_network"`
+	TelegramFix        bool   `json:"telegram_fix"`
+	// AutoApplyAutotest по умолчанию выключен: автоподбор предлагает лучший
+	// профиль, но не меняет активный молча.
+	AutoApplyAutotest bool     `json:"auto_apply_autotest"`
+	LastProfile       string   `json:"last_profile"`
+	PinnedProfiles    []string `json:"pinned_profiles"`
 }
 
 func defaultSettings() Settings {
@@ -457,6 +461,7 @@ func defaultSettings() Settings {
 		DNSProvider:        dnsProviderCloudflare,
 		AutoRestartNetwork: true,
 		TelegramFix:        true,
+		AutoApplyAutotest:  false,
 		PinnedProfiles:     []string{},
 	}
 }
@@ -510,6 +515,11 @@ func loadSettings() Settings {
 		// считаем исправление включённым.
 		if _, ok := raw["telegram_fix"]; !ok {
 			parsed.TelegramFix = true
+		}
+		// Автоприменение лучшего профиля появилось в 1.8.0 и по умолчанию
+		// выключено: старые и новые настройки без поля только предлагают профиль.
+		if _, ok := raw["auto_apply_autotest"]; !ok {
+			parsed.AutoApplyAutotest = false
 		}
 	}
 	parsed.LastProfile = strings.TrimSpace(parsed.LastProfile)
@@ -2336,14 +2346,23 @@ func optimizePresets() (optimizeReport, error) {
 // Автоподбор лучшего .bat
 // ---------------------------------------------------------------------------
 
-var autotestURLs = []string{
-	"https://www.youtube.com",
-	"https://discord.com",
-	"https://chat.deepseek.com",
-	"https://chatgpt.com",
+// autotestTarget — один обязательный сервис для автоподбора.
+// Профиль считается подходящим, только если доступны все три сервиса.
+type autotestTarget struct {
+	Service string `json:"service"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+}
+
+var autotestTargets = []autotestTarget{
+	{Service: "youtube", Name: "YouTube", URL: "https://www.youtube.com/generate_204"},
+	{Service: "discord", Name: "Discord", URL: "https://discord.com/api/v9/gateway"},
+	{Service: "telegram", Name: "Telegram", URL: "https://web.telegram.org/k/"},
 }
 
 type autotestCheck struct {
+	Service   string `json:"service"`
+	Name      string `json:"name,omitempty"`
 	URL       string `json:"url"`
 	OK        bool   `json:"ok"`
 	LatencyMs int    `json:"latency_ms"`
@@ -2354,7 +2373,7 @@ type autotestResult struct {
 	Profile   string          `json:"profile"`
 	Passed    int             `json:"passed"`
 	Total     int             `json:"total"`
-	LatencyMs int             `json:"latency_ms"`
+	LatencyMs int             `json:"latency_ms"` // худшая задержка среди трёх сервисов
 	Skipped   bool            `json:"skipped,omitempty"`
 	Checks    []autotestCheck `json:"checks,omitempty"`
 	Error     string          `json:"error,omitempty"`
@@ -2370,14 +2389,25 @@ type autotestState struct {
 	Best          string           `json:"best"`
 	BestLatency   int              `json:"best_latency"`
 	Applied       bool             `json:"applied"`
+	Cached        bool             `json:"cached,omitempty"`
 	Message       string           `json:"message,omitempty"`
 	Error         string           `json:"error,omitempty"`
 	StartedAt     string           `json:"started_at,omitempty"`
 	FinishedAt    string           `json:"finished_at,omitempty"`
 }
 
+type autotestCachePayload struct {
+	autotestState
+	NetworkSignature string `json:"network_signature,omitempty"`
+}
+
 func emptyAutotestState() autotestState {
 	return autotestState{Results: []autotestResult{}}
+}
+
+// autotestAllServicesOK — профиль подходит только при работающих всех трёх сервисах.
+func autotestAllServicesOK(result autotestResult) bool {
+	return result.Total == len(autotestTargets) && result.Passed == result.Total
 }
 
 func snapshotAutotest() autotestState {
@@ -2398,6 +2428,69 @@ func autotestRunning() bool {
 	autoMu.Lock()
 	defer autoMu.Unlock()
 	return autoState.Running
+}
+
+func saveAutotestCache(state autotestState) {
+	if strings.TrimSpace(autotestCacheFile) == "" {
+		return
+	}
+	state.Running = false
+	state.Current = ""
+	state.CurrentIndex = 0
+	state.Cached = false
+	payload, err := json.MarshalIndent(autotestCachePayload{
+		autotestState:    state,
+		NetworkSignature: networkSignature(),
+	}, "", "  ")
+	if err != nil {
+		logLine("autotest cache marshal failed: %v", err)
+		return
+	}
+	if err := writeFileAtomic(autotestCacheFile, payload); err != nil {
+		logLine("autotest cache write failed: %v", err)
+	}
+}
+
+// loadAutotestCache поднимает последний результат автоподбора с диска.
+// Кэш не запускает повторный перебор и привязан к подписи текущей сети.
+func loadAutotestCache() {
+	if strings.TrimSpace(autotestCacheFile) == "" {
+		return
+	}
+	data, err := os.ReadFile(autotestCacheFile)
+	if err != nil {
+		return
+	}
+	var cached autotestCachePayload
+	if json.Unmarshal(data, &cached) != nil {
+		return
+	}
+	if len(cached.Results) == 0 && strings.TrimSpace(cached.Best) == "" {
+		return
+	}
+	if cached.NetworkSignature != "" && cached.NetworkSignature != networkSignature() {
+		return
+	}
+	state := cached.autotestState
+	state.Running = false
+	state.Current = ""
+	state.CurrentIndex = 0
+	state.Applied = false
+	state.Cached = true
+	autoMu.Lock()
+	autoState = state
+	autoMu.Unlock()
+}
+
+func invalidateAutotestCache() {
+	autoMu.Lock()
+	if !autoState.Running {
+		autoState = emptyAutotestState()
+	}
+	autoMu.Unlock()
+	if strings.TrimSpace(autotestCacheFile) != "" {
+		_ = os.Remove(autotestCacheFile)
+	}
 }
 
 func beginAutotest() error {
@@ -2436,28 +2529,42 @@ func closeAutotestSkipLocked() {
 	}
 }
 
-func finishAutotest(best string, latency int, message string, failure error) {
-	mutateAutotest(func(state *autotestState) {
-		state.Running = false
-		state.Current = ""
-		state.Best = best
-		state.BestLatency = latency
-		state.Message = message
-		state.Applied = best != "" && failure == nil
-		if failure != nil {
-			state.Error = failure.Error()
-		} else {
-			state.Error = ""
-		}
-		state.FinishedAt = time.Now().Format(time.RFC3339)
-		autoCancel = nil
-		closeAutotestSkipLocked()
-	})
-	logLine("autotest finished: best=%q latency=%d err=%v", best, latency, failure)
+func finishAutotest(best string, latency int, applied bool, message string, failure error, persist bool) {
+	autoMu.Lock()
+	autoState.Running = false
+	autoState.Current = ""
+	autoState.CurrentIndex = 0
+	autoState.Best = best
+	autoState.BestLatency = latency
+	autoState.Message = message
+	autoState.Applied = applied
+	autoState.Cached = false
+	if failure != nil {
+		autoState.Error = failure.Error()
+	} else {
+		autoState.Error = ""
+	}
+	autoState.FinishedAt = time.Now().Format(time.RFC3339)
+	autoCancel = nil
+	closeAutotestSkipLocked()
+	snapshot := autoState
+	snapshot.Results = append([]autotestResult{}, autoState.Results...)
+	autoMu.Unlock()
+	if persist && (len(snapshot.Results) > 0 || best != "") {
+		saveAutotestCache(snapshot)
+	}
+	logLine("autotest finished: best=%q latency=%d applied=%v err=%v", best, latency, applied, failure)
 }
 
+// betterAutotestResult сравнивает профили по худшему из трёх сервисов.
+// Профили, где работают не все сервисы, считаются неподходящими.
 func betterAutotestResult(candidate, current autotestResult) bool {
-	if candidate.Passed != current.Passed {
+	candidateOK := autotestAllServicesOK(candidate)
+	currentOK := autotestAllServicesOK(current)
+	if candidateOK != currentOK {
+		return candidateOK
+	}
+	if !candidateOK && candidate.Passed != current.Passed {
 		return candidate.Passed > current.Passed
 	}
 	if candidate.LatencyMs != current.LatencyMs {
@@ -2469,7 +2576,7 @@ func betterAutotestResult(candidate, current autotestResult) bool {
 func runAutotest(cancel <-chan struct{}) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			finishAutotest("", 0, "", fmt.Errorf("сбой автоподбора: %v", recovered))
+			finishAutotest("", 0, false, "", fmt.Errorf("сбой автоподбора: %v", recovered), false)
 		}
 	}()
 
@@ -2478,17 +2585,21 @@ func runAutotest(cancel <-chan struct{}) {
 		state.TotalProfiles = len(names)
 	})
 	if len(names) == 0 {
-		finishAutotest("", 0, "", errors.New("в папке profiles нет .bat файлов"))
+		finishAutotest("", 0, false, "", errors.New("в папке profiles нет .bat файлов"), false)
 		return
 	}
 
 	mu.Lock()
 	previous := activeProfile
 	mu.Unlock()
+	previousWasRunning := previous != "" && isEngineRunningNow()
 
 	best := autotestResult{}
 	hasBest := false
 	cancelled := false
+	// lastRunning — профиль, чей движок остался запущен после последней
+	// проверки. Нужен, чтобы не перезапускать его, если он же лучший/прежний.
+	lastRunning := ""
 
 	for index, name := range names {
 		select {
@@ -2523,34 +2634,81 @@ func runAutotest(cancel <-chan struct{}) {
 		if cancelled {
 			break
 		}
-		if !result.Skipped && result.Passed > 0 && (!hasBest || betterAutotestResult(result, best)) {
+		if !result.Skipped && result.Error == "" {
+			lastRunning = name
+		} else {
+			lastRunning = ""
+		}
+		// Лучшим может стать только профиль, где работают все три сервиса.
+		if !result.Skipped && autotestAllServicesOK(result) &&
+			(!hasBest || betterAutotestResult(result, best)) {
 			best = result
 			hasBest = true
 		}
 	}
 
+	// Автоподбор оставляет последний проверенный профиль запущенным. Если
+	// вернуть прежний профиль не нужно, обязательно останавливаем движок,
+	// чтобы не оставить чужой профиль активным молча.
+	stopTestEngine := func() {
+		if previousWasRunning {
+			if previous == lastRunning && isEngineRunningNow() {
+				adoptRunningProfile(previous)
+				logLine("profile kept running: %s", previous)
+			} else {
+				restorePreviousProfile(previous)
+			}
+		} else if isEngineRunningNow() {
+			killEngine()
+		}
+	}
+
 	if cancelled {
-		restorePreviousProfile(previous)
-		finishAutotest("", 0, "Автоподбор отменён", nil)
+		stopTestEngine()
+		finishAutotest("", 0, false, "Автоподбор отменён", nil, false)
 		return
 	}
 	if !hasBest {
-		restorePreviousProfile(previous)
+		stopTestEngine()
 		if snapshotAutotest().Skipped > 0 {
-			finishAutotest("", 0, "Все профили пропущены", errors.New("все профили пропущены"))
+			finishAutotest("", 0, false, "Все профили пропущены", errors.New("все профили пропущены"), true)
 			return
 		}
-		finishAutotest("", 0, "", errors.New("ни один профиль не открыл проверяемые ресурсы"))
+		finishAutotest("", 0, false, "",
+			errors.New("ни один профиль не открыл все проверяемые сервисы (YouTube, Discord, Telegram)"), true)
 		return
 	}
 
-	applyErr := applyProfileNow(best.Profile)
-	message := fmt.Sprintf("Лучший: %s (%d мс)", best.Profile, best.LatencyMs)
-	if applyErr != nil {
-		message = fmt.Sprintf("Лучший: %s (%d мс), но применить не удалось: %v",
-			best.Profile, best.LatencyMs, applyErr)
+	message := fmt.Sprintf("Лучший: %s (худшая задержка %d мс)", best.Profile, best.LatencyMs)
+	if currentSettings().AutoApplyAutotest {
+		// Если лучшим оказался последний проверенный профиль, он уже запущен:
+		// закрепляем его без перезапуска winws2.
+		if best.Profile == lastRunning && isEngineRunningNow() {
+			adoptRunningProfile(best.Profile)
+			logLine("profile kept running: %s", best.Profile)
+			message = fmt.Sprintf("Автоприменён лучший профиль: %s (худшая задержка %d мс)", best.Profile, best.LatencyMs)
+			finishAutotest(best.Profile, best.LatencyMs, true, message, nil, true)
+			return
+		}
+		applyErr := applyProfileNow(best.Profile)
+		if applyErr != nil {
+			message = fmt.Sprintf("Лучший: %s (худшая задержка %d мс), но применить не удалось: %v",
+				best.Profile, best.LatencyMs, applyErr)
+			stopTestEngine()
+			finishAutotest(best.Profile, best.LatencyMs, false, message, applyErr, true)
+			return
+		}
+		message = fmt.Sprintf("Автоприменён лучший профиль: %s (худшая задержка %d мс)", best.Profile, best.LatencyMs)
+		finishAutotest(best.Profile, best.LatencyMs, true, message, nil, true)
+		return
 	}
-	finishAutotest(best.Profile, best.LatencyMs, message, applyErr)
+
+	// Автоприменение выключено (по умолчанию): возвращаем прежний рабочий
+	// профиль, а лучший показываем пользователю как предложение.
+	stopTestEngine()
+	message = fmt.Sprintf("Предлагаем профиль: %s (худшая задержка %d мс, не применён)",
+		best.Profile, best.LatencyMs)
+	finishAutotest(best.Profile, best.LatencyMs, false, message, nil, true)
 }
 
 // autotestInterrupted сообщает, был ли текущий тест пропущен или отменён.
@@ -2592,7 +2750,7 @@ func testProfileOnce(name string, skip, cancel <-chan struct{}) autotestResult {
 	markSkipped := func() autotestResult {
 		result.Skipped = true
 		result.Error = "пропущен"
-		result.Total = len(autotestURLs)
+		result.Total = len(autotestTargets)
 		opMu.Lock()
 		killEngineLocked()
 		opMu.Unlock()
@@ -2602,7 +2760,7 @@ func testProfileOnce(name string, skip, cancel <-chan struct{}) autotestResult {
 	if skipped, _ := autotestInterrupted(skip, cancel); skipped {
 		result.Skipped = true
 		result.Error = "пропущен"
-		result.Total = len(autotestURLs)
+		result.Total = len(autotestTargets)
 		return result
 	}
 
@@ -2610,7 +2768,7 @@ func testProfileOnce(name string, skip, cancel <-chan struct{}) autotestResult {
 	if !killEngineLocked() {
 		opMu.Unlock()
 		result.Error = "не удалось остановить " + winwsImage
-		result.Total = len(autotestURLs)
+		result.Total = len(autotestTargets)
 		return result
 	}
 	time.Sleep(120 * time.Millisecond)
@@ -2623,7 +2781,7 @@ func testProfileOnce(name string, skip, cancel <-chan struct{}) autotestResult {
 
 	if startErr != nil {
 		result.Error = "не удалось запустить: " + startErr.Error()
-		result.Total = len(autotestURLs)
+		result.Total = len(autotestTargets)
 		return result
 	}
 
@@ -2652,7 +2810,7 @@ func testProfileOnce(name string, skip, cancel <-chan struct{}) autotestResult {
 		if result.Error == "" {
 			result.Error = winwsImage + " не запустился"
 		}
-		result.Total = len(autotestURLs)
+		result.Total = len(autotestTargets)
 		return result
 	}
 
@@ -2663,31 +2821,33 @@ func testProfileOnce(name string, skip, cancel <-chan struct{}) autotestResult {
 		result.LatencyMs = 0
 		return markSkipped()
 	}
-	totalLatency := 0
 	okCount := 0
+	worstLatency := 0
 	for _, check := range result.Checks {
 		if check.OK {
 			okCount++
-			totalLatency += check.LatencyMs
+		}
+		if check.LatencyMs > worstLatency {
+			worstLatency = check.LatencyMs
 		}
 	}
 	result.Passed = okCount
 	result.Total = len(result.Checks)
-	if okCount > 0 {
-		result.LatencyMs = totalLatency / okCount
+	// По худшему из трёх сервисов, а не по среднему: профиль не должен
+	// выигрывать за счёт быстрого YouTube при медленном Telegram.
+	if worstLatency < 1 {
+		worstLatency = 1
 	}
-	if result.LatencyMs < 1 {
-		result.LatencyMs = 1
-	}
+	result.LatencyMs = worstLatency
 
-	opMu.Lock()
-	killEngineLocked()
-	opMu.Unlock()
+	// Профиль оставляем запущенным до конца автоподбора: следующий тест
+	// остановит его сам, а если этот профиль окажется лучшим, не придётся
+	// останавливать и запускать его повторно.
 	return result
 }
 
 func runConnectivityChecks(skip, cancel <-chan struct{}) []autotestCheck {
-	results := make([]autotestCheck, len(autotestURLs))
+	results := make([]autotestCheck, len(autotestTargets))
 	ctx, cancelCtx := context.WithCancel(context.Background())
 	defer cancelCtx()
 	watchDone := make(chan struct{})
@@ -2721,12 +2881,12 @@ func runConnectivityChecks(skip, cancel <-chan struct{}) []autotestCheck {
 	defer transport.CloseIdleConnections()
 
 	var wg sync.WaitGroup
-	for index, url := range autotestURLs {
+	for index, target := range autotestTargets {
 		wg.Add(1)
-		go func(index int, url string) {
+		go func(index int, target autotestTarget) {
 			defer wg.Done()
 			started := time.Now()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.URL, nil)
 			var response *http.Response
 			if err == nil {
 				response, err = client.Do(req)
@@ -2736,24 +2896,40 @@ func runConnectivityChecks(skip, cancel <-chan struct{}) []autotestCheck {
 				latency = 1
 			}
 			if err == nil {
+				code := response.StatusCode
 				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 				_ = response.Body.Close()
-				results[index] = autotestCheck{URL: url, OK: true, LatencyMs: latency}
+				if code >= 200 && code < 400 {
+					results[index] = autotestCheck{
+						Service: target.Service, Name: target.Name, URL: target.URL,
+						OK: true, LatencyMs: latency,
+					}
+				} else {
+					results[index] = autotestCheck{
+						Service: target.Service, Name: target.Name, URL: target.URL,
+						OK: false, LatencyMs: latency, Error: fmt.Sprintf("HTTP %d", code),
+					}
+				}
 				return
 			}
 			message := err.Error()
 			if len(message) > 160 {
 				message = message[:160]
 			}
-			results[index] = autotestCheck{URL: url, OK: false, LatencyMs: latency, Error: message}
-		}(index, url)
+			results[index] = autotestCheck{
+				Service: target.Service, Name: target.Name, URL: target.URL,
+				OK: false, LatencyMs: latency, Error: message,
+			}
+		}(index, target)
 	}
 
 	wg.Wait()
 	return results
 }
 
-// applyProfileNow убивает текущий фильтр и применяет указанный профиль.
+// applyProfileNow применяет указанный профиль. Если он уже активен и движок
+// работает, лишний перезапуск не делается. startProfileLocked сам корректно
+// останавливает предыдущий движок, поэтому дублировать kill и паузу не нужно.
 func applyProfileNow(name string) error {
 	if _, err := validateProfileName(name); err != nil {
 		return err
@@ -2764,16 +2940,35 @@ func applyProfileNow(name string) error {
 	}
 	opMu.Lock()
 	defer opMu.Unlock()
-	if !killEngineLocked() {
-		return errors.New("не удалось остановить предыдущий " + winwsImage)
+	mu.Lock()
+	active := activeProfile
+	mu.Unlock()
+	if active == name && isEngineRunningNow() {
+		logLine("profile already active: %s", name)
+		return nil
 	}
-	time.Sleep(150 * time.Millisecond)
 	pid, err := startProfileLocked(name)
 	if err != nil {
 		return err
 	}
 	logLine("profile applied: %s (cmd pid %d)", name, pid)
 	return nil
+}
+
+// adoptRunningProfile закрепляет уже запущенный движок как активный профиль
+// без перезапуска winws2 (например, когда автоподбор остановился на лучшем
+// или прежнем профиле).
+func adoptRunningProfile(name string) {
+	if _, err := validateProfileName(name); err != nil {
+		return
+	}
+	mu.Lock()
+	activeProfile = name
+	desiredProfile = name
+	mu.Unlock()
+	invalidateEngineCheck()
+	saveState(name)
+	setLastProfile(name)
 }
 
 func restorePreviousProfile(previous string) {
@@ -3691,14 +3886,11 @@ func buildCustomProfile(request customProfileRequest) (string, string, []string,
 
 var defaultCheckURLs = []string{
 	"https://www.youtube.com/generate_204",
-	"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
 	"https://www.youtube.com/",
 	"https://discord.com/",
 	"https://discord.com/api/v9/gateway",
-	"https://cdn.discordapp.com/embed/avatars/0.png",
 	"https://telegram.org/",
 	"https://web.telegram.org/k/",
-	"https://t.me/telegram",
 }
 
 type serviceCheckResult struct {
@@ -3944,6 +4136,7 @@ type statusResponse struct {
 	IsAdmin             bool   `json:"is_admin"`
 	EngineFound         bool   `json:"engine_found"`
 	Autotest            bool   `json:"autotest"`
+	AutotestCached      bool   `json:"autotest_cached"`
 	WatchdogRestarts    int    `json:"watchdog_restarts"`
 	WatchdogLastRestart string `json:"watchdog_last_restart,omitempty"`
 	WatchdogLastReason  string `json:"watchdog_last_reason,omitempty"`
@@ -4017,7 +4210,8 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		ActiveProfile:       profile,
 		IsAdmin:             isAdmin(),
 		EngineFound:         engineFound(),
-		Autotest:            autotestRunning(),
+		Autotest:            auto.Running,
+		AutotestCached:      auto.Cached,
 		WatchdogRestarts:    restarts,
 		WatchdogLastRestart: lastRestart,
 		WatchdogLastReason:  lastReason,
@@ -4526,8 +4720,9 @@ func handleShutdown(w http.ResponseWriter, r *http.Request) {
 
 type settingsRequest struct {
 	Settings
-	AppPath     string `json:"app_path"`
-	TelegramFix *bool  `json:"telegram_fix"`
+	AppPath           string `json:"app_path"`
+	TelegramFix       *bool  `json:"telegram_fix"`
+	AutoApplyAutotest *bool  `json:"auto_apply_autotest"`
 }
 
 func handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -4569,6 +4764,13 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		next.TelegramFix = *request.TelegramFix
 	} else {
 		next.TelegramFix = current.TelegramFix
+	}
+	// Старые версии UI могли не передавать auto_apply_autotest — сохраняем
+	// текущее значение, чтобы настройка не сбрасывалась молча.
+	if request.AutoApplyAutotest != nil {
+		next.AutoApplyAutotest = *request.AutoApplyAutotest
+	} else {
+		next.AutoApplyAutotest = current.AutoApplyAutotest
 	}
 	// Закреплённые профили меняются только через /profiles/toggle-pin.
 	next.PinnedProfiles = append([]string{}, current.PinnedProfiles...)
@@ -4727,8 +4929,8 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		warnings = append(warnings, "Telegram hosts: "+err.Error())
 	}
 
-	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v provider=%s telegram=%v net_restart=%v",
-		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.DNSProvider, next.TelegramFix, next.AutoRestartNetwork)
+	logLine("settings saved: autostart=%v bypass=%v tray=%v dns=%v provider=%s telegram=%v net_restart=%v auto_apply_autotest=%v",
+		next.AutostartWindows, next.AutostartBypass, next.MinimizeToTray, next.DNSProtection, next.DNSProvider, next.TelegramFix, next.AutoRestartNetwork, next.AutoApplyAutotest)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                        true,
@@ -4827,6 +5029,8 @@ func handleAutotestStatus(w http.ResponseWriter, r *http.Request) {
 		"best":           state.Best,
 		"best_latency":   state.BestLatency,
 		"applied":        state.Applied,
+		"cached":         state.Cached,
+		"services":       autotestTargets,
 		"message":        state.Message,
 		"error":          state.Error,
 		"started_at":     state.StartedAt,
@@ -5968,6 +6172,27 @@ func networkSignature() string {
 	return strings.Join(parts, ";")
 }
 
+// handleNetworkChange вызывается после смены сети/выхода из сна. Кэш
+// автоподбора устарел; если обход был активен, запускаем автоподбор заново
+// (а при невозможности — перезапускаем текущий профиль как раньше).
+func handleNetworkChange(reason string) {
+	if autotestRunning() {
+		return
+	}
+	invalidateAutotestCache()
+	if !isAdmin() || !engineFound() {
+		return
+	}
+	if !isEngineRunning() {
+		return
+	}
+	logLine("network change (%s): starting profile autotest", reason)
+	if err := beginAutotest(); err != nil {
+		logLine("network change autotest failed: %v", err)
+		restartActiveForNetworkChange(reason)
+	}
+}
+
 func restartActiveForNetworkChange(reason string) {
 	if autotestRunning() || !isEngineRunning() {
 		// Перезапускаем только реально работающий обход.
@@ -6029,13 +6254,15 @@ func watchNetworkChanges() {
 		if prevSig == sig && sig == "" {
 			continue
 		}
+		// Сеть изменилась — прошлый результат автоподбора больше не актуален.
+		invalidateAutotestCache()
 		if !currentSettings().AutoRestartNetwork {
 			continue
 		}
 		if !isAdmin() {
 			continue
 		}
-		go restartActiveForNetworkChange(reason)
+		go handleNetworkChange(reason)
 	}
 }
 
@@ -6223,6 +6450,7 @@ func main() {
 	stateFile = filepath.Join(cacheDir(), "core_state.json")
 	logFile = filepath.Join(cacheDir(), "core.log")
 	engineLog = filepath.Join(cacheDir(), "engine.log")
+	autotestCacheFile = filepath.Join(cacheDir(), "autotest_cache.json")
 	settingsFile = filepath.Join(engineRoot, "settings.json")
 	dnsBackupFile = filepath.Join(cacheDir(), "dns_backup.json")
 	hostsFile = defaultHostsPath()
@@ -6242,6 +6470,9 @@ func main() {
 	rotateLog()
 	appSettings = loadSettings()
 	migrateAutostartDefaults()
+	// Показываем последний результат автоподбора из кэша, но не запускаем
+	// перебор при каждом старте приложения.
+	loadAutotestCache()
 
 	logLine("core starting, engine root: %s", engineRoot)
 	logLine("admin: %v, engine found: %v", isAdmin(), engineFound())

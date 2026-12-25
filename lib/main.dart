@@ -3,6 +3,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
@@ -19,72 +21,278 @@ import 'l10n.dart';
 // ---------------------------------------------------------------------------
 // Палитра
 // ---------------------------------------------------------------------------
-bool get _lightTheme => appTheme.value == AppTheme.light;
-
 // Семантическая палитра: значения зависят от выбранной темы.
-// Виджеты читают эти геттеры при каждой перерисовке.
-Color get _bg =>
-    _lightTheme ? const Color(0xFFF4F4F6) : const Color(0xFF0D0D0D);
-Color get _card =>
-    _lightTheme ? const Color(0xFFFFFFFF) : const Color(0xFF161616);
-Color get _line =>
-    _lightTheme ? const Color(0xFFDEDEE3) : const Color(0xFF262626);
-Color get _lineHover =>
-    _lightTheme ? const Color(0xFFBDBDC7) : const Color(0xFF3D3D3D);
-Color get _white =>
-    _lightTheme ? const Color(0xFF111111) : const Color(0xFFFFFFFF);
-Color get _muted =>
-    _lightTheme ? const Color(0xFF5F6368) : const Color(0xFF888888);
-Color get _mutedDim =>
-    _lightTheme ? const Color(0xFF8A8F98) : const Color(0xFF5C5C5C);
-Color get _statusGrey =>
-    _lightTheme ? const Color(0xFF6B7280) : const Color(0xFF777777);
-Color get _track =>
-    _lightTheme ? const Color(0xFFE5E5EA) : const Color(0xFF1E1E1E);
-Color get _ghost =>
-    _lightTheme ? const Color(0xFF9CA3AF) : const Color(0xFF666666);
-Color get _hoverBg =>
-    _lightTheme ? const Color(0xFFE8E8ED) : const Color(0xFF1C1C1C);
-Color get _hoverBgStrong =>
-    _lightTheme ? const Color(0xFFE1E1E7) : const Color(0xFF1F1F1F);
-Color get _primaryHover =>
-    _lightTheme ? const Color(0xFF333333) : const Color(0xFFEDEDED);
-Color get _textBody =>
-    _lightTheme ? const Color(0xFF1F2937) : const Color(0xFFEDEDED);
-Color get _textSoft =>
-    _lightTheme ? const Color(0xFF374151) : const Color(0xFFBDBDBD);
-Color get _success =>
-    _lightTheme ? const Color(0xFF15803D) : const Color(0xFF22C55E);
-Color get _successBg =>
-    _lightTheme ? const Color(0x2616A34A) : const Color(0x2622C55E);
-Color get _successSoft =>
-    _lightTheme ? const Color(0xFF166534) : const Color(0xFF9AC7A0);
-Color get _warning =>
-    _lightTheme ? const Color(0xFFB45309) : const Color(0xFFEAB308);
-Color get _warningBg =>
-    _lightTheme ? const Color(0x26D97706) : const Color(0x26EAB308);
-Color get _danger =>
-    _lightTheme ? const Color(0xFFDC2626) : const Color(0xFFEF4444);
-Color get _dangerBg =>
-    _lightTheme ? const Color(0x26DC2626) : const Color(0x26EF4444);
-Color get _dangerSoft =>
-    _lightTheme ? const Color(0xFFB91C1C) : const Color(0xFFFF7A7A);
-Color get _dangerBgSolid =>
-    _lightTheme ? const Color(0xFFFEE2E2) : const Color(0xFF3A2020);
-Color get _info =>
-    _lightTheme ? const Color(0xFF2563EB) : const Color(0xFF60A5FA);
-Color get _iconMuted =>
-    _lightTheme ? const Color(0xFF6B7280) : const Color(0xFF8A8A8A);
-Color get _frameBorder =>
-    _lightTheme ? const Color(0x22000000) : const Color(0x1FFFFFFF);
-Color get _selectionColor =>
-    _lightTheme ? const Color(0x33111111) : const Color(0x33FFFFFF);
-Color get _barrierColor =>
-    _lightTheme ? const Color(0x66000000) : const Color(0xAA000000);
-Color get _barLineBright =>
-    _lightTheme ? const Color(0x2E000000) : const Color(0x2EFFFFFF);
-Color get _barLineDim =>
-    _lightTheme ? const Color(0x0F000000) : const Color(0x0FFFFFFF);
+// Виджеты читают эти геттеры при каждой перерисовке, а _ThemeScope
+// подписывает их на смену темы, чтобы цвета обновлялись сразу и целиком.
+class _AppPalette {
+  const _AppPalette({
+    required this.brightness,
+    required this.bg,
+    required this.card,
+    required this.line,
+    required this.lineHover,
+    required this.white,
+    required this.muted,
+    required this.mutedDim,
+    required this.statusGrey,
+    required this.track,
+    required this.ghost,
+    required this.hoverBg,
+    required this.hoverBgStrong,
+    required this.primaryHover,
+    required this.textBody,
+    required this.textSoft,
+    required this.success,
+    required this.successBg,
+    required this.successSoft,
+    required this.warning,
+    required this.warningBg,
+    required this.danger,
+    required this.dangerBg,
+    required this.dangerSoft,
+    required this.dangerBgSolid,
+    required this.info,
+    required this.iconMuted,
+    required this.frameBorder,
+    required this.selectionColor,
+    required this.barrierColor,
+    required this.barLineBright,
+    required this.barLineDim,
+    required this.barLineEdge,
+    required this.shadow,
+    required this.brandText,
+    required this.inputFill,
+  });
+
+  final Brightness brightness;
+  final Color bg;
+  final Color card;
+  final Color line;
+  final Color lineHover;
+  final Color white;
+  final Color muted;
+  final Color mutedDim;
+  final Color statusGrey;
+  final Color track;
+  final Color ghost;
+  final Color hoverBg;
+  final Color hoverBgStrong;
+  final Color primaryHover;
+  final Color textBody;
+  final Color textSoft;
+  final Color success;
+  final Color successBg;
+  final Color successSoft;
+  final Color warning;
+  final Color warningBg;
+  final Color danger;
+  final Color dangerBg;
+  final Color dangerSoft;
+  final Color dangerBgSolid;
+  final Color info;
+  final Color iconMuted;
+  final Color frameBorder;
+  final Color selectionColor;
+  final Color barrierColor;
+  final Color barLineBright;
+  final Color barLineDim;
+  final Color barLineEdge;
+  final Color shadow;
+  final Color brandText;
+  final Color inputFill;
+
+  static Color _mix(Color a, Color b, double t) => Color.lerp(a, b, t) ?? b;
+
+  /// Плавно переводит все цвета палитры между темами. Используется для
+  /// анимации смены темы в духе Material 3.
+  static _AppPalette lerp(_AppPalette a, _AppPalette b, double t) {
+    if (t <= 0) {
+      return a;
+    }
+    if (t >= 1) {
+      return b;
+    }
+    return _AppPalette(
+      brightness: t < 0.5 ? a.brightness : b.brightness,
+      bg: _mix(a.bg, b.bg, t),
+      card: _mix(a.card, b.card, t),
+      line: _mix(a.line, b.line, t),
+      lineHover: _mix(a.lineHover, b.lineHover, t),
+      white: _mix(a.white, b.white, t),
+      muted: _mix(a.muted, b.muted, t),
+      mutedDim: _mix(a.mutedDim, b.mutedDim, t),
+      statusGrey: _mix(a.statusGrey, b.statusGrey, t),
+      track: _mix(a.track, b.track, t),
+      ghost: _mix(a.ghost, b.ghost, t),
+      hoverBg: _mix(a.hoverBg, b.hoverBg, t),
+      hoverBgStrong: _mix(a.hoverBgStrong, b.hoverBgStrong, t),
+      primaryHover: _mix(a.primaryHover, b.primaryHover, t),
+      textBody: _mix(a.textBody, b.textBody, t),
+      textSoft: _mix(a.textSoft, b.textSoft, t),
+      success: _mix(a.success, b.success, t),
+      successBg: _mix(a.successBg, b.successBg, t),
+      successSoft: _mix(a.successSoft, b.successSoft, t),
+      warning: _mix(a.warning, b.warning, t),
+      warningBg: _mix(a.warningBg, b.warningBg, t),
+      danger: _mix(a.danger, b.danger, t),
+      dangerBg: _mix(a.dangerBg, b.dangerBg, t),
+      dangerSoft: _mix(a.dangerSoft, b.dangerSoft, t),
+      dangerBgSolid: _mix(a.dangerBgSolid, b.dangerBgSolid, t),
+      info: _mix(a.info, b.info, t),
+      iconMuted: _mix(a.iconMuted, b.iconMuted, t),
+      frameBorder: _mix(a.frameBorder, b.frameBorder, t),
+      selectionColor: _mix(a.selectionColor, b.selectionColor, t),
+      barrierColor: _mix(a.barrierColor, b.barrierColor, t),
+      barLineBright: _mix(a.barLineBright, b.barLineBright, t),
+      barLineDim: _mix(a.barLineDim, b.barLineDim, t),
+      barLineEdge: _mix(a.barLineEdge, b.barLineEdge, t),
+      shadow: _mix(a.shadow, b.shadow, t),
+      brandText: _mix(a.brandText, b.brandText, t),
+      inputFill: _mix(a.inputFill, b.inputFill, t),
+    );
+  }
+}
+
+/// Тёмная тема — исходная палитра приложения.
+const _AppPalette _darkPalette = _AppPalette(
+  brightness: Brightness.dark,
+  bg: Color(0xFF0D0D0D),
+  card: Color(0xFF161616),
+  line: Color(0xFF262626),
+  lineHover: Color(0xFF3D3D3D),
+  white: Color(0xFFFFFFFF),
+  muted: Color(0xFF888888),
+  mutedDim: Color(0xFF5C5C5C),
+  statusGrey: Color(0xFF777777),
+  track: Color(0xFF1E1E1E),
+  ghost: Color(0xFF666666),
+  hoverBg: Color(0xFF1C1C1C),
+  hoverBgStrong: Color(0xFF1F1F1F),
+  primaryHover: Color(0xFFEDEDED),
+  textBody: Color(0xFFEDEDED),
+  textSoft: Color(0xFFBDBDBD),
+  success: Color(0xFF22C55E),
+  successBg: Color(0x2622C55E),
+  successSoft: Color(0xFF9AC7A0),
+  warning: Color(0xFFEAB308),
+  warningBg: Color(0x26EAB308),
+  danger: Color(0xFFEF4444),
+  dangerBg: Color(0x26EF4444),
+  dangerSoft: Color(0xFFFF7A7A),
+  dangerBgSolid: Color(0xFF3A2020),
+  info: Color(0xFF60A5FA),
+  iconMuted: Color(0xFF8A8A8A),
+  frameBorder: Color(0x1FFFFFFF),
+  selectionColor: Color(0x33FFFFFF),
+  barrierColor: Color(0xAA000000),
+  barLineBright: Color(0x2EFFFFFF),
+  barLineDim: Color(0x0FFFFFFF),
+  barLineEdge: Color(0x00FFFFFF),
+  shadow: Color(0x66000000),
+  brandText: Color(0xFF666666),
+  inputFill: Color(0xFF0D0D0D),
+);
+
+/// Светлая тема — тёплая «Alabaster» (#FAF9F6) с бумажными карточками
+/// и мягкими тёплыми границами. Все текстовые пары проверены на контраст.
+const _AppPalette _lightPalette = _AppPalette(
+  brightness: Brightness.light,
+  bg: Color(0xFFFAF9F6), // Alabaster
+  card: Color(0xFFFFFFFF),
+  line: Color(0xFFDCD5C9),
+  lineHover: Color(0xFFC4BCAE),
+  white: Color(0xFF1B1A17), // основной текст и акцент
+  muted: Color(0xFF645E54),
+  mutedDim: Color(0xFF746D61),
+  statusGrey: Color(0xFF665F55),
+  track: Color(0xFFEAE5DC),
+  ghost: Color(0xFF756E62),
+  hoverBg: Color(0xFFF1EDE5),
+  hoverBgStrong: Color(0xFFE8E2D7),
+  primaryHover: Color(0xFF32302B),
+  textBody: Color(0xFF2C2924),
+  textSoft: Color(0xFF4B463E),
+  success: Color(0xFF15803D),
+  successBg: Color(0x2616A34A),
+  successSoft: Color(0xFF166534),
+  warning: Color(0xFFB45309),
+  warningBg: Color(0x26D97706),
+  danger: Color(0xFFDC2626),
+  dangerBg: Color(0x26DC2626),
+  dangerSoft: Color(0xFFB91C1C),
+  dangerBgSolid: Color(0xFFF9E3DE),
+  info: Color(0xFF2563EB),
+  iconMuted: Color(0xFF665F55),
+  frameBorder: Color(0x241B1A17),
+  selectionColor: Color(0x331B1A17),
+  barrierColor: Color(0x801B1A17),
+  barLineBright: Color(0x381B1A17),
+  barLineDim: Color(0x141B1A17),
+  barLineEdge: Color(0x001B1A17),
+  shadow: Color(0x24251F14),
+  brandText: Color(0xFF6F685C),
+  inputFill: Color(0xFFFFFFFF),
+);
+
+_AppPalette _activePalette = _darkPalette;
+
+_AppPalette get _palette => _activePalette;
+
+Color get _bg => _palette.bg;
+Color get _card => _palette.card;
+Color get _line => _palette.line;
+Color get _lineHover => _palette.lineHover;
+Color get _white => _palette.white;
+Color get _muted => _palette.muted;
+Color get _mutedDim => _palette.mutedDim;
+Color get _statusGrey => _palette.statusGrey;
+Color get _track => _palette.track;
+Color get _ghost => _palette.ghost;
+Color get _hoverBg => _palette.hoverBg;
+Color get _hoverBgStrong => _palette.hoverBgStrong;
+Color get _primaryHover => _palette.primaryHover;
+Color get _textBody => _palette.textBody;
+Color get _textSoft => _palette.textSoft;
+Color get _success => _palette.success;
+Color get _successBg => _palette.successBg;
+Color get _successSoft => _palette.successSoft;
+Color get _warning => _palette.warning;
+Color get _warningBg => _palette.warningBg;
+Color get _danger => _palette.danger;
+Color get _dangerBg => _palette.dangerBg;
+Color get _dangerSoft => _palette.dangerSoft;
+Color get _dangerBgSolid => _palette.dangerBgSolid;
+Color get _info => _palette.info;
+Color get _iconMuted => _palette.iconMuted;
+Color get _frameBorder => _palette.frameBorder;
+Color get _barrierColor => _palette.barrierColor;
+Color get _barLineBright => _palette.barLineBright;
+Color get _barLineDim => _palette.barLineDim;
+Color get _barLineEdge => _palette.barLineEdge;
+Color get _shadow => _palette.shadow;
+Color get _brandText => _palette.brandText;
+
+/// Сообщает виджетам о смене темы. Виджеты вызывают [_ThemeScope.of]
+/// в build(), чтобы перерисоваться с новой палитрой без потери состояния.
+class _ThemeScope extends InheritedWidget {
+  const _ThemeScope({
+    required this.theme,
+    required this.palette,
+    required super.child,
+  });
+
+  final AppTheme theme;
+  final _AppPalette palette;
+
+  static AppTheme of(BuildContext context) {
+    final scope = context.dependOnInheritedWidgetOfExactType<_ThemeScope>();
+    return scope?.theme ?? appTheme.value;
+  }
+
+  @override
+  bool updateShouldNotify(_ThemeScope oldWidget) =>
+      oldWidget.theme != theme || !identical(oldWidget.palette, palette);
+}
 
 const String _githubMark =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
@@ -93,7 +301,7 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
-const String _appVersion = '1.7.0';
+const String _appVersion = '1.8.0';
 const String _appRepo = 'hlepnik/obhodfot';
 const String _licenseUrl =
     'https://github.com/hlepnik/obhodfot/blob/main/LICENSE';
@@ -289,28 +497,140 @@ Future<void> main() async {
 // ---------------------------------------------------------------------------
 // Приложение
 // ---------------------------------------------------------------------------
-class ObhodApp extends StatelessWidget {
+class ObhodApp extends StatefulWidget {
   const ObhodApp({super.key});
 
   @override
+  State<ObhodApp> createState() => _ObhodAppState();
+}
+
+class _ObhodAppState extends State<ObhodApp>
+    with SingleTickerProviderStateMixin {
+  /// Длительность и кривая смены темы в духе Material 3 (emphasized motion).
+  static const Duration _themeTransitionDuration = Duration(milliseconds: 520);
+  static const Curve _themeTransitionCurve = Curves.easeInOutCubicEmphasized;
+
+  late final AnimationController _themeController;
+  late AppTheme _theme;
+  late _AppPalette _fromPalette;
+  late _AppPalette _toPalette;
+
+  static _AppPalette _paletteFor(AppTheme theme) =>
+      theme == AppTheme.light ? _lightPalette : _darkPalette;
+
+  @override
+  void initState() {
+    super.initState();
+    _theme = appTheme.value;
+    _fromPalette = _paletteFor(_theme);
+    _toPalette = _fromPalette;
+    _activePalette = _toPalette;
+    _themeController = AnimationController(
+      vsync: this,
+      duration: _themeTransitionDuration,
+      value: 1,
+    );
+    appTheme.addListener(_onThemeChanged);
+  }
+
+  @override
+  void dispose() {
+    appTheme.removeListener(_onThemeChanged);
+    _themeController.dispose();
+    super.dispose();
+  }
+
+  _AppPalette _resolvePalette() {
+    final t = _themeController.value;
+    if (t <= 0) {
+      return _fromPalette;
+    }
+    if (t >= 1) {
+      return _toPalette;
+    }
+    return _AppPalette.lerp(
+      _fromPalette,
+      _toPalette,
+      _themeTransitionCurve.transform(t),
+    );
+  }
+
+  void _onThemeChanged() {
+    final next = appTheme.value;
+    if (next == _theme) {
+      return;
+    }
+    // Если тему переключили посреди анимации — продолжаем с текущих цветов,
+    // чтобы не было резкого скачка.
+    final current = _resolvePalette();
+    setState(() {
+      _fromPalette = current;
+      _toPalette = _paletteFor(next);
+      _theme = next;
+    });
+    _themeController.forward(from: 0);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<AppTheme>(
-      valueListenable: appTheme,
-      builder: (context, theme, child) {
+    _ThemeScope.of(context);
+    return AnimatedBuilder(
+      animation: _themeController,
+      builder: (context, _) {
+        final palette = _resolvePalette();
+        _activePalette = palette;
+        final progress = _themeController.value;
+        final transitioning = progress > 0 && progress < 1;
+        // Мягкое размытие фона на пике смены темы: плавно нарастает и
+        // растворяется к завершению перехода, не оставляя резких скачков.
+        final blurSigma = transitioning
+            ? 7.0 * math.sin(math.pi * progress)
+            : 0.0;
         return ValueListenableBuilder<AppLanguage>(
           valueListenable: appLanguage,
           builder: (context, language, child) {
-            final light = theme == AppTheme.light;
+            final light = _theme == AppTheme.light;
             return MaterialApp(
               title: 'obhodfot',
               debugShowCheckedModeBanner: false,
               themeMode: light ? ThemeMode.light : ThemeMode.dark,
-              theme: _buildTheme(light),
+              theme: _buildTheme(palette),
+              // Палитра и ThemeData обновляются каждый кадр анимации
+              // синхронно, поэтому встроенная анимация Material не нужна.
+              themeAnimationDuration: Duration.zero,
               scrollBehavior: const SpringScrollBehavior(),
-              builder: (context, child) => MediaQuery.withClampedTextScaling(
-                minScaleFactor: 1,
-                maxScaleFactor: 1,
-                child: _WindowFrame(child: child ?? const SizedBox.shrink()),
+              builder: (context, child) => _ThemeScope(
+                theme: _theme,
+                palette: palette,
+                child: Directionality(
+                  textDirection: language.isRtl
+                      ? TextDirection.rtl
+                      : TextDirection.ltr,
+                  child: MediaQuery.withClampedTextScaling(
+                    minScaleFactor: 1,
+                    maxScaleFactor: 1,
+                    child: _WindowFrame(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          child ?? const SizedBox.shrink(),
+                          if (blurSigma > 0.01)
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                child: BackdropFilter(
+                                  filter: ImageFilter.blur(
+                                    sigmaX: blurSigma,
+                                    sigmaY: blurSigma,
+                                  ),
+                                  child: const SizedBox.expand(),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
               home: const _HomeScreen(),
             );
@@ -321,35 +641,45 @@ class ObhodApp extends StatelessWidget {
   }
 }
 
-ThemeData _buildTheme(bool light) {
-  final foreground = light ? Colors.black : Colors.white;
-  final background = light ? Colors.white : Colors.black;
+ThemeData _buildTheme(_AppPalette palette) {
+  final light = palette.brightness == Brightness.light;
   final scheme = ColorScheme(
-    brightness: light ? Brightness.light : Brightness.dark,
-    primary: _white,
-    onPrimary: background,
-    secondary: _white,
-    onSecondary: background,
-    error: _danger,
-    onError: foreground,
-    surface: _bg,
-    onSurface: _white,
+    brightness: palette.brightness,
+    primary: palette.white,
+    onPrimary: palette.bg,
+    secondary: palette.white,
+    onSecondary: palette.bg,
+    error: palette.danger,
+    onError: light ? Colors.white : palette.bg,
+    surface: palette.bg,
+    onSurface: palette.white,
+    onSurfaceVariant: palette.muted,
+    outline: palette.line,
+    outlineVariant: palette.line,
+    surfaceContainerLowest: palette.card,
+    surfaceContainerLow: palette.bg,
+    surfaceContainer: palette.bg,
+    surfaceContainerHigh: palette.card,
+    surfaceContainerHighest: palette.card,
   );
 
   return ThemeData(
     useMaterial3: true,
-    brightness: light ? Brightness.light : Brightness.dark,
+    brightness: palette.brightness,
     colorScheme: scheme,
     fontFamily: _fontFamily,
-    scaffoldBackgroundColor: _bg,
-    canvasColor: _bg,
+    scaffoldBackgroundColor: palette.bg,
+    canvasColor: palette.bg,
+    cardColor: palette.card,
+    primaryColor: palette.white,
+    iconTheme: IconThemeData(color: palette.white),
     splashFactory: NoSplash.splashFactory,
     splashColor: Colors.transparent,
     highlightColor: Colors.transparent,
     hoverColor: Colors.transparent,
     focusColor: Colors.transparent,
-    dividerColor: _line,
-    disabledColor: _mutedDim,
+    dividerColor: palette.line,
+    disabledColor: palette.mutedDim,
     pageTransitionsTheme: const PageTransitionsTheme(
       builders: {
         TargetPlatform.windows: _InstantPageTransitionsBuilder(),
@@ -358,41 +688,42 @@ ThemeData _buildTheme(bool light) {
       },
     ),
     textSelectionTheme: TextSelectionThemeData(
-      cursorColor: _white,
-      selectionColor: _selectionColor,
-      selectionHandleColor: _white,
+      cursorColor: palette.white,
+      selectionColor: palette.selectionColor,
+      selectionHandleColor: palette.white,
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: _bg,
-      hintStyle: TextStyle(color: _muted, fontSize: 12.5),
+      fillColor: palette.inputFill,
+      hintStyle: TextStyle(color: palette.muted, fontSize: 12.5),
       contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      border: _outline(_line),
-      enabledBorder: _outline(_line),
-      focusedBorder: _outline(_white),
-      disabledBorder: _outline(_line),
+      border: _outline(palette.line),
+      enabledBorder: _outline(palette.line),
+      focusedBorder: _outline(palette.white),
+      disabledBorder: _outline(palette.line),
     ),
     dialogTheme: DialogThemeData(
-      backgroundColor: _bg,
+      backgroundColor: palette.bg,
       surfaceTintColor: Colors.transparent,
       elevation: 0,
     ),
     tooltipTheme: TooltipThemeData(
       decoration: BoxDecoration(
-        color: _hoverBgStrong,
+        color: palette.hoverBgStrong,
         borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: palette.lineHover),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       margin: const EdgeInsets.only(top: 12),
       textStyle: TextStyle(
-        color: _white,
+        color: palette.white,
         fontSize: 12,
         fontFamily: _fontFamily,
         fontWeight: FontWeight.w500,
       ),
     ),
     textTheme: TextTheme(
-      bodyMedium: TextStyle(color: _textBody, fontSize: 13.5),
+      bodyMedium: TextStyle(color: palette.textBody, fontSize: 13.5),
     ),
   );
 }
@@ -439,6 +770,7 @@ class SpringScrollBehavior extends MaterialScrollBehavior {
     Widget child,
     ScrollableDetails details,
   ) {
+    _ThemeScope.of(context);
     final controller = details.controller;
     if (controller == null) {
       return child;
@@ -615,6 +947,7 @@ class _SpringScrollViewState extends State<SpringScrollView> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SingleChildScrollView(
       controller: _controller,
       padding: widget.padding,
@@ -1044,6 +1377,7 @@ class _HomeScreenState extends State<_HomeScreen>
   String _dnsCustomDoH = '';
   bool _autoRestartNetwork = true;
   bool _telegramFix = true;
+  bool _autoApplyAutotest = false;
   bool _settingsLoaded = false;
   bool _autoBypassStarted = false;
   String? _lastProfile;
@@ -1072,6 +1406,7 @@ class _HomeScreenState extends State<_HomeScreen>
   String? _autoTestBest;
   int? _autoTestBestLatency;
   bool _autoTestApplied = false;
+  bool _autoTestCached = false;
   String? _autoTestMessage;
   String? _autoTestError;
   Timer? _autoTestTimer;
@@ -1119,6 +1454,8 @@ class _HomeScreenState extends State<_HomeScreen>
   DateTime? _lastRecoveryAt;
   Timer? _statusTimer;
   Timer? _pingTimer;
+  Timer? _availabilityTimer;
+  Timer? _availabilityWarmupTimer;
   int _statusFailures = 0;
 
   // Реальная доступность ключевых сервисов и события движка/трея.
@@ -1127,11 +1464,16 @@ class _HomeScreenState extends State<_HomeScreen>
     'discord',
     'telegram',
   ];
+  static const Duration _availabilityCheckInterval = Duration(seconds: 60);
+  static const Duration _availabilityWarmup = Duration(seconds: 6);
+  static const Duration _availabilityRetryDelay = Duration(seconds: 1);
+  static const int _availabilityAttempts = 3;
   Map<String, _ServiceCheckResult> _availability =
       <String, _ServiceCheckResult>{};
   bool _availabilityBusy = false;
   DateTime? _availabilityAt;
-  final Map<String, String> _notifiedAvailability = <String, String>{};
+  final Map<String, int> _availabilityBrokenStreak = <String, int>{};
+  final Set<String> _availabilityNotifiedBroken = <String>{};
   int _availabilityGeneration = 0;
   int _watchdogRestarts = 0;
   bool _watchdogSeen = false;
@@ -1168,9 +1510,11 @@ class _HomeScreenState extends State<_HomeScreen>
     _pingTimer = Timer.periodic(const Duration(seconds: 25), (_) {
       if (!_booting && !_diagVisible) {
         unawaited(_refreshPing(silent: true));
-        if (_active && !_busy && !_isAutoTesting) {
-          unawaited(_refreshAvailability());
-        }
+      }
+    });
+    _availabilityTimer = Timer.periodic(_availabilityCheckInterval, (_) {
+      if (!_booting && !_diagVisible && _active && !_busy && !_isAutoTesting) {
+        unawaited(_refreshAvailability());
       }
     });
   }
@@ -1179,6 +1523,8 @@ class _HomeScreenState extends State<_HomeScreen>
   void dispose() {
     _statusTimer?.cancel();
     _pingTimer?.cancel();
+    _availabilityTimer?.cancel();
+    _availabilityWarmupTimer?.cancel();
     _autoTestTimer?.cancel();
     appLanguage.removeListener(_onLanguageChanged);
     if (_singleInstanceShow == _showFromTray) {
@@ -1227,10 +1573,12 @@ class _HomeScreenState extends State<_HomeScreen>
       return t(netRu, netEn);
     }
     final ping = _ping;
-    final pingRu = 'Сеть доступна • Пинг: $ping мс';
-    final pingEn = 'Network available • Ping: $ping ms';
+    final pingRu = 'Сеть доступна • Задержка: $ping мс';
+    final pingEn = 'Network available • Latency: $ping ms';
     if (ping != null &&
-        (value == 'Сеть доступна • Пинг: $ping мс' ||
+        (value == 'Сеть доступна • Задержка: $ping мс' ||
+            value == 'Network available • Latency: $ping ms' ||
+            value == 'Сеть доступна • Пинг: $ping мс' ||
             value == 'Network available • Ping: $ping ms')) {
       return t(pingRu, pingEn);
     }
@@ -1240,6 +1588,44 @@ class _HomeScreenState extends State<_HomeScreen>
       return t(offRu, offEn);
     }
     return value;
+  }
+
+  String? _localizeAutotestMessage(String? message) {
+    if (message == null) {
+      return null;
+    }
+    final text = message.trim();
+    if (text.isEmpty) {
+      return message;
+    }
+    final test = RegExp(r'^Тест: (.+) \((\d+)/(\d+)\)$').firstMatch(text);
+    if (test != null) {
+      final name = test.group(1);
+      final step = test.group(2);
+      final total = test.group(3);
+      return t('Тест: $name ($step/$total)', 'Testing: $name ($step/$total)');
+    }
+    final skip = RegExp(r'^Пропуск: (.+)$').firstMatch(text);
+    if (skip != null) {
+      final name = skip.group(1);
+      return t('Пропуск: $name', 'Skipping: $name');
+    }
+    if (text == 'Автоподбор запущен') {
+      return t('Автоподбор запущен', 'Auto-selection started');
+    }
+    if (text == 'Остановка автоподбора...') {
+      return t('Остановка автоподбора...', 'Stopping auto-selection...');
+    }
+    if (text == 'Автоподбор отменён') {
+      return t('Автоподбор отменён', 'Auto-selection cancelled');
+    }
+    if (text == 'Все профили пропущены') {
+      return t('Все профили пропущены', 'All profiles skipped');
+    }
+    if (text == 'Автоподбор профилей...') {
+      return t('Автоподбор профилей...', 'Auto-selecting profiles...');
+    }
+    return message;
   }
 
   String? _relocalizeKnownError(String? value) {
@@ -1303,6 +1689,7 @@ class _HomeScreenState extends State<_HomeScreen>
     try {
       await showDialog<void>(
         context: context,
+        barrierColor: _barrierColor,
         barrierDismissible: false,
         builder: (_) => PopScope(
           canPop: false,
@@ -1392,10 +1779,10 @@ class _HomeScreenState extends State<_HomeScreen>
         );
       }
     }
-    return t(
-      '${_active ? 'Включено' : 'Отключено'} • $activeProfile',
-      '${_active ? 'Enabled' : 'Disabled'} • $activeProfile',
-    );
+    final stateLabel = _active
+        ? t('Включено', 'Enabled')
+        : t('Отключено', 'Disabled');
+    return '$stateLabel • $activeProfile';
   }
 
   String? get _availabilityOverall {
@@ -1464,6 +1851,11 @@ class _HomeScreenState extends State<_HomeScreen>
   String get _availabilityCompact =>
       'YT ${_availabilityMark('youtube')}  DC ${_availabilityMark('discord')}  TG ${_availabilityMark('telegram')}';
 
+  String _availabilityLatencySuffix(String slug) {
+    final latency = _availability[slug]?.latencyMs;
+    return latency == null ? '' : ' $latency ${t('мс', 'ms')}';
+  }
+
   String get _serviceTrayLabel {
     if (!_active) {
       return t('Сервисы: обход выключен', 'Services: bypass is off');
@@ -1528,10 +1920,18 @@ class _HomeScreenState extends State<_HomeScreen>
     final newlyBroken = <String>[];
     for (final slug in _watchedServiceSlugs) {
       final status = results[slug]?.status ?? 'broken';
-      final previous = _notifiedAvailability[slug];
-      _notifiedAvailability[slug] = status;
-      if (status == 'broken' && previous != 'broken') {
-        newlyBroken.add(_serviceName(slug));
+      if (status == 'broken') {
+        final streak = (_availabilityBrokenStreak[slug] ?? 0) + 1;
+        _availabilityBrokenStreak[slug] = streak;
+        // Уведомляем только после двух неудачных проверок подряд, чтобы
+        // одиночный таймаут не пугал пользователя.
+        if (streak >= 2 && !_availabilityNotifiedBroken.contains(slug)) {
+          _availabilityNotifiedBroken.add(slug);
+          newlyBroken.add(_serviceName(slug));
+        }
+      } else {
+        _availabilityBrokenStreak[slug] = 0;
+        _availabilityNotifiedBroken.remove(slug);
       }
     }
     if (newlyBroken.isEmpty) {
@@ -1549,11 +1949,14 @@ class _HomeScreenState extends State<_HomeScreen>
   }
 
   void _resetAvailability() {
+    _availabilityWarmupTimer?.cancel();
+    _availabilityWarmupTimer = null;
     _availabilityGeneration++;
     _availability = <String, _ServiceCheckResult>{};
     _availabilityAt = null;
     _availabilityBusy = false;
-    _notifiedAvailability.clear();
+    _availabilityBrokenStreak.clear();
+    _availabilityNotifiedBroken.clear();
   }
 
   String _availabilityText(String slug) {
@@ -1561,7 +1964,7 @@ class _HomeScreenState extends State<_HomeScreen>
       case 'working':
         return t('доступен', 'available');
       case 'partial':
-        return t('частично', 'partial');
+        return t('ограниченно', 'limited');
       case 'broken':
         return t('недоступен', 'unavailable');
       default:
@@ -1575,10 +1978,14 @@ class _HomeScreenState extends State<_HomeScreen>
     if (_availabilityBusy || !mounted) {
       return;
     }
+    if (force) {
+      _availabilityWarmupTimer?.cancel();
+      _availabilityWarmupTimer = null;
+    }
     final now = DateTime.now();
     if (!force &&
         _availabilityAt != null &&
-        now.difference(_availabilityAt!) < const Duration(seconds: 30)) {
+        now.difference(_availabilityAt!) < _availabilityCheckInterval) {
       return;
     }
     final generation = _availabilityGeneration;
@@ -1592,16 +1999,35 @@ class _HomeScreenState extends State<_HomeScreen>
         for (final entry in _serviceCatalog)
           if (_watchedServiceSlugs.contains(entry.slug)) entry,
       ];
-      final results = await _ServiceChecker.checkAll(entries);
-      if (!mounted || generation != _availabilityGeneration) {
+      Map<String, _ServiceCheckResult>? lastResults;
+      for (var attempt = 0; attempt < _availabilityAttempts; attempt++) {
+        final results = await _ServiceChecker.checkAll(entries);
+        if (!mounted || generation != _availabilityGeneration) {
+          return;
+        }
+        lastResults = results;
+        final allWorking = _watchedServiceSlugs.every(
+          (slug) => results[slug]?.status == 'working',
+        );
+        if (allWorking || attempt == _availabilityAttempts - 1) {
+          break;
+        }
+        await Future<void>.delayed(_availabilityRetryDelay);
+        if (!mounted || generation != _availabilityGeneration) {
+          return;
+        }
+      }
+      if (lastResults == null ||
+          !mounted ||
+          generation != _availabilityGeneration) {
         return;
       }
       setState(() {
-        _availability = results;
+        _availability = lastResults!;
         _availabilityAt = DateTime.now();
       });
       if (_active) {
-        _notifyAvailabilityChanges(results);
+        _notifyAvailabilityChanges(lastResults);
       }
     } catch (_) {
       // Проверка недоступности не должна ломать интерфейс.
@@ -1617,14 +2043,16 @@ class _HomeScreenState extends State<_HomeScreen>
   }
 
   void _scheduleAvailabilityCheck({bool force = true}) {
-    unawaited(
-      Future<void>.delayed(const Duration(milliseconds: 1000), () {
-        if (!mounted || !_active || _exiting) {
-          return;
-        }
-        unawaited(_refreshAvailability(force: force));
-      }),
-    );
+    _availabilityWarmupTimer?.cancel();
+    // Даём winws2 время применить правила и прогреться, прежде чем судить
+    // о недоступности сервисов.
+    _availabilityWarmupTimer = Timer(_availabilityWarmup, () {
+      _availabilityWarmupTimer = null;
+      if (!mounted || !_active || _exiting) {
+        return;
+      }
+      unawaited(_refreshAvailability(force: force));
+    });
   }
 
   String _friendlyError(String error) {
@@ -1637,6 +2065,17 @@ class _HomeScreenState extends State<_HomeScreen>
         'Запустите core.exe от имени администратора',
         'Run core.exe as administrator',
       );
+    }
+    if (lower.contains('ни один профиль не открыл')) {
+      return t(
+        'Ни один профиль не открыл все проверяемые сервисы '
+            '(YouTube, Discord, Telegram)',
+        'No profile opened all checked services '
+            '(YouTube, Discord, Telegram)',
+      );
+    }
+    if (lower.contains('все профили пропущены')) {
+      return t('Все профили пропущены', 'All profiles skipped');
     }
     return error;
   }
@@ -1719,6 +2158,7 @@ class _HomeScreenState extends State<_HomeScreen>
     await _reloadProfiles();
     await _refreshStatusQuiet();
     await _loadSettings();
+    await _loadAutotestCache();
   }
 
   Future<bool> _ensureBackend({
@@ -2127,6 +2567,29 @@ class _HomeScreenState extends State<_HomeScreen>
       if (!_settingsLoaded) {
         unawaited(_loadSettings());
       }
+      // Ядро сбросило кэш (например, после смены сети) — убираем устаревший
+      // результат из окна, не запуская новый перебор.
+      if (_autoTestCached &&
+          status['autotest_cached'] != true &&
+          status['autotest'] != true) {
+        setState(() {
+          _autoTestCached = false;
+          _autoTestResults = {};
+          _autoTestBest = null;
+          _autoTestBestLatency = null;
+          _autoTestApplied = false;
+          _autoTestMessage = null;
+          _autoTestError = null;
+          _autoTestDone = 0;
+          _autoTestTotal = 0;
+        });
+        _profilesDialogSetState?.call(() {});
+      }
+      if (status['autotest'] == true &&
+          !_isAutoTesting &&
+          _autoTestTimer == null) {
+        unawaited(_attachToBackendAutotest());
+      }
     } finally {
       _polling = false;
     }
@@ -2225,6 +2688,8 @@ class _HomeScreenState extends State<_HomeScreen>
     _autoRestartNetwork = raw['auto_restart_network'] != false;
     // Исправление Telegram (hosts + MTProto) включено по умолчанию.
     _telegramFix = raw['telegram_fix'] != false;
+    // Автоприменение лучшего профиля по умолчанию выключено: только предлагаем.
+    _autoApplyAutotest = raw['auto_apply_autotest'] == true;
     final last = raw['last_profile'];
     _lastProfile = last is String && last.trim().isNotEmpty
         ? last.trim()
@@ -2302,6 +2767,7 @@ class _HomeScreenState extends State<_HomeScreen>
       'dns_custom_doh': _dnsCustomDoH,
       'auto_restart_network': _autoRestartNetwork,
       'telegram_fix': _telegramFix,
+      'auto_apply_autotest': _autoApplyAutotest,
       'last_profile': _lastProfile ?? '',
       'app_path': Platform.resolvedExecutable,
     });
@@ -2423,6 +2889,7 @@ class _HomeScreenState extends State<_HomeScreen>
         'dns': _dnsProtection,
         'network': _autoRestartNetwork,
         'telegram': _telegramFix,
+        'autoapply': _autoApplyAutotest,
       }[key];
 
       setState(() => _setSettingValue(key, value));
@@ -2467,13 +2934,17 @@ class _HomeScreenState extends State<_HomeScreen>
           'Исправление Telegram (hosts + MTProto)',
           'Telegram fix (hosts + MTProto)',
         ),
+        'autoapply': t(
+          'Автоматически применять лучший профиль',
+          'Automatically apply the best profile',
+        ),
       };
       final label = labels[key] ?? t('Настройка', 'Setting');
+      final stateLabel = value
+          ? t('включено', 'enabled')
+          : t('выключено', 'disabled');
       final ok = await _pushSettings(
-        okNote: t(
-          '$label: ${value ? 'включено' : 'выключено'}',
-          '$label: ${value ? 'enabled' : 'disabled'}',
-        ),
+        okNote: '$label: $stateLabel',
       );
       if (!ok) {
         revert();
@@ -2498,6 +2969,8 @@ class _HomeScreenState extends State<_HomeScreen>
       _autoRestartNetwork = value;
     } else if (key == 'telegram') {
       _telegramFix = value;
+    } else if (key == 'autoapply') {
+      _autoApplyAutotest = value;
     }
   }
 
@@ -2591,7 +3064,7 @@ class _HomeScreenState extends State<_HomeScreen>
           tray.MenuItem(
             key: 'service:$slug',
             label:
-                '${_serviceName(slug)}: ${_availabilityMark(slug)} ${_availabilityText(slug)}',
+                '${_serviceName(slug)}: ${_availabilityMark(slug)} ${_availabilityText(slug)}${_availabilityLatencySuffix(slug)}',
             disabled: true,
           ),
         tray.MenuItem.separator(),
@@ -2981,6 +3454,7 @@ class _HomeScreenState extends State<_HomeScreen>
         _autoTestBest = null;
         _autoTestBestLatency = null;
         _autoTestApplied = false;
+        _autoTestCached = false;
         _autoTestMessage = t(
           'Запуск автоподбора...',
           'Starting auto-selection...',
@@ -3021,6 +3495,108 @@ class _HomeScreenState extends State<_HomeScreen>
     unawaited(_pollAutotest());
   }
 
+  Map<String, Map<String, dynamic>> _parseAutotestResults(dynamic raw) {
+    final results = <String, Map<String, dynamic>>{};
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) {
+          final name = item['profile'];
+          if (name is String && name.isNotEmpty) {
+            results[name] = Map<String, dynamic>.from(item);
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  // Показывает последний сохранённый результат автоподбора без повторного
+  // перебора профилей. Если ядро уже запустило автоподбор (например, после
+  // смены сети), подключаемся к его прогрессу.
+  Future<void> _loadAutotestCache() async {
+    if (!mounted || _isAutoTesting) {
+      return;
+    }
+    final response = await _api.autotestStatus();
+    if (!mounted || response == null || response['_status'] != 200) {
+      return;
+    }
+    final running = response['running'] == true;
+    final results = _parseAutotestResults(response['results']);
+    final bestRaw = response['best'];
+    final best = bestRaw is String && bestRaw.trim().isNotEmpty
+        ? bestRaw
+        : null;
+    final messageRaw = response['message'];
+    final message = messageRaw is String && messageRaw.trim().isNotEmpty
+        ? messageRaw
+        : null;
+    final errorRaw = response['error'];
+    final error = errorRaw is String && errorRaw.trim().isNotEmpty
+        ? errorRaw
+        : null;
+    if (running) {
+      setState(() {
+        _isAutoTesting = true;
+        _autoTestCurrent = null;
+        _autoTestResults = results;
+        _autoTestDone = results.length;
+        _autoTestTotal = (response['total_profiles'] as num?)?.toInt() ?? 0;
+        _autoTestBest = best;
+        _autoTestBestLatency = (response['best_latency'] as num?)?.toInt();
+        _autoTestApplied = response['applied'] == true;
+        _autoTestCached = false;
+        _autoTestMessage =
+            _localizeAutotestMessage(message) ??
+            t('Автоподбор профилей...', 'Auto-selecting profiles...');
+        _autoTestError = error;
+      });
+      _profilesDialogSetState?.call(() {});
+      _startAutotestPolling();
+      return;
+    }
+    if (results.isEmpty && best == null && message == null && error == null) {
+      return;
+    }
+    setState(() {
+      _autoTestResults = results;
+      _autoTestDone = results.length;
+      _autoTestTotal = (response['total_profiles'] as num?)?.toInt() ?? 0;
+      _autoTestCurrent = null;
+      _autoTestBest = best;
+      _autoTestBestLatency = (response['best_latency'] as num?)?.toInt();
+      _autoTestApplied = response['applied'] == true;
+      _autoTestCached = response['cached'] == true;
+      _autoTestMessage = _localizeAutotestMessage(message);
+      _autoTestError = error;
+    });
+    _profilesDialogSetState?.call(() {});
+  }
+
+  Future<void> _attachToBackendAutotest() async {
+    if (!mounted || _isAutoTesting || _autoTestTimer != null) {
+      return;
+    }
+    setState(() {
+      _isAutoTesting = true;
+      _autoTestCurrent = null;
+      _autoTestDone = 0;
+      _autoTestTotal = 0;
+      _autoTestResults = {};
+      _autoTestBest = null;
+      _autoTestBestLatency = null;
+      _autoTestApplied = false;
+      _autoTestCached = false;
+      _autoTestMessage = t(
+        'Автоподбор после смены сети...',
+        'Auto-selecting after network change...',
+      );
+      _autoTestError = null;
+    });
+    _profilesDialogSetState?.call(() {});
+    _startAutotestPolling();
+  }
+
   Future<void> _pollAutotest() async {
     final response = await _api.autotestStatus();
     if (!mounted) {
@@ -3045,18 +3621,7 @@ class _HomeScreenState extends State<_HomeScreen>
     }
     _autoTestMisses = 0;
     final running = response['running'] == true;
-    final resultsRaw = response['results'];
-    final results = <String, Map<String, dynamic>>{};
-    if (resultsRaw is List) {
-      for (final item in resultsRaw) {
-        if (item is Map) {
-          final name = item['profile'];
-          if (name is String && name.isNotEmpty) {
-            results[name] = Map<String, dynamic>.from(item);
-          }
-        }
-      }
-    }
+    final results = _parseAutotestResults(response['results']);
     final current = response['current'];
     final best = response['best'];
     final message = response['message'];
@@ -3073,8 +3638,9 @@ class _HomeScreenState extends State<_HomeScreen>
       _autoTestBest = best is String && best.isNotEmpty ? best : null;
       _autoTestBestLatency = (response['best_latency'] as num?)?.toInt();
       _autoTestApplied = response['applied'] == true;
+      _autoTestCached = response['cached'] == true;
       _autoTestMessage = message is String && message.isNotEmpty
-          ? message
+          ? _localizeAutotestMessage(message)
           : _autoTestMessage;
       _autoTestError = error is String && error.isNotEmpty ? error : null;
       if (running) {
@@ -3108,23 +3674,29 @@ class _HomeScreenState extends State<_HomeScreen>
         setState(() => _selected = index);
       }
     }
-    final note =
-        _autoTestMessage ??
-        (_autoTestBest != null
-            ? t(
-                'Лучший: $_autoTestBest'
-                    '${_autoTestBestLatency != null ? ' ($_autoTestBestLatency мс)' : ''}',
-                'Best: $_autoTestBest${_autoTestBestLatency != null ? ' ($_autoTestBestLatency ms)' : ''}',
-              )
-            : t('Автоподбор завершён', 'Auto-selection complete'));
-    final appliedNote = _autoTestApplied
-        ? t('Автоприменён • $note', 'Auto-applied • $note')
-        : note;
-    setState(() => _operationStatus = appliedNote);
+    final suffix = _autoTestBestLatency != null
+        ? t(
+            ' (худшая задержка $_autoTestBestLatency мс)',
+            ' (worst latency $_autoTestBestLatency ms)',
+          )
+        : '';
+    final note = _autoTestBest != null
+        ? (_autoTestApplied
+              ? t(
+                  'Лучший профиль применён: $_autoTestBest$suffix',
+                  'Best profile applied: $_autoTestBest$suffix',
+                )
+              : t(
+                  'Предлагаем профиль: $_autoTestBest$suffix (не применён)',
+                  'Suggested profile: $_autoTestBest$suffix (not applied)',
+                ))
+        : (_autoTestMessage ??
+              t('Автоподбор завершён', 'Auto-selection complete'));
+    setState(() => _operationStatus = note);
     _profilesDialogSetState?.call(() {});
     unawaited(
       Future<void>.delayed(const Duration(seconds: 4), () {
-        if (mounted && _operationStatus == appliedNote) {
+        if (mounted && _operationStatus == note) {
           setState(() => _operationStatus = null);
         }
       }),
@@ -3519,10 +4091,13 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
               .where((item) => item.trim().isNotEmpty)
               .join(' • ')
         : '';
-    final text = t(
-      'Импортировано профилей: $count${warningText.isNotEmpty ? ' • $warningText' : ''}',
-      'Profiles imported: $count${warningText.isNotEmpty ? ' • $warningText' : ''}',
+    var text = t(
+      'Импортировано профилей: $count',
+      'Profiles imported: $count',
     );
+    if (warningText.isNotEmpty) {
+      text = '$text • $warningText';
+    }
     if (mounted) {
       setState(() => _settingsNote = text);
     }
@@ -3670,7 +4245,7 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
   }
 
   /// Настоящий замер сети по нескольким независимым узлам: TCP-коннект
-  /// к DNS/HTTPS. Один заблокированный порт не должен ломать весь пинг.
+  /// к DNS/HTTPS. Один заблокированный порт не должен ломать весь замер.
   static const List<(String, int)> _pingTargets = <(String, int)>[
     ('1.1.1.1', 53),
     ('1.1.1.1', 443),
@@ -3732,7 +4307,7 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       return;
     }
 
-    // Шаг 2 — реальный тест сети и замер пинга.
+    // Шаг 2 — реальный тест сети и замер задержки.
     setState(() {
       _progress = 0.45;
       _status = t('Проверка сети...', 'Checking network...');
@@ -3748,8 +4323,8 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         _networkOk = true;
         _progress = 1;
         _status = t(
-          'Сеть доступна • Пинг: $ping мс',
-          'Network available • Ping: $ping ms',
+          'Сеть доступна • Задержка: $ping мс',
+          'Network available • Latency: $ping ms',
         );
       });
       await Future<void>.delayed(const Duration(milliseconds: 300));
@@ -4242,13 +4817,17 @@ try {
         'Скачивается обновление ${info.latest}…',
         'Downloading update ${info.latest}…',
       );
-      subtitle = total != null && total > 0
-          ? t(
-              '${_formatMegabytes(_updateReceived)} из ${_formatMegabytes(total)}'
-                  '${percent != null ? ' • ${percent.toStringAsFixed(0)}%' : ''}',
-              '${_formatMegabytes(_updateReceived)} of ${_formatMegabytes(total)}${percent != null ? ' • ${percent.toStringAsFixed(0)}%' : ''}',
-            )
-          : _formatMegabytes(_updateReceived);
+      if (total != null && total > 0) {
+        final baseSubtitle = t(
+          '${_formatMegabytes(_updateReceived)} из ${_formatMegabytes(total)}',
+          '${_formatMegabytes(_updateReceived)} of ${_formatMegabytes(total)}',
+        );
+        subtitle = percent != null
+            ? '$baseSubtitle • ${percent.toStringAsFixed(0)}%'
+            : baseSubtitle;
+      } else {
+        subtitle = _formatMegabytes(_updateReceived);
+      }
       accent = _info;
     } else if (ready) {
       title = t(
@@ -4290,7 +4869,7 @@ try {
         border: Border.all(color: _lineHover),
         boxShadow: [
           BoxShadow(
-            color: Color(0x66000000),
+            color: _shadow,
             blurRadius: 24,
             offset: Offset(0, 8),
           ),
@@ -4525,6 +5104,7 @@ try {
       }
 
       await _reloadProfiles();
+      await _loadAutotestCache();
       if (!mounted) {
         return;
       }
@@ -4545,6 +5125,7 @@ try {
               autoResults: _autoTestResults,
               autoBest: _autoTestBest,
               autoBestLatency: _autoTestBestLatency,
+              autoCached: _autoTestCached,
               autoMessage: _autoTestMessage,
               autoError: _autoTestError,
               onAutotest: _isAutoTesting
@@ -4701,6 +5282,7 @@ try {
               telegramHostsState: _telegramHostsState,
               autoRestartNetwork: _autoRestartNetwork,
               telegramFix: _telegramFix,
+              autoApplyAutotest: _autoApplyAutotest,
               note: _settingsNote,
               onAutoStartChanged: (value) {
                 setDialogState(() {});
@@ -4742,6 +5324,12 @@ try {
                 setDialogState(() {});
                 unawaited(
                   _changeSetting('telegram', value).then((_) => refresh()),
+                );
+              },
+              onAutoApplyAutotestChanged: (value) {
+                setDialogState(() {});
+                unawaited(
+                  _changeSetting('autoapply', value).then((_) => refresh()),
                 );
               },
               onUpdateLists: _updateLists,
@@ -4820,6 +5408,7 @@ try {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Scaffold(
       body: Stack(
         children: [
@@ -4947,6 +5536,9 @@ try {
                                       _availability[_watchedServiceSlugs[i]]
                                           ?.status ??
                                       'broken',
+                                  latencyMs:
+                                      _availability[_watchedServiceSlugs[i]]
+                                          ?.latencyMs,
                                 ),
                               ],
                             ],
@@ -5052,14 +5644,12 @@ Future<T?> _showSpringDialogOn<T>(
           children: [
             FadeTransition(
               opacity: fade,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
+              child: _DialogBarrier(
                 onTap: () {
                   if (animation.status == AnimationStatus.completed) {
                     Navigator.of(dialogContext).maybePop();
                   }
                 },
-                child: ColoredBox(color: _barrierColor),
               ),
             ),
             FadeTransition(
@@ -5078,6 +5668,22 @@ Future<T?> _showSpringDialogOn<T>(
 // ---------------------------------------------------------------------------
 // Окно профилей
 // ---------------------------------------------------------------------------
+class _DialogBarrier extends StatelessWidget {
+  const _DialogBarrier({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    _ThemeScope.of(context);
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: ColoredBox(color: _barrierColor),
+    );
+  }
+}
+
 class _ProfilesDialog extends StatefulWidget {
   const _ProfilesDialog({
     required this.profiles,
@@ -5096,6 +5702,7 @@ class _ProfilesDialog extends StatefulWidget {
     this.autoResults = const {},
     this.autoBest,
     this.autoBestLatency,
+    this.autoCached = false,
     this.autoMessage,
     this.autoError,
     this.onAutotest,
@@ -5120,6 +5727,7 @@ class _ProfilesDialog extends StatefulWidget {
   final Map<String, Map<String, dynamic>> autoResults;
   final String? autoBest;
   final int? autoBestLatency;
+  final bool autoCached;
   final String? autoMessage;
   final String? autoError;
   final VoidCallback? onAutotest;
@@ -5157,6 +5765,12 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
     if (passed == 0) {
       return '✕ 0/$total';
     }
+    if (passed < total) {
+      return t(
+        '⚠ $passed/$total • $latency мс',
+        '⚠ $passed/$total • $latency ms',
+      );
+    }
     return t(
       '✓ $passed/$total • $latency мс',
       '✓ $passed/$total • $latency ms',
@@ -5165,10 +5779,13 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final profiles = widget.profiles;
     final showAutoBox =
         widget.autoTesting ||
         widget.autoResults.isNotEmpty ||
+        widget.autoBest != null ||
+        widget.autoCached ||
         widget.autoError != null;
     final skippedCount = widget.autoResults.values
         .where((result) => result['skipped'] == true)
@@ -5297,14 +5914,22 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                                 'Ошибка: ${widget.autoError}',
                                 'Error: ${widget.autoError}',
                               )
-                            : (widget.autoMessage ??
-                                  (widget.autoBest != null
-                                      ? t(
-                                          'Лучший: ${widget.autoBest}'
-                                              '${widget.autoBestLatency != null ? ' (${widget.autoBestLatency} мс)' : ''}',
-                                          'Best: ${widget.autoBest}${widget.autoBestLatency != null ? ' (${widget.autoBestLatency} ms)' : ''}',
-                                        )
-                                      : t(
+                            : (widget.autoBest != null
+                                  ? () {
+                                      final cached = widget.autoCached
+                                          ? t('Из кэша • ', 'Cached • ')
+                                          : '';
+                                      final worst =
+                                          widget.autoBestLatency != null
+                                          ? t(
+                                              ' • худшая задержка ${widget.autoBestLatency} мс',
+                                              ' • worst latency ${widget.autoBestLatency} ms',
+                                            )
+                                          : '';
+                                      return '$cached${widget.autoBest}$worst';
+                                    }()
+                                  : (widget.autoMessage ??
+                                        t(
                                           'Автоподбор...',
                                           'Auto-selecting...',
                                         ))),
@@ -5319,6 +5944,25 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
+                      if (widget.autoBest != null &&
+                          widget.autoError == null) ...[
+                        const SizedBox(height: 5),
+                        Text(
+                          t(
+                            'Задержка измерена до YouTube, Discord и Telegram. '
+                                'Автоподбор выбирает профиль с лучшим откликом, '
+                                'но не уменьшает задержку провайдера.',
+                            'Latency is measured to YouTube, Discord and Telegram. '
+                                'Auto-selection picks the profile with the best '
+                                'response; it does not reduce ISP latency.',
+                          ),
+                          style: TextStyle(
+                            color: _muted,
+                            fontSize: 10,
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
                       if (widget.autoTesting) ...[
                         const SizedBox(height: 8),
                         ClipRRect(
@@ -5499,6 +6143,7 @@ class _ProfileRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SpringButton(
       onTap: onTap,
       height: 46,
@@ -5549,7 +6194,9 @@ class _ProfileRow extends StatelessWidget {
                 ] else if (isActive || isBest) ...[
                   SizedBox(height: 2),
                   Text(
-                    isBest ? t('ЛУЧШИЙ', 'BEST') : t('АКТИВЕН', 'ACTIVE'),
+                    isBest
+                        ? t('ЛУЧШИЙ ОТКЛИК', 'BEST RESPONSE')
+                        : t('АКТИВЕН', 'ACTIVE'),
                     style: TextStyle(
                       color: isBest ? _white : _muted,
                       fontSize: 9,
@@ -5716,6 +6363,7 @@ class _CodeDialogState extends State<_CodeDialog> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -5896,6 +6544,7 @@ class _SettingsDialog extends StatefulWidget {
     required this.dnsCustomDoH,
     required this.autoRestartNetwork,
     required this.telegramFix,
+    this.autoApplyAutotest = false,
     required this.onAutoStartChanged,
     required this.onRunOnOpenChanged,
     required this.onMinimizeToTrayChanged,
@@ -5903,6 +6552,7 @@ class _SettingsDialog extends StatefulWidget {
     required this.onDnsConfigChanged,
     required this.onAutoRestartNetworkChanged,
     required this.onTelegramFixChanged,
+    this.onAutoApplyAutotestChanged,
     required this.onUpdateLists,
     required this.onOptimize,
     required this.onExportBackup,
@@ -5926,6 +6576,7 @@ class _SettingsDialog extends StatefulWidget {
   final String dnsCustomDoH;
   final bool autoRestartNetwork;
   final bool telegramFix;
+  final bool autoApplyAutotest;
   final Map<String, dynamic>? dnsState;
   final Map<String, dynamic>? autostartState;
   final Map<String, dynamic>? serviceState;
@@ -5943,6 +6594,7 @@ class _SettingsDialog extends StatefulWidget {
   onDnsConfigChanged;
   final ValueChanged<bool> onAutoRestartNetworkChanged;
   final ValueChanged<bool> onTelegramFixChanged;
+  final ValueChanged<bool>? onAutoApplyAutotestChanged;
   final Future<String> Function() onUpdateLists;
   final Future<String> Function() onOptimize;
   final Future<String> Function() onExportBackup;
@@ -6618,6 +7270,7 @@ class _SettingsDialogState extends State<_SettingsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final note = _note;
     final (autostartColor, autostartText) = _autostartStatus();
     final (dnsColor, dnsText) = _dnsStatus();
@@ -6764,6 +7417,15 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   ),
                   value: widget.autoRestartNetwork,
                   onChanged: widget.onAutoRestartNetworkChanged,
+                ),
+                const SizedBox(height: 10),
+                _SettingsToggle(
+                  label: t(
+                    'Автоматически применять профиль с лучшим откликом',
+                    'Automatically apply the best-response profile',
+                  ),
+                  value: widget.autoApplyAutotest,
+                  onChanged: widget.onAutoApplyAutotestChanged ?? (_) {},
                 ),
                 const SizedBox(height: 10),
                 Container(height: 1, color: _line),
@@ -6933,6 +7595,7 @@ Future<void> _openExternalUrl(String url) async {
 Future<void> _showLicenseDialog(BuildContext context) {
   return showDialog<void>(
     context: context,
+    barrierColor: _barrierColor,
     barrierDismissible: true,
     builder: (_) => const _LicenseDialog(),
   );
@@ -6943,6 +7606,7 @@ class _LicenseDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -7061,29 +7725,87 @@ class _LanguageSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      height: 28,
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: _card,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: _line),
+    _ThemeScope.of(context);
+    return PopupMenuButton<AppLanguage>(
+      tooltip: t('Язык интерфейса', 'Interface language'),
+      color: _card,
+      surfaceTintColor: Colors.transparent,
+      elevation: 12,
+      offset: const Offset(0, 34),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: _line),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _LanguageOption(
-            label: 'EN',
-            selected: language == AppLanguage.en,
-            onTap: () => onChanged(AppLanguage.en),
+      padding: EdgeInsets.zero,
+      onSelected: onChanged,
+      itemBuilder: (context) => [
+        for (final option in AppLanguage.values)
+          PopupMenuItem<AppLanguage>(
+            value: option,
+            height: 36,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2.5),
+                  child: SvgPicture.asset(
+                    option.flagAsset,
+                    width: 20,
+                    height: 13.5,
+                  ),
+                ),
+                const SizedBox(width: 9),
+                Text(
+                  option.nativeName,
+                  style: TextStyle(
+                    color: option == language ? _white : _textBody,
+                    fontSize: 12,
+                    fontWeight: option == language
+                        ? FontWeight.w700
+                        : FontWeight.w500,
+                  ),
+                ),
+                if (option == language) ...[
+                  const SizedBox(width: 12),
+                  Icon(Icons.check_rounded, size: 15, color: _white),
+                ],
+              ],
+            ),
           ),
-          const SizedBox(width: 2),
-          _LanguageOption(
-            label: 'RU',
-            selected: language == AppLanguage.ru,
-            onTap: () => onChanged(AppLanguage.ru),
-          ),
-        ],
+      ],
+      child: Container(
+        height: 28,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: _card,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: _line),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2.5),
+              child: SvgPicture.asset(
+                language.flagAsset,
+                width: 20,
+                height: 13.5,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              language.code.toUpperCase(),
+              style: TextStyle(
+                color: _white,
+                fontSize: 10,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.4,
+              ),
+            ),
+            const SizedBox(width: 3),
+            Icon(Icons.keyboard_arrow_down_rounded, size: 15, color: _muted),
+          ],
+        ),
       ),
     );
   }
@@ -7097,6 +7819,7 @@ class _ThemeSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Container(
       height: 28,
       padding: const EdgeInsets.all(3),
@@ -7142,6 +7865,7 @@ class _LanguageOption extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
@@ -7160,7 +7884,7 @@ class _LanguageOption extends StatelessWidget {
           child: Text(
             label,
             style: TextStyle(
-              color: selected ? _bg : _mutedDim,
+              color: selected ? _bg : _muted,
               fontSize: 9.5,
               fontWeight: FontWeight.w800,
               letterSpacing: 0.5,
@@ -7212,7 +7936,7 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
     super.dispose();
   }
 
-  String _l(String ru, String en) => _selected == AppLanguage.ru ? ru : en;
+  String _l(String ru, String en) => translateFor(_selected, ru, en);
 
   Future<void> _accept() async {
     if (_saving || _secondsLeft > 0) {
@@ -7227,8 +7951,13 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final locked = _secondsLeft > 0;
-    return Dialog(
+    return Directionality(
+      textDirection: _selected.isRtl
+          ? TextDirection.rtl
+          : TextDirection.ltr,
+      child: Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
       insetPadding: EdgeInsets.all(24),
@@ -7295,23 +8024,48 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
                   ),
                 ),
                 const SizedBox(height: 6),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
-                    Expanded(
-                      child: _OverviewFilterButton(
-                        label: 'English',
-                        selected: _selected == AppLanguage.en,
-                        onTap: () => setState(() => _selected = AppLanguage.en),
+                    for (final option in AppLanguage.values)
+                      SizedBox(
+                        width: 154,
+                        child: SpringButton(
+                          label: option.nativeName,
+                          iconBuilder: (_) => ClipRRect(
+                            borderRadius: BorderRadius.circular(2.5),
+                            child: SvgPicture.asset(
+                              option.flagAsset,
+                              width: 19,
+                              height: 13,
+                            ),
+                          ),
+                          iconGap: 7,
+                          height: 34,
+                          radius: 11,
+                          hoverRadius: 13,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          background: _selected == option ? _white : _card,
+                          hoverBackground: _selected == option
+                              ? _primaryHover
+                              : _hoverBg,
+                          borderColor: _selected == option ? _white : _line,
+                          hoverBorderColor: _selected == option
+                              ? _white
+                              : _lineHover,
+                          onTap: () => setState(() => _selected = option),
+                          textStyle: TextStyle(
+                            color: _selected == option ? _bg : _white,
+                            fontSize: 11,
+                            fontWeight: _selected == option
+                                ? FontWeight.w800
+                                : FontWeight.w600,
+                            letterSpacing: 0.1,
+                          ),
+                          hoverTextColor: _selected == option ? _bg : _white,
+                        ),
                       ),
-                    ),
-                    SizedBox(width: 10),
-                    Expanded(
-                      child: _OverviewFilterButton(
-                        label: 'Русский',
-                        selected: _selected == AppLanguage.ru,
-                        onTap: () => setState(() => _selected = AppLanguage.ru),
-                      ),
-                    ),
                   ],
                 ),
               ],
@@ -7339,6 +8093,7 @@ class _FirstRunDialogState extends State<_FirstRunDialog> {
           ),
         ),
       ),
+      ),
     );
   }
 }
@@ -7356,6 +8111,7 @@ class _ConfirmDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -7450,6 +8206,7 @@ class _SettingsToggle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SizedBox(
       height: 50,
       child: Row(
@@ -7482,6 +8239,7 @@ class _SpringSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
@@ -7588,6 +8346,7 @@ class ServiceBrandIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     if (!_bundled.contains(slug)) {
       return _fallback();
     }
@@ -7614,6 +8373,7 @@ class ServiceStatusBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final (Color color, Color background, String symbol) = switch (status) {
       'working' => (_success, _successBg, '✓'),
       'partial' => (_warning, _warningBg, '?'),
@@ -7643,13 +8403,22 @@ class ServiceStatusBadge extends StatelessWidget {
 }
 
 class _AvailabilityChip extends StatelessWidget {
-  const _AvailabilityChip({required this.label, required this.status});
+  const _AvailabilityChip({
+    required this.label,
+    required this.status,
+    this.latencyMs,
+  });
 
   final String label;
   final String status;
+  final int? latencyMs;
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
+    final text = latencyMs == null
+        ? label
+        : '$label $latencyMs ${t('мс', 'ms')}';
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
       decoration: BoxDecoration(
@@ -7663,7 +8432,7 @@ class _AvailabilityChip extends StatelessWidget {
           ServiceStatusBadge(status),
           const SizedBox(width: 6),
           Text(
-            label,
+            text,
             style: TextStyle(
               color: _textSoft,
               fontSize: 10.5,
@@ -7735,7 +8504,6 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     ],
     checks: <String>[
       'https://www.youtube.com/generate_204',
-      'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
       'https://www.youtube.com/',
     ],
   ),
@@ -7753,7 +8521,6 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
     checks: <String>[
       'https://discord.com/',
       'https://discord.com/api/v9/gateway',
-      'https://cdn.discordapp.com/embed/avatars/0.png',
     ],
     ports: 'UDP 50000-65535',
   ),
@@ -7807,11 +8574,7 @@ const List<_ServiceEntry> _serviceCatalog = <_ServiceEntry>[
       'zws4-1.web.telegram.org',
       'tdesktop.com',
     ],
-    checks: <String>[
-      'https://telegram.org/',
-      'https://web.telegram.org/k/',
-      'https://t.me/telegram',
-    ],
+    checks: <String>['https://telegram.org/', 'https://web.telegram.org/k/'],
   ),
   _ServiceEntry(
     name: 'SoundCloud',
@@ -8067,10 +8830,17 @@ class _ServiceProbe {
 }
 
 class _ServiceCheckResult {
-  const _ServiceCheckResult({required this.probes, required this.status});
+  const _ServiceCheckResult({
+    required this.probes,
+    required this.status,
+    this.latencyMs,
+  });
 
   final List<_ServiceProbe> probes;
   final String status;
+
+  /// Медиана (для двух узлов — минимальная) задержка успешных проверок.
+  final int? latencyMs;
 }
 
 class _ProbeJob {
@@ -8207,17 +8977,34 @@ class _ServiceChecker {
         status: 'broken',
       );
     }
-    final working = sorted.where((probe) => probe.status == 'working').length;
-    final partial = sorted.where((probe) => probe.status == 'partial').length;
+    final workingProbes = sorted
+        .where((probe) => probe.status == 'working')
+        .toList(growable: false);
+    final answered = sorted
+        .where(
+          (probe) => probe.status == 'working' || probe.status == 'partial',
+        )
+        .length;
     final String status;
-    if (working == sorted.length) {
+    if (workingProbes.length == sorted.length) {
       status = 'working';
-    } else if (working > 0 || partial == sorted.length) {
+    } else if (answered > 0) {
       status = 'partial';
     } else {
       status = 'broken';
     }
-    return _ServiceCheckResult(probes: sorted, status: status);
+    int? latencyMs;
+    if (workingProbes.isNotEmpty) {
+      final latencies = workingProbes.map((probe) => probe.latencyMs).toList()
+        ..sort();
+      // Нижняя медиана: для одного узла — он сам, для двух — минимум.
+      latencyMs = latencies[(latencies.length - 1) ~/ 2];
+    }
+    return _ServiceCheckResult(
+      probes: sorted,
+      status: status,
+      latencyMs: latencyMs,
+    );
   }
 
   static String _shortError(Object error) {
@@ -8461,6 +9248,7 @@ class _CreateDialogState extends State<_CreateDialog> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final services = _visibleServices;
     return Dialog(
       backgroundColor: _bg,
@@ -8832,6 +9620,7 @@ class _ServiceSelectCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SpringButton(
       onTap: onTap,
       height: 52,
@@ -9046,6 +9835,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final popular = _visiblePopular;
     final running = _visibleRunning;
     final total = popular.length + running.length;
@@ -9230,6 +10020,7 @@ class _OverviewFilterButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SpringButton(
       label: label,
       height: 38,
@@ -9260,6 +10051,7 @@ class _OverviewSectionLabel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Text(
       text,
       style: TextStyle(
@@ -9287,6 +10079,7 @@ class _OverviewRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SpringButton(
       onTap: onTap,
       height: 46,
@@ -9367,6 +10160,7 @@ class _ModeSelector extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SizedBox(
       height: 42,
       child: Container(
@@ -9448,6 +10242,7 @@ class _ModeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final color = selected ? _bg : _muted;
     return SpringButton(
       onTap: onTap,
@@ -9522,6 +10317,7 @@ class AppSvgIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final colorFilter = ColorFilter.mode(color ?? _white, BlendMode.srcIn);
     final raw = _inline[name];
     if (raw != null) {
@@ -9555,6 +10351,7 @@ class _WindowFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return ClipRRect(
       borderRadius: BorderRadius.circular(_windowRadius),
       child: Stack(
@@ -9607,6 +10404,7 @@ class _TitleBarState extends State<_TitleBar> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return MouseRegion(
       onEnter: (_) => _setHover(true),
       onExit: (_) => _setHover(false),
@@ -9634,10 +10432,10 @@ class _TitleBarState extends State<_TitleBar> {
                               color: widget.active ? _white : _iconMuted,
                             ),
                             const SizedBox(width: 10),
-                            const Text(
+                            Text(
                               'obhodfot',
                               style: TextStyle(
-                                color: Color(0xFF666666),
+                                color: _brandText,
                                 fontSize: 15,
                                 fontWeight: FontWeight.w600,
                                 letterSpacing: 0.8,
@@ -9700,6 +10498,7 @@ class _WindowButtonGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return AnimatedContainer(
       duration: const Duration(milliseconds: 180),
       curve: Curves.easeOutCubic,
@@ -9723,6 +10522,7 @@ class _BarLine extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return AnimatedContainer(
       duration: const Duration(milliseconds: 180),
       curve: Curves.easeOutCubic,
@@ -9732,9 +10532,9 @@ class _BarLine extends StatelessWidget {
         borderRadius: BorderRadius.circular(2),
         gradient: LinearGradient(
           colors: [
-            const Color(0x00FFFFFF),
+            _barLineEdge,
             (highlighted ? _barLineBright : _barLineDim),
-            const Color(0x00FFFFFF),
+            _barLineEdge,
           ],
           stops: const [0.0, 0.5, 1.0],
         ),
@@ -9765,6 +10565,7 @@ class _WindowButtonState extends State<_WindowButton> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final hoverColor = widget.isClose ? _dangerBgSolid : _hoverBgStrong;
 
     final button = MouseRegion(
@@ -9817,11 +10618,13 @@ class _AppLogo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SvgPicture.asset(
       'icon_openapp.svg',
       width: size,
       height: size,
       fit: BoxFit.contain,
+      colorFilter: ColorFilter.mode(_white, BlendMode.srcIn),
     );
   }
 }
@@ -9846,6 +10649,7 @@ class _DiagnosticsScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final clamped = progress.clamp(0.0, 1.0).toDouble();
     return ColoredBox(
       color: _bg,
@@ -9959,6 +10763,7 @@ class _SystemBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Tooltip(
       message: version,
       waitDuration: Duration(milliseconds: 450),
@@ -9997,18 +10802,19 @@ class _PingIndicator extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final label = busy
-        ? t('Пинг: ...', 'Ping: ...')
+        ? t('Задержка: ...', 'Latency: ...')
         : ping != null
-        ? t('Пинг: $ping мс', 'Ping: $ping ms')
+        ? t('Задержка: $ping мс', 'Latency: $ping ms')
         : online
-        ? t('Пинг: —', 'Ping: —')
-        : t('Пинг: нет сети', 'Ping: offline');
+        ? t('Задержка: —', 'Latency: —')
+        : t('Задержка: нет сети', 'Latency: offline');
     return SpringButton(
       label: label,
       iconBuilder: (color) => AppSvgIcon('globe', size: 12, color: color),
       iconGap: 6,
-      width: 150,
+      width: 168,
       height: 30,
       radius: 10,
       hoverRadius: 10,
@@ -10045,6 +10851,7 @@ class _InfoButtonState extends State<_InfoButton> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final color = _hover ? _white : _ghost;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -11175,6 +11982,7 @@ class _AboutScreenState extends State<_AboutScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final statusLabel = widget.active
         ? (widget.activeProfile ?? t('запущен', 'running'))
         : t('выключен', 'off');
@@ -11543,6 +12351,7 @@ class _ProfileServiceCheckDialogState
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -11690,6 +12499,7 @@ class _InfoServiceTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final tile = Container(
       height: 34,
       padding: EdgeInsets.symmetric(horizontal: 8),
@@ -11742,6 +12552,7 @@ class _ServiceDetailsDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -11778,10 +12589,8 @@ class _ServiceDetailsDialog extends StatelessWidget {
                         ),
                         SizedBox(height: 2),
                         Text(
-                          t(
-                            'Проверено узлов: ${result.probes.length}',
-                            'Nodes checked: ${result.probes.length}',
-                          ),
+                          '${t('Проверено узлов: ${result.probes.length}', 'Nodes checked: ${result.probes.length}')}'
+                              '${result.latencyMs != null ? ' • ${t('${result.latencyMs} мс', '${result.latencyMs} ms')}' : ''}',
                           style: TextStyle(color: _muted, fontSize: 11),
                         ),
                       ],
@@ -11834,6 +12643,7 @@ class _ServiceProbeRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final (Color color, String label) = switch (probe.status) {
       'working' => (_success, t('доступен', 'available')),
       'partial' => (_warning, t('с ограничениями', 'limited')),
@@ -11969,13 +12779,16 @@ class _LogParser {
       final admin = raw.contains('true');
       final engine = raw.contains('engine found: true');
       final good = admin && engine;
+      final adminText = admin ? t('да', 'yes') : t('нет', 'no');
+      final engineText = engine
+          ? t('найден', 'found')
+          : t('не найден', 'not found');
       return _entry(
         time,
         t('Проверка окружения', 'Checking environment'),
         detail: t(
-          'Администратор: ${admin ? 'да' : 'нет'} • '
-              'движок: ${engine ? 'найден' : 'не найден'}',
-          'Administrator: ${admin ? 'yes' : 'no'} • engine: ${engine ? 'found' : 'not found'}',
+          'Администратор: $adminText • движок: $engineText',
+          'Administrator: $adminText • engine: $engineText',
         ),
         level: good ? _LogLevel.success : _LogLevel.warning,
       );
@@ -12361,26 +13174,26 @@ class _LogsDialogState extends State<_LogsDialog> {
       ..writeln('obhodfot v$_appVersion')
       ..writeln(
         t(
-          'Обход: ${widget.active ? 'включён' : 'выключен'}',
-          'Bypass: ${widget.active ? 'enabled' : 'disabled'}',
+          'Обход: ${widget.active ? t('включён', 'enabled') : t('выключен', 'disabled')}',
+          'Bypass: ${widget.active ? t('включён', 'enabled') : t('выключен', 'disabled')}',
         ),
       )
       ..writeln(
         t(
-          'Профиль: ${widget.profile.isEmpty ? 'не выбран' : widget.profile}',
-          'Profile: ${widget.profile.isEmpty ? 'not selected' : widget.profile}',
+          'Профиль: ${widget.profile.isEmpty ? t('не выбран', 'not selected') : widget.profile}',
+          'Profile: ${widget.profile.isEmpty ? t('не выбран', 'not selected') : widget.profile}',
         ),
       )
       ..writeln(
         t(
-          'Права: ${widget.isAdmin ? 'администратор' : 'пользователь'}',
-          'Privileges: ${widget.isAdmin ? 'administrator' : 'user'}',
+          'Права: ${widget.isAdmin ? t('администратор', 'administrator') : t('пользователь', 'user')}',
+          'Privileges: ${widget.isAdmin ? t('администратор', 'administrator') : t('пользователь', 'user')}',
         ),
       )
       ..writeln(
         t(
-          'Ядро: ${widget.backendReady ? 'на связи' : 'не отвечает'}',
-          'Core: ${widget.backendReady ? 'online' : 'not responding'}',
+          'Ядро: ${widget.backendReady ? t('на связи', 'online') : t('не отвечает', 'not responding')}',
+          'Core: ${widget.backendReady ? t('на связи', 'online') : t('не отвечает', 'not responding')}',
         ),
       )
       ..writeln(t('Журнал: $_logDir', 'Logs: $_logDir'))
@@ -12585,6 +13398,7 @@ class _LogsDialogState extends State<_LogsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Dialog(
       backgroundColor: _bg,
       surfaceTintColor: Colors.transparent,
@@ -12793,6 +13607,7 @@ class _LogRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final color = switch (entry.level) {
       _LogLevel.success => _success,
       _LogLevel.warning => _warning,
@@ -12882,6 +13697,7 @@ class _GithubBadgeState extends State<_GithubBadge> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final color = _hover ? _white : _ghost;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -13040,6 +13856,7 @@ class _SpringButtonState extends State<SpringButton> {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     final enabled = widget.onTap != null;
     final hovered = _hover && enabled;
     final pressed = _pressed && enabled;
@@ -13151,6 +13968,7 @@ class _AppTextField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return SizedBox(
       height: 46,
       child: TextField(
@@ -13192,6 +14010,7 @@ class _DialogLabel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    _ThemeScope.of(context);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Text(

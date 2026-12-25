@@ -1,3 +1,4 @@
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -276,72 +277,87 @@ class _LanguageSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      height: 28,
-      padding: const EdgeInsets.all(3),
-      decoration: BoxDecoration(
-        color: kCard,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: kLine),
+    return PopupMenuButton<InstallerLanguage>(
+      tooltip: tr('Язык интерфейса', 'Interface language'),
+      color: kCard,
+      surfaceTintColor: Colors.transparent,
+      elevation: 12,
+      offset: const Offset(0, 32),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: kLine),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _LanguageOption(
-            label: 'EN',
-            selected: language == InstallerLanguage.en,
-            onTap: () => onChanged(InstallerLanguage.en),
-          ),
-          const SizedBox(width: 2),
-          _LanguageOption(
-            label: 'RU',
-            selected: language == InstallerLanguage.ru,
-            onTap: () => onChanged(InstallerLanguage.ru),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _LanguageOption extends StatelessWidget {
-  const _LanguageOption({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: onTap,
-        behavior: HitTestBehavior.opaque,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          width: 34,
-          height: 20,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: selected ? kWhite : Colors.transparent,
-            borderRadius: BorderRadius.circular(7),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: selected ? kBg : kMutedDim,
-              fontFamily: kFontFamily,
-              fontSize: 9.5,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 0.5,
+      padding: EdgeInsets.zero,
+      onSelected: onChanged,
+      itemBuilder: (context) => [
+        for (final option in InstallerLanguage.values)
+          PopupMenuItem<InstallerLanguage>(
+            value: option,
+            height: 36,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2.5),
+                  child: SvgPicture.asset(
+                    option.flagAsset,
+                    width: 20,
+                    height: 13.5,
+                  ),
+                ),
+                const SizedBox(width: 9),
+                Text(
+                  option.nativeName,
+                  style: TextStyle(
+                    color: option == language ? kWhite : const Color(0xFFEDEDED),
+                    fontFamily: kFontFamily,
+                    fontSize: 12,
+                    fontWeight: option == language
+                        ? FontWeight.w700
+                        : FontWeight.w500,
+                  ),
+                ),
+                if (option == language) ...[
+                  const SizedBox(width: 12),
+                  const Icon(Icons.check_rounded, size: 15, color: kWhite),
+                ],
+              ],
             ),
           ),
+      ],
+      child: Container(
+        height: 28,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          color: kCard,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: kLine),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2.5),
+              child: SvgPicture.asset(
+                language.flagAsset,
+                width: 20,
+                height: 13.5,
+              ),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              language.code.toUpperCase(),
+              style: const TextStyle(
+                color: kWhite,
+                fontFamily: kFontFamily,
+                fontSize: 10,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.4,
+              ),
+            ),
+            const SizedBox(width: 3),
+            const Icon(Icons.keyboard_arrow_down_rounded, size: 15, color: kMuted),
+          ],
         ),
       ),
     );
