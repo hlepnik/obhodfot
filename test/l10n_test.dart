@@ -37,6 +37,22 @@ void main() {
         ),
         allOf(contains('12'), isNot(' • worst latency 12 ms')),
       );
+      expect(
+        translateFor(
+          language,
+          'Восстановление обхода',
+          'Bypass recovery',
+        ),
+        isNot('Bypass recovery'),
+      );
+      expect(
+        translateFor(
+          language,
+          'Обход восстановлен',
+          'Bypass restored',
+        ),
+        isNot('Bypass restored'),
+      );
     }
   });
 

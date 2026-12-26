@@ -301,7 +301,7 @@ const String _githubMark =
 
 const String _fontFamily = 'Segoe UI';
 const String _monoFamily = 'Consolas';
-const String _appVersion = '1.8.0';
+const String _appVersion = '1.9.0';
 const String _appRepo = 'hlepnik/obhodfot';
 const String _licenseUrl =
     'https://github.com/hlepnik/obhodfot/blob/main/LICENSE';
@@ -1412,6 +1412,10 @@ class _HomeScreenState extends State<_HomeScreen>
   Timer? _autoTestTimer;
   int _autoTestMisses = 0;
 
+  // Автовосстановление после сбоя сервисов.
+  bool _autoRecoveryRunning = false;
+  bool _autoRecoveryOutageHandled = false;
+
   // Трей.
   bool _trayReady = false;
   bool _exiting = false;
@@ -1875,6 +1879,7 @@ class _HomeScreenState extends State<_HomeScreen>
     if (_exiting) {
       return;
     }
+    _autoRecoveryOutageHandled = false;
     final name = profile ?? _selectedFile;
     await _showTrayNotification(
       t('Обход остановлен', 'Bypass stopped'),
@@ -1918,8 +1923,12 @@ class _HomeScreenState extends State<_HomeScreen>
 
   void _notifyAvailabilityChanges(Map<String, _ServiceCheckResult> results) {
     final newlyBroken = <String>[];
+    var allWorking = true;
     for (final slug in _watchedServiceSlugs) {
       final status = results[slug]?.status ?? 'broken';
+      if (status != 'working') {
+        allWorking = false;
+      }
       if (status == 'broken') {
         final streak = (_availabilityBrokenStreak[slug] ?? 0) + 1;
         _availabilityBrokenStreak[slug] = streak;
@@ -1934,6 +1943,9 @@ class _HomeScreenState extends State<_HomeScreen>
         _availabilityNotifiedBroken.remove(slug);
       }
     }
+    if (allWorking) {
+      _autoRecoveryOutageHandled = false;
+    }
     if (newlyBroken.isEmpty) {
       return;
     }
@@ -1946,6 +1958,47 @@ class _HomeScreenState extends State<_HomeScreen>
         ),
       ),
     );
+    _maybeAutoRecoverFromOutage();
+  }
+
+  /// При подтверждённой недоступности сервисов запускает автоподбор и
+  /// включает лучший рабочий профиль — один раз на сбой.
+  void _maybeAutoRecoverFromOutage() {
+    if (!mounted || !_active || _exiting) {
+      return;
+    }
+    if (_autoRecoveryOutageHandled ||
+        _autoRecoveryRunning ||
+        _isAutoTesting ||
+        _autoTestStarting ||
+        _busy) {
+      return;
+    }
+    if (!_backendReady || _backendError != null || _profiles.isEmpty) {
+      return;
+    }
+    _autoRecoveryOutageHandled = true;
+    unawaited(_startAutoRecovery());
+  }
+
+  Future<void> _startAutoRecovery() async {
+    if (!mounted || !_active || _exiting) {
+      return;
+    }
+    unawaited(
+      _showTrayNotification(
+        t('Восстановление обхода', 'Bypass recovery'),
+        t(
+          'Сервисы недоступны — запускаю автоподбор профиля.',
+          'Services are unavailable — starting profile auto-selection.',
+        ),
+      ),
+    );
+    _autoRecoveryRunning = true;
+    await _startAutotest();
+    if (!_isAutoTesting && _autoRecoveryRunning) {
+      _autoRecoveryRunning = false;
+    }
   }
 
   void _resetAvailability() {
@@ -2078,6 +2131,32 @@ class _HomeScreenState extends State<_HomeScreen>
       return t('Все профили пропущены', 'All profiles skipped');
     }
     return error;
+  }
+
+  /// Снимок полей статуса, которые видны в интерфейсе. Нужен, чтобы
+  /// двухсекундный опрос не перестраивал всё окно, когда ничего не изменилось.
+  String _statusSnapshot() => jsonEncode(<Object?>[
+    _backendReady,
+    _isAdmin,
+    _engineFound,
+    _active,
+    _activeProfile,
+    _lastProfile,
+    _selected,
+    _backendError,
+    _watchdogRestarts,
+  ]);
+
+  /// Подпись карты состояния без изменчивого timestamp проверки DNS.
+  String _statusMapSignature(Map<String, dynamic>? map) {
+    if (map == null) {
+      return '';
+    }
+    if (!map.containsKey('checked_at')) {
+      return jsonEncode(map);
+    }
+    final copy = Map<String, dynamic>.from(map)..remove('checked_at');
+    return jsonEncode(copy);
   }
 
   void _applyStatus(Map<String, dynamic> status) {
@@ -2553,17 +2632,19 @@ class _HomeScreenState extends State<_HomeScreen>
       }
       _statusFailures = 0;
       _lastRecoveryAt = null;
-      setState(() {
-        _backendReady = true;
-        _applyStatus(status);
-        if (matchesTr(
-          _backendError,
-          'core.exe не отвечает. Запустите core.exe от имени администратора',
-          'core.exe is not responding. Run core.exe as administrator',
-        )) {
-          _backendError = null;
-        }
-      });
+      final before = _statusSnapshot();
+      _backendReady = true;
+      _applyStatus(status);
+      if (matchesTr(
+        _backendError,
+        'core.exe не отвечает. Запустите core.exe от имени администратора',
+        'core.exe is not responding. Run core.exe as administrator',
+      )) {
+        _backendError = null;
+      }
+      if (before != _statusSnapshot()) {
+        setState(() {});
+      }
       if (!_settingsLoaded) {
         unawaited(_loadSettings());
       }
@@ -2652,17 +2733,19 @@ class _HomeScreenState extends State<_HomeScreen>
     }
     _statusFailures = 0;
     _lastRecoveryAt = null;
-    setState(() {
-      _backendReady = true;
-      _applyStatus(status);
-      if (matchesTr(
-        _backendError,
-        'core.exe не отвечает. Запустите core.exe от имени администратора',
-        'core.exe is not responding. Run core.exe as administrator',
-      )) {
-        _backendError = null;
-      }
-    });
+    final before = _statusSnapshot();
+    _backendReady = true;
+    _applyStatus(status);
+    if (matchesTr(
+      _backendError,
+      'core.exe не отвечает. Запустите core.exe от имени администратора',
+      'core.exe is not responding. Run core.exe as administrator',
+    )) {
+      _backendError = null;
+    }
+    if (before != _statusSnapshot()) {
+      setState(() {});
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2734,24 +2817,37 @@ class _HomeScreenState extends State<_HomeScreen>
     if (raw is! Map) {
       return;
     }
-    setState(() {
-      final dns = raw['dns'];
-      if (dns is Map) {
-        _dnsState = Map<String, dynamic>.from(dns);
-      }
-      final autostart = raw['autostart'];
-      if (autostart is Map) {
-        _autostartState = Map<String, dynamic>.from(autostart);
-      }
-      final service = raw['service'];
-      if (service is Map) {
-        _serviceState = Map<String, dynamic>.from(service);
-      }
-      final telegram = raw['telegram'];
-      if (telegram is Map) {
-        _telegramHostsState = Map<String, dynamic>.from(telegram);
-      }
-    });
+    final dns = raw['dns'];
+    final autostart = raw['autostart'];
+    final service = raw['service'];
+    final telegram = raw['telegram'];
+    final nextDns = dns is Map
+        ? Map<String, dynamic>.from(dns)
+        : _dnsState;
+    final nextAutostart = autostart is Map
+        ? Map<String, dynamic>.from(autostart)
+        : _autostartState;
+    final nextService = service is Map
+        ? Map<String, dynamic>.from(service)
+        : _serviceState;
+    final nextTelegram = telegram is Map
+        ? Map<String, dynamic>.from(telegram)
+        : _telegramHostsState;
+    final changed =
+        _statusMapSignature(_dnsState) != _statusMapSignature(nextDns) ||
+        _statusMapSignature(_autostartState) !=
+            _statusMapSignature(nextAutostart) ||
+        _statusMapSignature(_serviceState) != _statusMapSignature(nextService) ||
+        _statusMapSignature(_telegramHostsState) !=
+            _statusMapSignature(nextTelegram);
+    _dnsState = nextDns;
+    _autostartState = nextAutostart;
+    _serviceState = nextService;
+    _telegramHostsState = nextTelegram;
+    if (!changed) {
+      return;
+    }
+    setState(() {});
     _settingsDialogSetState?.call(() {});
   }
 
@@ -2893,14 +2989,14 @@ class _HomeScreenState extends State<_HomeScreen>
       }[key];
 
       setState(() => _setSettingValue(key, value));
-      _profilesDialogSetState?.call(() {});
+      _settingsDialogSetState?.call(() {});
 
       void revert() {
         if (!mounted || previous == null) {
           return;
         }
         setState(() => _setSettingValue(key, previous));
-        _profilesDialogSetState?.call(() {});
+        _settingsDialogSetState?.call(() {});
       }
 
       final ready = await _ensureBackend();
@@ -2914,7 +3010,7 @@ class _HomeScreenState extends State<_HomeScreen>
             );
           });
         }
-        _profilesDialogSetState?.call(() {});
+        _settingsDialogSetState?.call(() {});
         return;
       }
 
@@ -2949,7 +3045,7 @@ class _HomeScreenState extends State<_HomeScreen>
       if (!ok) {
         revert();
         await _loadSettings();
-        _profilesDialogSetState?.call(() {});
+        _settingsDialogSetState?.call(() {});
       }
     } finally {
       _settingsSaving = false;
@@ -3657,6 +3753,8 @@ class _HomeScreenState extends State<_HomeScreen>
   }
 
   Future<void> _finishAutotest() async {
+    final recovery = _autoRecoveryRunning;
+    _autoRecoveryRunning = false;
     if (mounted) {
       setState(() => _isAutoTesting = false);
     }
@@ -3680,18 +3778,57 @@ class _HomeScreenState extends State<_HomeScreen>
             ' (worst latency $_autoTestBestLatency ms)',
           )
         : '';
-    final note = _autoTestBest != null
-        ? (_autoTestApplied
+    var recovered = false;
+    if (recovery && _autoTestBest != null && !_autoTestApplied) {
+      recovered = await _startProfile(_autoTestBest!);
+      if (!mounted) {
+        return;
+      }
+    }
+    final restored = _autoTestBest != null && (_autoTestApplied || recovered);
+    if (recovery) {
+      unawaited(
+        _showTrayNotification(
+          restored
+              ? t('Обход восстановлен', 'Bypass restored')
+              : t(
+                  'Не удалось восстановить обход',
+                  'Bypass recovery failed',
+                ),
+          restored
+              ? t(
+                  'Рабочий профиль выбран и включён автоматически.',
+                  'A working profile was selected and enabled automatically.',
+                )
+              : t(
+                  'Не удалось включить рабочий профиль. Обновите списки или выберите профиль вручную.',
+                  'A working profile could not be enabled. Try updating lists or choose a profile manually.',
+                ),
+        ),
+      );
+    }
+    final note = recovery
+        ? (restored
               ? t(
                   'Лучший профиль применён: $_autoTestBest$suffix',
                   'Best profile applied: $_autoTestBest$suffix',
                 )
               : t(
-                  'Предлагаем профиль: $_autoTestBest$suffix (не применён)',
-                  'Suggested profile: $_autoTestBest$suffix (not applied)',
+                  'Не удалось восстановить обход',
+                  'Bypass recovery failed',
                 ))
-        : (_autoTestMessage ??
-              t('Автоподбор завершён', 'Auto-selection complete'));
+        : (_autoTestBest != null
+              ? (_autoTestApplied
+                    ? t(
+                        'Лучший профиль применён: $_autoTestBest$suffix',
+                        'Best profile applied: $_autoTestBest$suffix',
+                      )
+                    : t(
+                        'Предлагаем профиль: $_autoTestBest$suffix (не применён)',
+                        'Suggested profile: $_autoTestBest$suffix (not applied)',
+                      ))
+              : (_autoTestMessage ??
+                    t('Автоподбор завершён', 'Auto-selection complete')));
     setState(() => _operationStatus = note);
     _profilesDialogSetState?.call(() {});
     unawaited(
@@ -4369,22 +4506,18 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     if (!mounted) {
       return;
     }
+    final nextNetworkOk = ping != null;
+    if (silent && _ping == ping && _networkOk == nextNetworkOk) {
+      return;
+    }
     setState(() {
       _ping = ping;
-      _networkOk = ping != null;
+      _networkOk = nextNetworkOk;
     });
   }
 
   Future<void> _openGithub() async {
-    try {
-      await Process.run('cmd', [
-        '/c',
-        'start',
-        'https://github.com/hlepnik/obhodfot',
-      ]);
-    } catch (_) {
-      // Ссылка не открылась — молча игнорируем.
-    }
+    await _openExternalUrl('https://github.com/hlepnik/obhodfot');
   }
 
   // -------------------------------------------------------------------------
@@ -4862,7 +4995,7 @@ try {
 
     return Container(
       width: 560,
-      padding: EdgeInsets.fromLTRB(14, 11, 12, 11),
+      padding: const EdgeInsetsDirectional.fromSTEB(14, 11, 12, 11),
       decoration: BoxDecoration(
         color: _card,
         borderRadius: BorderRadius.circular(16),
@@ -5853,7 +5986,7 @@ class _ProfilesDialogState extends State<_ProfilesDialog> {
                       : ListView.separated(
                           controller: _scrollController,
                           shrinkWrap: true,
-                          padding: const EdgeInsets.only(right: 6),
+                          padding: const EdgeInsetsDirectional.only(end: 6),
                           itemCount: profiles.length,
                           separatorBuilder: (_, _) => const SizedBox(height: 8),
                           itemBuilder: (context, index) {
@@ -6156,8 +6289,8 @@ class _ProfileRow extends StatelessWidget {
       borderWidth: selected ? 1.4 : 1,
       hoverScale: 1.02,
       tapScale: 0.97,
-      padding: const EdgeInsets.only(left: 16, right: 8),
-      alignment: Alignment.centerLeft,
+      padding: const EdgeInsetsDirectional.only(start: 16, end: 8),
+      alignment: AlignmentDirectional.centerStart,
       child: Row(
         children: [
           Expanded(
@@ -7585,8 +7718,29 @@ class _SettingsDialogState extends State<_SettingsDialog> {
 }
 
 Future<void> _openExternalUrl(String url) async {
+  final raw = url.trim();
+  if (raw.isEmpty || RegExp(r'[\x00-\x1F\x7F]').hasMatch(raw)) {
+    return;
+  }
+  final uri = Uri.tryParse(raw);
+  // Открываем только обычные https-ссылки: исключает file:, javascript:,
+  // UNC-пути и прочие схемы, которые может подсунуть внешний ответ.
+  if (uri == null ||
+      uri.scheme != 'https' ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    return;
+  }
   try {
-    await Process.run('cmd', <String>['/c', 'start', '', url]);
+    final escaped = uri.toString().replaceAll("'", "''");
+    await Process.run('powershell.exe', <String>[
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-Command',
+      "Start-Process -FilePath '$escaped'",
+    ]).timeout(const Duration(seconds: 15));
   } catch (_) {
     // Ссылка не открылась — молча игнорируем.
   }
@@ -8259,7 +8413,9 @@ class _SpringSwitch extends StatelessWidget {
           child: AnimatedAlign(
             duration: const Duration(milliseconds: 200),
             curve: Curves.easeOutCubic,
-            alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+            alignment: value
+                ? AlignmentDirectional.centerEnd
+                : AlignmentDirectional.centerStart,
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 200),
               curve: Curves.easeOutCubic,
@@ -9281,7 +9437,7 @@ class _CreateDialogState extends State<_CreateDialog> {
                   ),
                   if (_selected.isNotEmpty)
                     Padding(
-                      padding: const EdgeInsets.only(right: 8),
+                      padding: const EdgeInsetsDirectional.only(end: 8),
                       child: Text(
                         t(
                           '${_selected.length} выбрано',
@@ -9300,14 +9456,14 @@ class _CreateDialogState extends State<_CreateDialog> {
               Flexible(
                 child: SingleChildScrollView(
                   controller: _scrollController,
-                  padding: const EdgeInsets.only(right: 6, bottom: 8),
+                  padding: const EdgeInsetsDirectional.only(end: 6, bottom: 8),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _DialogLabel(t('Быстрый пресет', 'Quick preset')),
                       Align(
-                        alignment: Alignment.centerLeft,
+                        alignment: AlignmentDirectional.centerStart,
                         child: SpringButton(
                           label: _aiGamesPreset
                               ? t('✓ ИИ + Игры (РФ)', '✓ AI + Games (RU)')
@@ -9946,7 +10102,7 @@ class _OverviewDialogState extends State<_OverviewDialog> {
                     : ListView(
                         controller: _scrollController,
                         shrinkWrap: true,
-                        padding: const EdgeInsets.only(right: 4),
+                        padding: const EdgeInsetsDirectional.only(end: 4),
                         children: [
                           if (popular.isNotEmpty) ...[
                             _OverviewSectionLabel(t('ПОПУЛЯРНЫЕ', 'POPULAR')),
@@ -10092,7 +10248,7 @@ class _OverviewRow extends StatelessWidget {
       hoverScale: 1.01,
       tapScale: 0.98,
       padding: EdgeInsets.symmetric(horizontal: 12),
-      alignment: Alignment.centerLeft,
+      alignment: AlignmentDirectional.centerStart,
       child: Row(
         children: [
           AppSvgIcon('app', size: 16, color: _muted),
@@ -10177,9 +10333,9 @@ class _ModeSelector extends StatelessWidget {
               duration: const Duration(milliseconds: 220),
               curve: Curves.easeOutCubic,
               alignment: switch (mode) {
-                0 => Alignment.centerLeft,
-                1 => Alignment.center,
-                _ => Alignment.centerRight,
+                0 => AlignmentDirectional.centerStart,
+                1 => AlignmentDirectional.center,
+                _ => AlignmentDirectional.centerEnd,
               },
               child: FractionallySizedBox(
                 widthFactor: 1 / 3,
@@ -10419,7 +10575,7 @@ class _TitleBarState extends State<_TitleBar> {
                   child: DragToMoveArea(child: SizedBox.expand()),
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 7, 12, 7),
+                  padding: const EdgeInsetsDirectional.fromSTEB(18, 7, 12, 7),
                   child: Row(
                     children: [
                       IgnorePointer(
@@ -10668,7 +10824,7 @@ class _DiagnosticsScreen extends StatelessWidget {
                 child: ColoredBox(
                   color: _track,
                   child: Align(
-                    alignment: Alignment.centerLeft,
+                    alignment: AlignmentDirectional.centerStart,
                     child: AnimatedContainer(
                       duration: const Duration(milliseconds: 320),
                       curve: Curves.easeOutCubic,
@@ -11630,11 +11786,7 @@ class _AboutScreenState extends State<_AboutScreen> {
   }
 
   Future<void> _openUrl(String url) async {
-    try {
-      await Process.run('cmd', <String>['/c', 'start', '', url]);
-    } catch (_) {
-      // Ссылка не открылась — молча игнорируем.
-    }
+    await _openExternalUrl(url);
   }
 
   Future<void> _openLicense() async {
@@ -11871,7 +12023,7 @@ class _AboutScreenState extends State<_AboutScreen> {
           Flexible(
             child: Text(
               value,
-              textAlign: TextAlign.right,
+              textAlign: TextAlign.end,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: ok ? _white : _dangerSoft,
@@ -11894,7 +12046,7 @@ class _AboutScreenState extends State<_AboutScreen> {
             child: DragToMoveArea(child: SizedBox.expand()),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 7, 12, 7),
+            padding: const EdgeInsetsDirectional.fromSTEB(16, 7, 12, 7),
             child: Row(
               children: [
                 SpringButton(
@@ -12100,7 +12252,7 @@ class _AboutScreenState extends State<_AboutScreen> {
                           Expanded(
                             child: FittedBox(
                               fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerLeft,
+                              alignment: AlignmentDirectional.centerStart,
                               child: Text(
                                 t(
                                   '[✓] Все узлы доступны  •  [?] Часть узлов  •  [×] Нет доступа',

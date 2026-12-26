@@ -298,7 +298,8 @@ jobs:
             Write-Host "Release $tag already exists - uploading assets"
             gh release upload $tag @assets --clobber
           } else {
-            $createArgs = @($tag) + $assets + @('--title', "obhodfot $version")
+            $titleVersion = $version -replace '\.0$', ''
+            $createArgs = @($tag) + $assets + @('--title', "obhodfot $titleVersion")
             if (Test-Path -LiteralPath $notes) {
               $createArgs += @('--notes-file', $notes)
             } else {
